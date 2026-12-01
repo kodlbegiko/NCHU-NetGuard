@@ -14,7 +14,25 @@ import Glibc
 /// system symlinks). Never resolve the final database filename: SQLite
 /// NOFOLLOW must still reject a symlink at the actual data boundary.
 enum HistorySQLitePath {
-    static func resolve(_ url: URL) throws -> String {
+    private static func hardenPrivate(_ candidate: String) throws {
+        let fd = open(candidate, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw HistoryStoreError.database("unsafe database file") }
+        defer { _ = close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              info.st_nlink == 1, info.st_uid == geteuid(),
+              (info.st_mode & 0o022) == 0 else {
+            throw HistoryStoreError.database("unsafe database permissions")
+        }
+        if (info.st_mode & 0o077) != 0 {
+            guard fchmod(fd, mode_t(0o600)) == 0 else {
+                throw HistoryStoreError.database("database permission tighten")
+            }
+        }
+    }
+
+    static func resolve(_ url: URL, ensurePrivate: Bool = false) throws -> String {
         guard url.isFileURL, !url.lastPathComponent.isEmpty,
               url.lastPathComponent != ".", url.lastPathComponent != "..",
               let parent = realpath(url.deletingLastPathComponent().path, nil)
@@ -22,17 +40,37 @@ enum HistorySQLitePath {
         defer { free(parent) }
         let path = String(cString: parent) + "/" + url.lastPathComponent
         // SQLite NOFOLLOW is retained at open. Reject pre-existing aliases,
-        // nonregular files and foreign owners for the database and sidecars.
-        // This is a preflight, not a guarantee against a non-cooperating
-        // process racing a rename in the caller-owned directory.
+        // nonregular files, foreign owners, and group/world-writable files for
+        // the database and sidecars. When ensurePrivate is requested, tighten
+        // owner-only legacy modes (e.g. 0644 -> 0600) via O_NOFOLLOW + fchmod
+        // and pre-create missing databases with 0600 before SQLite opens them.
+        var mainExists = false
         for suffix in ["", "-journal", "-wal", "-shm"] {
+            let candidate = path + suffix
             var metadata = stat()
-            if lstat(path + suffix, &metadata) == 0 {
+            if lstat(candidate, &metadata) == 0 {
+                if suffix.isEmpty { mainExists = true }
                 guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
-                      metadata.st_nlink == 1, metadata.st_uid == geteuid()
+                      metadata.st_nlink == 1, metadata.st_uid == geteuid(),
+                      (metadata.st_mode & 0o022) == 0
                 else { throw HistoryStoreError.database("unsafe database file") }
+                if ensurePrivate, (metadata.st_mode & 0o077) != 0 {
+                    try hardenPrivate(candidate)
+                }
             } else if errno != ENOENT {
                 throw HistoryStoreError.database("database file preflight")
+            }
+        }
+        if ensurePrivate, !mainExists {
+            let fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+            if fd >= 0 {
+                let ok = fchmod(fd, mode_t(0o600)) == 0
+                _ = close(fd)
+                guard ok else { throw HistoryStoreError.database("database permission create") }
+            } else if errno == EEXIST {
+                try hardenPrivate(path)
+            } else {
+                throw HistoryStoreError.database("database create preflight")
             }
         }
         return path
@@ -176,7 +214,7 @@ public final class HistoryStore {
     private var db: OpaquePointer?
     public init(url: URL) throws {
         guard url.isFileURL else { throw HistoryStoreError.database("invalid history URL") }
-        let rc = sqlite3_open_v2(try HistorySQLitePath.resolve(url), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
+        let rc = sqlite3_open_v2(try HistorySQLitePath.resolve(url, ensurePrivate: true), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
         guard rc == SQLITE_OK else {
             if let db { sqlite3_close(db) }
             db = nil

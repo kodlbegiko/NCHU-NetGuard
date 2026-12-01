@@ -298,4 +298,54 @@ final class HistoryStoreTests: XCTestCase {
         }
     }
 
+    func testNewDatabaseCreatedWith0600AndLegacy0644MigratesSafely() throws {
+        try withURL { url in
+            let store = try HistoryStore(url: url)
+            let day = try HistoryDay(day: "2026-12-02", total: 300, download: 200, upload: 100)
+            try store.upsert(day)
+            var info = stat()
+            XCTAssertEqual(lstat(url.path, &info), 0)
+            XCTAssertEqual(info.st_mode & 0o777, mode_t(0o600))
+
+            // Simulate a legacy 0644 database and 0644 sidecar owned by current user.
+            XCTAssertEqual(chmod(url.path, mode_t(0o644)), 0)
+            let wal = URL(fileURLWithPath: url.path + "-wal")
+            try Data().write(to: wal)
+            XCTAssertEqual(chmod(wal.path, mode_t(0o644)), 0)
+
+            let reopened = try HistoryStore(url: url)
+            XCTAssertEqual(try reopened.recent().first, day)
+            XCTAssertEqual(lstat(url.path, &info), 0)
+            XCTAssertEqual(info.st_mode & 0o777, mode_t(0o600))
+            XCTAssertEqual(lstat(wal.path, &info), 0)
+            XCTAssertEqual(info.st_mode & 0o777, mode_t(0o600))
+        }
+    }
+
+    func testGroupOrWorldWritableDatabaseAndSidecarsRejected() throws {
+        try withURL { url in
+            let store = try HistoryStore(url: url)
+            try store.upsert(try HistoryDay(day: "2026-12-02", total: 50, download: 30, upload: 20))
+            let bytes = try Data(contentsOf: url)
+
+            for unsafeMode: mode_t in [0o664, 0o666, 0o620] {
+                XCTAssertEqual(chmod(url.path, unsafeMode), 0)
+                XCTAssertThrowsError(try HistoryStore(url: url))
+                XCTAssertThrowsError(try HistoryBackupInspector.inspect(url))
+                XCTAssertEqual(try Data(contentsOf: url), bytes)
+            }
+            XCTAssertEqual(chmod(url.path, mode_t(0o600)), 0)
+
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let sidecar = URL(fileURLWithPath: url.path + suffix)
+                try Data("sidecar".utf8).write(to: sidecar)
+                XCTAssertEqual(chmod(sidecar.path, mode_t(0o664)), 0)
+                XCTAssertThrowsError(try HistoryStore(url: url))
+                XCTAssertThrowsError(try HistoryBackupInspector.inspect(url))
+                try FileManager.default.removeItem(at: sidecar)
+            }
+            XCTAssertEqual(try HistoryStore(url: url).recent().first?.total, 50)
+        }
+    }
+
 }
