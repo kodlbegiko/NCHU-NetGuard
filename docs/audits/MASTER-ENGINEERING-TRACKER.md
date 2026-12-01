@@ -21,9 +21,9 @@ Baseline verified candidate: 07ca43ef09e1fd4fa661c1df5d0cf4a5eeb83140, [CI 45656
 | R4-COMPETITIVE | 4 / 0,1,2,6,7 | P1 | Independent implementation and verified feature matrix | In Progress; see competitive benchmark; no third-party code import |
 | R5-QA | 5,7 / 8 | P1 | Independent review, remaining P0/P1 real-device gates, normal-mode idle review and 168h soak | In Progress; `f4f06eaf` fresh unattended short trial (`unattended-qdpctyjr`) verified `short_trial_only` after fixing `d460470a` soak `default.profraw` pollution (`unattended-m5klmvq1` failure retained); 3x300s idle CPU 0.36–0.39% and RSS 50.5–60.6 MB meet thresholds; see Round 5 evidence |
 | R5-LIFECYCLE | 5 / 0,8 | P2 | Upgrade/rollback, install/uninstall, compatibility, RC | In Progress; no release |
-| R6-PROVIDERS | 6 / 7 | P2 | Universal SDK, registry and independent fixtures | Not Started |
-| R6-PLUGIN | 6 / 0,3 | P2 | Capability isolation, permission model and validation | Not Started |
-| R6-API-MCP | 6 / 0,7 | P2 | Native CLI, read-only local API/MCP and protocol tests | Not Started |
+| R6-PROVIDERS | 6 / 7 | P2 | Universal SDK, registry and independent fixtures | In Progress; `ProviderSDK.swift` (`QuotaProviderDescriptor`, `QuotaProvider`, `ProviderRegistry`, `StaticUnavailableProvider`) and `ProviderSDKTests` added; live non-NCHU adapters open |
+| R6-PLUGIN | 6 / 0,3 | P2 | Capability isolation, permission model and validation | In Progress; `PluginCapabilityModel.swift` (`PluginCapability`, `PluginManifest`, fail-closed `PluginPermissionGate`) and `PluginCapabilityTests` added; plugin loader/sandbox open |
+| R6-API-MCP | 6 / 0,7 | P2 | Native CLI, read-only local API/MCP and protocol tests | In Progress; `ReadOnlyLocalAPI.swift` (schema-v1 read-only JSON/MCP dispatcher with fail-closed method allowlist) and `ReadOnlyLocalAPITests` added; IPC/CLI transport open |
 | R6-EXTENSION | 6 / 2,3 | P2 | Public API feasibility, entitlement, mock and authorized device tests | In Progress for design; activation not authorized |
 
 Acceptance targets and dependencies follow ROADMAP.md, UX-PRINCIPLES.md, AGENTS.md and the full engineering plan. The rows are work packages, not atomic closure counts. Split them into findings with tests and SHA when work advances. Independent CI and device evidence must remain distinct. No P0/P1 close or parallel unlock implied.
