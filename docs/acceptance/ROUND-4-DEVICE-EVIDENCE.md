@@ -46,3 +46,42 @@ Reported ledger verification: 5 evidence files, local_consistency_only_not_authe
 | extension | P2 | blocked |
 
 Totals: 1 observed_pass, 0 observed_fail, 4 inconclusive, 7 not_run, 3 blocked. full_device_acceptance=false, review_status=review_required. No formal parallel unlock or release acceptance. Do not change runtime merely to improve already passing idle metrics; prioritize outstanding P0/P1 implementation and controlled device evidence. Preserve current acceptance thresholds. Repeat the idle measurement for final closure and verify cache invalidation through actual network switching/hotplug; do not activate blocked operations. This record is documentation-only and does not extend tested SHA claims to later source revisions.
+
+---
+
+# Round 5 device evidence — 2026-12-01 / 2026-12-02
+
+Environment: macOS 27.0.1 / arm64 (`Mac16,12`), Apple Swift 6.4.2, Python 3.14.7. All logs remain local and private under `test-results/`; redacted summary metrics only.
+
+## 1. Tested revision `d460470a0af648da33eec7ec5990f0bb5f3f4ebf` (local pass + unattended soak failure retained)
+
+- **Local automated host profile (`test-results/local-2j4rvds9`)**: `automatic_exit_code=0`, `verify_report.py` exit `0`, 12/12 planned steps pass, 11/11 log SHA-256 digests verified. Core line coverage: `4518 / 4706` (`96.01%`), complete inventory. Isolated install (`bundles=2`), isolated lifecycle rehearsal, QA preflight (dual-build 4-tick heartbeat fixture + IPv4/IPv6 TCP/UDP 8192-byte loopback roundtrips), and candidate inventory all passed.
+- **Unattended short trial (`test-results/unattended-m5klmvq1`, `--trial-seconds 60`) — FAILED (`inconclusive`)**:
+  - Matched candidate variant: `legacy` (`61e3efc706b2b7f1f5a85a519ef4759bbd270ef6d99226dff6d5f98a80c39e24`, version `3.0`).
+  - All three 300s idle windows met numeric and functional health targets (`safety_hold_ticks=0`, `visible_ticks_delta=0`):
+    - `idle_1` (300.06s): CPU `0.3699%`, max RSS `60,489,728 B`, max gap `5.14s`, 299 measured cycles / 28 saves.
+    - `idle_2` (300.08s): CPU `0.3966%`, max RSS `50,249,728 B`, max gap `5.09s`, 299 measured cycles / 28 saves.
+    - `idle_3` (300.08s): CPU `0.3666%`, max RSS `50,806,784 B`, max gap `5.09s`, 296 measured cycles / 29 saves, 1 real midnight day transition (`observed_day_transitions=1`, max tick duration `32.5ms`).
+  - **Soak failure (retained)**: `soak` aborted at sample 1 (`elapsed_seconds=0.0`) with `failure_code=revision_changed` (`ValueError`), causing `unattended.py --verify` to reject the run as `invalid_or_incomplete_evidence`.
+  - **Root cause**: `automatic` compiled Swift tests with `swift test --enable-code-coverage`, producing a coverage-instrumented test binary. When `soak` started, `regression_cycle()` invoked `swift test --skip-build` without `LLVM_PROFILE_FILE`, causing LLVM to emit an untracked `default.profraw` (`188,512 bytes`) in the repository root, which `exact_checkout()` correctly rejected as a dirty working tree.
+
+## 2. Fix and verified rerun `f4f06eafe6d16e993e9e29c4c07099a3cc0d93ef`
+
+- **Fix commit**: `f4f06eafe6d16e993e9e29c4c07099a3cc0d93ef` (`fix(qa): isolate periodic regression LLVM profile output in private scratch dir`).
+  - Extended `run_step()` with explicit `env` support and updated `regression_cycle()` to run inside a per-cycle private `tempfile.TemporaryDirectory(prefix="regression-", dir=out)` with `LLVM_PROFILE_FILE=<scratch>/llvm-%p-%m.profraw` and `PYTHONDONTWRITEBYTECODE=1`, cleaning up automatically on exit.
+  - Preserved `exact_checkout()` unchanged and made no `.gitignore` changes.
+  - Added regression tests compiling and executing a real coverage-instrumented Swift binary (`swiftc -profile-generate -profile-coverage-mapping`) to prove `default.profraw` is not emitted in repo root and scratch directories are removed, plus a real-repo `exact_checkout()` test verifying untracked `default.profraw`, tracked edits, and SHA changes are still rejected (95/95 Python tests pass).
+- **Hosted CI**: Foundation CI [#46688154311](https://github.com/kodlbegiko/NCHU-NetGuard/actions/runs/46688154311) for `f4f06eafe6d16e993e9e29c4c07099a3cc0d93ef` (first attempt cancelled at 15m runner queue timeout with 0 steps executed; rerun requested).
+- **Fresh unattended short trial (`test-results/unattended-qdpctyjr`, `--trial-seconds 60`) — VERIFIED `short_trial_only`**:
+  - Zero prior idle measurements reused. Clean git working tree before and after, zero `default.profraw`, zero leftover `regression-*` scratch directories.
+  - Candidate inventory: `legacy` (`61e3efc706b2b7f1f5a85a519ef4759bbd270ef6d99226dff6d5f98a80c39e24`, `3.0`), `module` (`202144f0115e8d5ae39d81a3d18d460642efe32f4751e7a409e98fa77f6ab150`, `3.0`); matched variant: `legacy`.
+  - Automated host profile: 12/12 pass, 11/11 log digests verified; isolated install, isolated lifecycle, and QA preflight (dual heartbeat + IPv4/IPv6 TCP/UDP loopback) all pass.
+  - Three 300s idle windows (all `numeric_target_met_review_required`, `safety_hold_ticks=0`, `visible_ticks_delta=0`):
+    - `idle_1` (300.09s): CPU `0.3932%`, max RSS `60,588,032 B`, max gap `5.08s`, 298 measured cycles / 27 saves.
+    - `idle_2` (300.10s): CPU `0.3865%`, max RSS `57,311,232 B`, max gap `5.11s`, 301 measured cycles / 29 saves.
+    - `idle_3` (300.07s): CPU `0.3633%`, max RSS `50,528,256 B`, max gap `5.09s`, 298 measured cycles / 28 saves.
+  - 60s soak (`short_trial_only`): elapsed `60.08s`, 2 samples, CPU `0.3828%`, max RSS `50,282,496 B`, 62 measured cycles / 5 saves, `safety_hold_ticks=0`.
+  - Periodic regressions: `1 cycle / 2 steps` (`make test` + `swift test --skip-build`), `status=recorded_pass`, log digests verified.
+  - Periodic diagnostics: `open_descriptors=4`, `descendant_count=0`, `zombie_descendants=0`, `physical_footprint_bytes=16,794,560`, `matching_diagnostic_reports=0`, `thread_rows=unavailable`, SQLite `history_validated_samples=1`, `database_bytes=20,480`.
+  - Independent verification (`unattended.py --verify test-results/unattended-qdpctyjr --expected-sha f4f06eafe6d16e993e9e29c4c07099a3cc0d93ef`): verified `status=short_trial_only`, `full_device_acceptance=false`, `release_authorized=false` (exit code `2` as expected for short trial).
+  - Remaining evidence gaps explicitly preserved: `independent_physical_traffic`, `provider_accounting`, `real_network_switching`, `real_sleep_wake`, `normal_mode_idle_performance`, `manual_accessibility_and_ux`, `independent_security_review`, `authorized_live_recovery_and_lifecycle`, `actual_energy_and_leak_analysis`, `resource_thread_rows_incomplete`. No 168h soak or release approval granted.
