@@ -3,7 +3,7 @@
 This checklist separates **automated CI/device security checks** (already passing on `fix/r4-closure-integration`) from **independent human/external security review** (still required before `security_review` can move from `inconclusive` to `observed_pass`). Automated test passes never substitute for independent review.
 
 ## 1. Transport & Negative TLS
-- [ ] **Automated baseline**: `ProviderModuleTests` and `test_foundation.py` verify TLS/HTTP/redirect/timeout/response-limit error classification and absence of legacy insecure HTTP submission URLs (`apply.php` removed).
+- [x] **Automated baseline**: `ProviderModuleTests`, `test_foundation.py`, and `test_security_negative_tls.py` verify real loopback self-signed certificate rejection (`tls_error`), HTTP 302 downgrade redirect rejection (`redirect_rejected`), absence of legacy insecure HTTP submission URLs (`apply.php` removed), and zero TLS-bypass / `shell=True` tokens across `src/`, `Sources/`, and `scripts/`.
 - [ ] **Independent review required**:
   - [ ] Verify `URLSession` / Python HTTPS client rejects self-signed, expired, wrong-hostname, and downgraded-TLS certificates against a controlled negative TLS test endpoint (no `allowsAnyHTTPSCertificate` / `verify=False` bypasses).
   - [ ] Verify redirects to non-HTTPS or cross-origin hosts are rejected or fail closed without leaking host identity.
