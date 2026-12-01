@@ -79,16 +79,17 @@ def stop_child(proc):
     except subprocess.TimeoutExpired:
         pass
 
-def run_step(out, id, argv, timeout, *, inconclusive_codes=(), marker=None):
+def run_step(out, id, argv, timeout, *, inconclusive_codes=(), marker=None, env=None):
     start = time.monotonic()
     path = out / "logs" / (id + ".log")
     reason, status, code = "exit", "fail", None
     proc = None
+    child_env = None if env is None else {**os.environ, **env}
     with path.open("xb") as log:
         try:
             proc = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    start_new_session=True)
+                                    start_new_session=True, env=child_env)
             size = 0
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)

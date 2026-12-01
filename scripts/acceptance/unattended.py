@@ -19,6 +19,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 
@@ -190,17 +191,26 @@ def health_summary(rows):
                                      else "no_measured_cycles_review_required")}
 
 
+REGRESSION_COMMANDS = (
+    ("python", ["make", "test"], 180),
+    ("swift", ["swift", "test", "--skip-build"], 600),
+)
+
+
 def regression_cycle(out, index, sha):
     exact_checkout(sha)
     rows = []
-    for suffix, argv, timeout in (
-        ("python", ["make", "test"], 180),
-        ("swift", ["swift", "test", "--skip-build"], 600)):
-        name = "regression_%02d_%s" % (index, suffix)
-        result = run_step(out, name, argv, timeout)
-        rows.append(result)
-        if result["status"] != "pass":
-            break
+    with tempfile.TemporaryDirectory(prefix="regression-", dir=out) as scratch:
+        env = {
+            "LLVM_PROFILE_FILE": str(Path(scratch) / "llvm-%p-%m.profraw"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        for suffix, argv, timeout in REGRESSION_COMMANDS:
+            name = "regression_%02d_%s" % (index, suffix)
+            result = run_step(out, name, argv, timeout, env=env)
+            rows.append(result)
+            if result["status"] != "pass":
+                break
     exact_checkout(sha)
     return rows
 

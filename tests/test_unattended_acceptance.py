@@ -2,6 +2,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,6 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/acceptance"))
+import run_all
 import unattended as runner
 
 
@@ -107,3 +110,79 @@ class UnattendedTests(unittest.TestCase):
             runner.write_json(out / "regressions.json", [])
             with self.assertRaises(ValueError):
                 runner.review_regressions(out, 60)
+
+    def test_regression_cycle_isolates_llvm_profile_and_cleans_scratch(self):
+        if shutil.which("swiftc") is None:
+            self.skipTest("swiftc unavailable")
+        root_profraw = ROOT / "default.profraw"
+        existed_before = root_profraw.exists()
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            out = base / "run"
+            out.mkdir(mode=0o700)
+            (out / "logs").mkdir(mode=0o700)
+            src = base / "cov_probe.swift"
+            binary = base / "cov_probe"
+            src.write_text('print("COV_PROBE_OK")\n', encoding="utf-8")
+            subprocess.run(
+                ["swiftc", "-profile-generate", "-profile-coverage-mapping", str(src), "-o", str(binary)],
+                check=True, capture_output=True, timeout=60,
+            )
+            # First prove the instrumented binary emits default.profraw when LLVM_PROFILE_FILE is unset.
+            unisolated = base / "unisolated"
+            unisolated.mkdir(mode=0o700)
+            clean_env = {k: v for k, v in os.environ.items() if k != "LLVM_PROFILE_FILE"}
+            subprocess.run([str(binary)], cwd=unisolated, env=clean_env, check=True, capture_output=True, timeout=30)
+            self.assertTrue((unisolated / "default.profraw").is_file())
+
+            # Now run through regression_cycle (which executes with cwd=ROOT) and verify isolation & cleanup.
+            commands = (
+                ("python", [sys.executable, "-c",
+                            'import os; assert os.environ.get("PYTHONDONTWRITEBYTECODE") == "1"; '
+                            'p = os.environ.get("LLVM_PROFILE_FILE", ""); '
+                            'assert "regression-" in p and p.endswith(".profraw")'], 30),
+                ("swift", [str(binary)], 30),
+            )
+            sha = "a" * 40
+            with patch.object(runner, "REGRESSION_COMMANDS", commands), \
+                    patch.object(runner, "revision", return_value=(sha, True)):
+                rows = runner.regression_cycle(out, 0, sha)
+            self.assertEqual([r["status"] for r in rows], ["pass", "pass"])
+            self.assertEqual(root_profraw.exists(), existed_before)
+            self.assertEqual(list(out.glob("regression-*")), [])
+            self.assertEqual(list(out.rglob("*.profraw")), [])
+
+    def test_exact_checkout_detects_revision_change_and_dirty_tree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+                       "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com"}
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, env=git_env)
+            (repo / "tracked.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True, env=git_env)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True, env=git_env)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            with patch.object(run_all, "ROOT", repo):
+                runner.exact_checkout(sha)
+                with self.assertRaises(ValueError):
+                    runner.exact_checkout("0" * 40)
+
+                # Untracked default.profraw must still be detected as dirty.
+                (repo / "default.profraw").write_bytes(b"profraw")
+                with self.assertRaises(ValueError):
+                    runner.exact_checkout(sha)
+                (repo / "default.profraw").unlink()
+                runner.exact_checkout(sha)
+
+                # Modified tracked file must also be detected as dirty.
+                (repo / "tracked.txt").write_text("v2\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    runner.exact_checkout(sha)
+                (repo / "tracked.txt").write_text("v1\n", encoding="utf-8")
+
+                # New commit changes HEAD SHA and must be rejected for the original SHA.
+                (repo / "tracked.txt").write_text("v2\n", encoding="utf-8")
+                subprocess.run(["git", "commit", "-q", "-am", "second"], cwd=repo, check=True, env=git_env)
+                with self.assertRaises(ValueError):
+                    runner.exact_checkout(sha)
