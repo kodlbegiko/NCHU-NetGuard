@@ -8,7 +8,7 @@ Baseline verified candidate: 07ca43ef09e1fd4fa661c1df5d0cf4a5eeb83140, [CI 45656
 |---|---|---|---|---|
 | R4-TRAFFIC | 1 / 1 | P0 | Actual independent route evidence, VPN dedup, dual stack and UDP compatibility, same-boundary <=1% error | In Progress; partition projection 140823d7, no live attribution |
 | R4-PROVIDER | 1 / 7 | P0 | Billing units/reset/identity, authoritative reconciliation, detailed error classification | In Progress; monotonic refresh gate and matched-evidence reconciliation da8e7d74; official/device evidence still required |
-| R4-SECURITY | 1 / 3 | P0 | Complete trust-boundary review, identity/lifecycle/race tests, negative TLS cases | In Progress; baseline CI is not full security audit |
+| R4-SECURITY | 1 / 3 | P0 | Complete trust-boundary review, identity/lifecycle/race tests, negative TLS cases | In Progress; automated isolation/CAS/NOFOLLOW/parser gates pass; [independent security review checklist](INDEPENDENT-SECURITY-REVIEW-CHECKLIST.md) separates automated vs external audit |
 | R4-RECOVERY | 1 / 3 | P0 | Exhaustive fault injection and authorization, real adapter and device rollback | In Progress; exact rollback evidence e05ea4c4; live mutation disabled |
 | R4-CONTRACT | 2 / 0 | P1 | Complete consumer inventory, semantic review and owner approval | In Progress; 47 production Swift files scanned; lexical inventory and drift test added; runtime consumption, external review and approval open |
 | R4-ARCH | 2 / 0 | P1 | Modular default, smaller runtime, boundaries and exact integration review | In Progress; both build variants passed baseline |
