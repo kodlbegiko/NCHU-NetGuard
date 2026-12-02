@@ -69,6 +69,7 @@ struct DashboardContext: Equatable {
     var interfaceName: String? = nil
     var latency: String = "未量測"
     var rateUnit = RateDisplayUnit.binaryBytes
+    var aggregateUsage: DailyScopeTotals? = nil
 }
 
 final class QuickPanelModel: ObservableObject {
@@ -327,7 +328,9 @@ struct QuickPanel: View {
 
     private var quotaCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(model.context.externalDownload != nil && model.context.externalUpload != nil ? "今日外部網路用量（本機觀測）" : "今日剩餘流量（本機估計）")
+            Text(state.download != nil && state.upload != nil ? "今日剩餘流量（本機估計）" :
+                 model.context.aggregateUsage != nil ? "今日全部網路用量（本機觀測）" :
+                 model.context.externalDownload != nil && model.context.externalUpload != nil ? "今日外部網路用量（本機觀測）" : "今日流量")
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             if let download = state.download, let upload = state.upload {
@@ -346,6 +349,13 @@ struct QuickPanel: View {
                     DashboardMetric(label: "上傳已用", value: gib(ul), tint: palette.upload)
                 }
                 Text("外部網路分類累計；實際配額未確認。").font(.caption).foregroundStyle(.secondary)
+            } else if let usage = model.context.aggregateUsage {
+                HStack(spacing: 12) {
+                    DashboardMetric(label: "下載合計", value: gib(usage.received), tint: palette.download)
+                    DashboardMetric(label: "上傳合計", value: gib(usage.sent), tint: palette.upload)
+                }
+                Text("包含今日各網路及未分類觀測；不是目前單一網路用量。配額未確認。")
+                    .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text("配額未確認")
                     .font(.title3.weight(.semibold))
@@ -736,6 +746,15 @@ struct DashboardOverview: View {
                             DashboardMetric(label: "上傳已用", value: gib(up), tint: palette.upload)
                         }
                         Text("外部分類累計；實際配額未確認。").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if let usage = context.aggregateUsage {
+                    DashboardCard(title: "今日全部網路用量（本機觀測）") {
+                        HStack {
+                            DashboardMetric(label: "下載合計", value: gib(usage.received), tint: palette.download)
+                            DashboardMetric(label: "上傳合計", value: gib(usage.sent), tint: palette.upload)
+                        }
+                        Text("網路分類未確認或分類用量不足；包含今日所有網路及未分類觀測，並非目前單一網路用量。")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
                     DashboardCard(title: "今日流量") {

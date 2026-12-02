@@ -332,6 +332,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     private var dailyScopeCoverage = DailyScopeCoverage()
     private var clockHeld = false
 
+    private func nonQuotaUsageDisplay() -> NonQuotaUsageDisplay? {
+        guard isConnected, workflowPowerGuard.allowsSampling, !isQuotaRestricted else { return nil }
+        let observed = !clockHeld && currentDateString == getTodayString() &&
+            !accountingOverflow && !persistenceBlocked && measuredSampleCount > 0
+        return NonQuotaUsageDisplay.select(scope: sampledScopes[activeInterface] ?? .unknown,
+            ledger: trafficLedger, todayObserved: observed,
+            externalObserved: hasLocalScopeEvidence(.external))
+    }
+
     private func hasLocalScopeEvidence(_ scope: NetworkScope) -> Bool {
         !clockHeld && currentDateString == getTodayString() && !accountingOverflow &&
         !persistenceBlocked && scopedHistoryEligible && measuredSampleCount > 0 &&
@@ -1296,16 +1305,16 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         let fresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
         let speed = activeSpeedMeasured && fresh && workflowPowerGuard.allowsSampling
             ? "↓ " + formatSpeed(currentDownSpeed) + "   ↑ " + formatSpeed(currentUpSpeed) : "未量測"
-        let externalAvailable = isConnected && workflowPowerGuard.allowsSampling &&
-            scope == .external && !isQuotaRestricted && hasLocalScopeEvidence(.external)
+        let nonQuota = nonQuotaUsageDisplay()
         let pingFresh = lastPingUptime.map { now >= $0 && now - $0 <= 120 } ?? false
         let context = DashboardContext(
-            externalDownload: externalAvailable ? UInt64(exactly: extTodayInBytes) : nil,
-            externalUpload: externalAvailable ? UInt64(exactly: extTodayOutBytes) : nil,
+            externalDownload: nonQuota?.kind == .external ? nonQuota?.totals.received : nil,
+            externalUpload: nonQuota?.kind == .external ? nonQuota?.totals.sent : nil,
             interfaceName: isConnected && workflowPowerGuard.allowsSampling && !activeInterface.isEmpty ? activeInterface : nil,
             latency: isConnected && pingFresh && pingLatencyMs >= 0 && workflowPowerGuard.allowsOptionalProbes
                 ? String(format: "最近量測延遲 %.1f ms", pingLatencyMs) : "延遲未量測或已過期",
-            rateUnit: rateDisplayUnit)
+            rateUnit: rateDisplayUnit,
+            aggregateUsage: nonQuota?.kind == .allObserved ? nonQuota?.totals : nil)
         if quickPanelModel.context != context { quickPanelModel.context = context }
         let state = QuickPanelState(networkName: scope == .unknown ? "網路歸屬未確認" : networkTypeName,
             connectionKnown: isConnected && workflowPowerGuard.allowsSampling,
@@ -2129,6 +2138,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         let speedStr = activeSpeedMeasured && rateFresh && !clockHeld && workflowPowerGuard.allowsSampling
             ? String(format: "↓ %@   ↑ %@", formatSpeed(currentDownSpeed), formatSpeed(currentUpSpeed)) : "未量測"
         let extTotal = extTodayInBytes + extTodayOutBytes
+        let nonQuota = nonQuotaUsageDisplay()
         
         let forecast = forecastPresentation()
         let runoutText = forecast.message
@@ -2139,7 +2149,12 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             "isCampusWifi": isCampusWifi,
             "isQuotaRestricted": isQuotaRestricted,
             "localEstimateAvailable": localQuotaAssessment() != nil,
-            "externalUsageAvailable": !isQuotaRestricted && hasLocalScopeEvidence(.external),
+            "externalUsageAvailable": nonQuota?.kind == .external,
+            "nonQuotaUsageAvailable": nonQuota != nil,
+            "nonQuotaAggregate": nonQuota?.kind == .allObserved,
+            "nonQuotaDlStr": nonQuota.map { formatBytes(Double($0.totals.received)) } ?? "未量測",
+            "nonQuotaUlStr": nonQuota.map { formatBytes(Double($0.totals.sent)) } ?? "未量測",
+            "nonQuotaTotalStr": nonQuota.map { formatBytes(Double($0.totals.received) + Double($0.totals.sent)) } ?? "未量測",
             "networkTypeName": networkTypeName,
             "providerStatus": providerStatusText,
             "focusEnabled": workflowPowerGuard.focusEnabled,
@@ -3186,33 +3201,38 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 setTitle(String(format: "%@ %.2f GiB", statusIcon, displayGB))
             }
         } else {
-            // 非宿網 / 外部網路模式 (無配額限制，暢連無負擔)
-            guard hasLocalScopeEvidence(.external),
-                  displayMode != 0 || sampledScopes[activeInterface] == .external else {
+            // Preserve real observed usage without guessing network identity.
+            guard let usage = nonQuotaUsageDisplay() else {
                 if displayMode == 0 {
-                    showDashboard(upload: "↑ —", download: "↓ —", description: tr("網路歸屬或本機用量未確認", "Network or local usage unknown"))
-                } else { setTitle(tr("流量未確認", "Usage unknown")) }
+                    showDashboard(upload: "↑ —", download: "↓ —",
+                        description: tr("網路歸屬或本機用量未確認", "Network or local usage unknown"))
+                } else if displayMode == 2 {
+                    setTitle(rateText)
+                } else {
+                    setTitle(tr("流量未確認", "Usage unknown"))
+                }
                 return
             }
-            let extTotalBytes = extTodayInBytes + extTodayOutBytes
-            let extTotalStr = formatBytes(extTotalBytes)
-            let statusIcon = "⚡"
-            
+            let aggregate = usage.kind == .allObserved
+            let dl = formatBytes(Double(usage.totals.received))
+            let ul = formatBytes(Double(usage.totals.sent))
+            let total = formatBytes(Double(usage.totals.received) + Double(usage.totals.sent))
+            let prefix = aggregate ? tr("總 ", "All ") : tr("用 ", "Used ")
+            let description = aggregate
+                ? tr("今日全部網路本機已觀測合計，含未分類；非目前單一網路用量", "All networks today, locally observed, including unclassified; not current network alone")
+                : tr("今日外部網路分類累計，本機觀測；實際配額未確認", "External usage today, locally observed; quota unknown")
             switch displayMode {
             case 0:
-                showDashboard(upload: tr("↑ 用 ", "↑ Used ") + formatBytes(extTodayOutBytes),
-                    download: tr("↓ 用 ", "↓ Used ") + formatBytes(extTodayInBytes),
-                    description: tr("今日外部網路分類累計，本機觀測；實際配額未確認", "External usage today, locally observed; quota unknown"), status: tr("用量", "Used"))
-            case 1:
-                setTitle(String(format: tr("%@ 已用 %@", "%@ Used %@"), statusIcon, extTotalStr))
+                showDashboard(upload: "↑ " + prefix + ul,
+                    download: "↓ " + prefix + dl, description: description,
+                    status: aggregate ? tr("未分類", "Scope ?") : tr("用量", "Used"))
             case 2:
                 setTitle(rateText)
-            case 3:
-                setTitle(String(format: "🟢 %@", extTotalStr))
-            case 4:
-                setTitle(extTotalStr)
             default:
-                setTitle(String(format: "%@ %@", statusIcon, extTotalStr))
+                // Even compact modes must distinguish all-network totals.
+                setTitle(prefix + total)
+                if button.toolTip != description { button.toolTip = description }
+                button.setAccessibilityLabel(description + "; " + total)
             }
         }
     }

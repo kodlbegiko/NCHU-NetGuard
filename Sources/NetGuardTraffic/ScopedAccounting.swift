@@ -229,3 +229,21 @@ public struct ManualScopeSelection: Equatable, Sendable {
         sample.identity == identity && sample.counterGeneration == generation
     }
 }
+
+
+/// Presentation only. Unknown scope is never promoted to external.
+/// Aggregate includes all observed physical interfaces and scopes today.
+public struct NonQuotaUsageDisplay: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable { case external, allObserved }
+    public let kind: Kind
+    public let totals: DailyScopeTotals
+
+    public static func select(scope: NetworkScope, ledger: DailyTrafficLedger,
+                              todayObserved: Bool, externalObserved: Bool) -> Self? {
+        guard todayObserved, scope == .external || scope == .unknown else { return nil }
+        if scope == .external && externalObserved {
+            return Self(kind: .external, totals: ledger.totals(for: .external))
+        }
+        return Self(kind: .allObserved, totals: ledger.aggregate)
+    }
+}
