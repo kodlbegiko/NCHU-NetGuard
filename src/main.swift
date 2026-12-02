@@ -3434,10 +3434,21 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         return sample
     }
 
+    private func freshManualScopeCandidate() -> ScopedInterfaceSample? {
+        guard isConnected, workflowPowerGuard.allowsSampling else { return nil }
+        let samples = readScopedInterfaces()
+        let candidates = samples.filter { $0.counters.interfaceID == activeInterface }
+        guard candidates.count == 1, let sample = candidates.first,
+              ManualScopeSelection(scope: .dorm, sample: sample) != nil else { return nil }
+        lastConnectionSamples = samples
+        lastSampleUptime = ProcessInfo.processInfo.systemUptime
+        return sample
+    }
+
     private func setManualScope(_ scope: NetworkScope?) {
         let next: ManualScopeSelection?
         if let scope {
-            guard let sample = manualScopeCandidate(),
+            guard let sample = manualScopeCandidate() ?? freshManualScopeCandidate(),
                   let selection = ManualScopeSelection(scope: scope, sample: sample) else { return }
             next = selection
         } else {
@@ -3445,7 +3456,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
         clearManualScope()
         manualScopeSelection = next
-        sampledScopes.removeValue(forKey: activeInterface)
+        if let scope, next != nil {
+            sampledScopes[activeInterface] = scope
+        } else {
+            sampledScopes.removeValue(forKey: activeInterface)
+        }
         activeSpeedMeasured = false
         predictionEngine.reset()
         providerObservation = nil
