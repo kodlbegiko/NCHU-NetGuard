@@ -93,67 +93,192 @@ final class NetworkProfilesModel: ObservableObject {
     @Published var contextID = UUID()
     @Published var message = "尚未啟用 Wi-Fi 名稱辨識"
     @Published var saved: [SavedNetworkProfile] = []
+    @Published var matchedProfileID: String?
     var setEnabled: (Bool) -> Void = { _ in }
     var requestPermission: () -> Void = {}
-    var save: (UUID, String, NetworkScope, Bool) -> Void = { _, _, _, _ in }
-    var forget: (String) -> Void = { _ in }
+    // Return failure instead of closing an editor whose changes were rejected.
+    var save: (UUID, String, NetworkScope, Bool, Bool) -> Bool = { _, _, _, _, _ in false }
+    var editSaved: (SavedNetworkProfile, String, NetworkScope) -> Bool = { _, _, _ in false }
+    var forget: (String) -> Bool = { _ in false }
+}
+
+/// Local draft. A collapse is a deliberate commit, not an onDisappear side
+/// effect. Opening, closing an unchanged draft, and cancelling never reclassify.
+struct NetworkProfileDraft {
+    let contextID: UUID
+    let originalName: String
+    let originalCategory: NetworkScope
+    let originalRemember: Bool
+    var name: String
+    var category: NetworkScope
+    var remember: Bool
+
+    init(model: NetworkProfilesModel) {
+        contextID = model.contextID
+        originalName = model.alias ?? ""
+        originalCategory = model.scope
+        originalRemember = model.matchedProfileID != nil && model.canRemember
+        name = originalName
+        category = originalCategory
+        remember = originalRemember
+    }
+
+    var normalizedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var dirty: Bool { normalizedName != originalName || category != originalCategory || remember != originalRemember }
+
+    func commit(to model: NetworkProfilesModel) -> String? {
+        guard dirty else { return nil }
+        guard contextID == model.contextID, model.canEdit else {
+            return "網路已變更或暫無有效採樣；未儲存。請取消後重新編輯。"
+        }
+        guard normalizedName.isEmpty ? !remember : SavedNetworkProfile.validName(normalizedName) else {
+            return "名稱無效；記住網路時須輸入有效名稱。"
+        }
+        guard !remember || model.canRemember else { return "目前無法記住此網路，請取消記住選項。" }
+        guard model.save(contextID, normalizedName, category, remember, category != originalCategory) else {
+            return "無法儲存；請確認目前連線與設定檔狀態。"
+        }
+        return nil
+    }
 }
 
 struct NetworkProfileEditor: View {
     @ObservedObject var model: NetworkProfilesModel
     var showSaved = false
-    @State private var name = ""
-    @State private var category = NetworkScope.unknown
-    @State private var remember = false
-    @State private var editingContext: UUID?
+    @State private var expanded = false
+    @State private var draft: NetworkProfileDraft?
+    @State private var error: String?
     @State private var pendingDelete: SavedNetworkProfile?
+    @State private var editingSaved: SavedNetworkProfile?
+    @State private var savedName = ""
+    @State private var savedCategory = NetworkScope.unknown
 
     private func label(_ scope: NetworkScope) -> String {
         switch scope {
         case .dorm: return "宿網（本機估計）"
         case .campusWifi: return "校園 Wi-Fi（本機估計）"
         case .external: return "外部網路"
-        case .unknown: return "不指定分類"
+        case .unknown: return "自動辨識／不指定"
         }
     }
-    private func resetDraft() {
-        name = model.alias ?? model.ssid ?? ""
-        category = model.suggested ?? model.scope
-        remember = false
-        editingContext = model.contextID
+
+    private func toggleEditor() {
+        if !expanded {
+            draft = NetworkProfileDraft(model: model)
+            error = nil
+            expanded = true
+        } else {
+            if let draft, let issue = draft.commit(to: model) {
+                error = issue
+                return
+            }
+            expanded = false
+            draft = nil
+            error = nil
+        }
+    }
+
+    private func cancel() {
+        draft = nil
+        error = nil
+        expanded = false
+    }
+
+    private func edit(_ profile: SavedNetworkProfile) {
+        editingSaved = profile
+        savedName = profile.alias
+        savedCategory = profile.category
+        error = nil
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if let ssid = model.ssid {
-                Label(ssid, systemImage: "wifi").font(.subheadline.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let alias = model.alias { LabeledContent("自訂名稱", value: alias) }
-            LabeledContent("目前分類", value: label(model.scope))
-            Toggle("辨識 Wi-Fi 名稱", isOn: Binding(get: { model.enabled }, set: model.setEnabled))
-            if model.enabled && model.ssid == nil {
-                Button("允許／重新讀取 Wi-Fi 名稱", action: model.requestPermission)
-                Text("macOS 可能要求定位服務授權；不讀取 GPS 座標。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Text(model.message).font(.caption).foregroundStyle(.secondary)
-            if model.canEdit {
-                TextField("自訂網路名稱", text: $name)
-                    .textFieldStyle(.roundedBorder)
-                Picker("本次連線分類", selection: $category) {
-                    ForEach(NetworkScope.allCases, id: \.self) { Text(label($0)).tag($0) }
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: toggleEditor) {
+                HStack(spacing: 8) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text("網路名稱與分類").font(.subheadline.weight(.medium))
+                    Spacer(minLength: 6)
+                    if expanded && draft?.dirty == true {
+                        Text("收合並儲存").font(.caption).foregroundStyle(.secondary)
+                    } else if !expanded {
+                        Text("編輯").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-                if model.canRemember {
-                    Toggle("記住名稱及分類提示", isOn: $remember)
-                    Text("重新連線時僅以相同 Wi-Fi 證據顯示名稱與分類建議，不自動套用校園配額。")
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("網路名稱與分類")
+            .accessibilityValue(expanded ? "已展開" : "已收合")
+            .accessibilityHint(expanded ? "收合並儲存有效修改" : "展開編輯")
+            if expanded {
+                if let ssid = model.ssid {
+                    Label(ssid, systemImage: "wifi").font(.subheadline.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                LabeledContent("目前分類", value: label(model.scope))
+                if let suggestion = model.suggested {
+                    Text("設定檔分類提示：" + label(suggestion))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Toggle("辨識 Wi-Fi 名稱", isOn: Binding(get: { model.enabled }, set: model.setEnabled))
+                    .disabled(draft?.dirty == true)
+                if model.enabled && model.ssid == nil {
+                    Button("允許／重新讀取 Wi-Fi 名稱", action: model.requestPermission)
+                        .disabled(draft?.dirty == true)
+                    Text("macOS 可能要求定位服務授權；不讀取 GPS 座標。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text(model.message).font(.caption).foregroundStyle(.secondary)
+                if model.canEdit, let current = draft, current.contextID == model.contextID {
+                    HStack {
+                        TextField(model.ssid ?? "自訂網路名稱（選填）", text: Binding(
+                            get: { draft?.name ?? "" }, set: { draft?.name = $0 }))
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("自訂網路名稱")
+                        if !current.name.isEmpty {
+                            Button { draft?.name = ""; draft?.remember = false } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除本次自訂名稱")
+                            .help("清除本次自訂名稱；已記住的名稱須另行忘記")
+                        }
+                    }
+                    Picker("本次連線分類", selection: Binding(
+                        get: { draft?.category ?? .unknown }, set: { draft?.category = $0 })) {
+                        ForEach(NetworkScope.allCases, id: \.self) { Text(label($0)).tag($0) }
+                    }
+                    if model.canRemember {
+                        Toggle("記住名稱及分類提示", isOn: Binding(
+                            get: { draft?.remember ?? false }, set: { draft?.remember = $0 }))
+                    }
+                    Text("收合即儲存；分類只影響後續觀測，不改寫歷史。取消記住不會刪除舊設定檔。")
                         .font(.caption2).foregroundStyle(.secondary)
+                } else if draft?.contextID != model.contextID {
+                    Text("連線資訊已更新；原草稿不會套用到其他網路。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("放棄草稿並重新讀取") {
+                        draft = NetworkProfileDraft(model: model)
+                        error = nil
+                    }
                 }
-                Button("儲存本次網路設定") {
-                    if let editingContext { model.save(editingContext, name, category, remember && model.canRemember) }
+                HStack {
+                    Button("取消", action: cancel).buttonStyle(.borderless)
+                    Spacer()
+                    if let id = model.matchedProfileID,
+                       let profile = model.saved.first(where: { $0.id == id }) {
+                        Button("忘記此網路", role: .destructive) { pendingDelete = profile }
+                            .buttonStyle(.borderless)
+                    }
                 }
-                .disabled(editingContext != model.contextID || !SavedNetworkProfile.validName(name.trimmingCharacters(in: .whitespacesAndNewlines)))
-                Text("不改變 macOS 網路設定，也不追溯重分配流量。").font(.caption2).foregroundStyle(.secondary)
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if showSaved {
                 Divider()
@@ -162,25 +287,56 @@ struct NetworkProfileEditor: View {
                     Text("尚無設定檔").font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(model.saved) { profile in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(profile.alias)
-                            Text(profile.ssid + " · " + label(profile.category))
-                                .font(.caption).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(profile.alias)
+                                Text(profile.ssid + " · " + label(profile.category))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button { edit(profile) } label: { Image(systemName: "pencil") }
+                                .accessibilityLabel("編輯 " + profile.alias)
+                                .disabled(expanded && draft?.dirty == true)
+                            Button { pendingDelete = profile } label: { Image(systemName: "trash") }
+                                .accessibilityLabel("忘記 " + profile.alias)
                         }
-                        Spacer()
-                        Button { pendingDelete = profile } label: { Image(systemName: "trash") }
-                            .accessibilityLabel("忘記 " + profile.alias)
+                        if editingSaved?.id == profile.id {
+                            TextField("自訂名稱", text: $savedName).textFieldStyle(.roundedBorder)
+                            Picker("分類提示", selection: $savedCategory) {
+                                ForEach(NetworkScope.allCases, id: \.self) { Text(label($0)).tag($0) }
+                            }
+                            HStack {
+                                Button("取消") { editingSaved = nil; error = nil }
+                                Spacer()
+                                Button("完成") {
+                                    guard let original = editingSaved else { return }
+                                    if model.editSaved(original, savedName, savedCategory) {
+                                        editingSaved = nil
+                                        error = nil
+                                    } else { error = "設定檔已變更或無法儲存。" }
+                                }
+                                .disabled(!SavedNetworkProfile.validName(savedName.trimmingCharacters(in: .whitespacesAndNewlines)))
+                            }
+                            Text("只修改已記住的名稱及分類提示，不套用本次連線分類。")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
         }
-        .onAppear(perform: resetDraft)
-        .onChange(of: model.contextID) { _ in resetDraft() }
+        .onChange(of: model.contextID) { _ in
+            if expanded && draft?.dirty != true { draft = NetworkProfileDraft(model: model) }
+        }
         .confirmationDialog("忘記此網路設定檔？", isPresented: Binding(
             get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })) {
                 Button("忘記", role: .destructive) {
-                    if let pendingDelete { model.forget(pendingDelete.id) }
+                    if let pendingDelete {
+                        if model.forget(pendingDelete.id) {
+                            editingSaved = nil
+                            cancel()
+                        } else { error = "無法移除設定檔。" }
+                    }
                     pendingDelete = nil
                 }
                 Button("取消", role: .cancel) { pendingDelete = nil }
@@ -356,7 +512,6 @@ struct QuickPanel: View {
     let openAdvanced: () -> Void
     var embedded = false
     var profiles: NetworkProfilesModel? = nil
-    @State private var showProfiles = false
     @State private var showDetails = false
 
     private var state: QuickPanelState { model.state }
@@ -383,9 +538,7 @@ struct QuickPanel: View {
                 VStack(alignment: .leading, spacing: QuickPanelStyle.spacing) {
                     header
                     if let profiles {
-                        DisclosureGroup("網路名稱與分類", isExpanded: $showProfiles) {
-                            NetworkProfileEditor(model: profiles).padding(.top, 8)
-                        }.modifier(PanelSurface())
+                        NetworkProfileEditor(model: profiles).modifier(PanelSurface())
                     }
                     quotaCard
                     trafficCard

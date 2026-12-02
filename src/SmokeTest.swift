@@ -81,6 +81,28 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         fixtureProfiles.ssid = "Fixture Wi-Fi"
         fixtureProfiles.canEdit = true
         fixtureProfiles.canRemember = true
+        var saves = 0
+        var appliedScope = false
+        fixtureProfiles.save = { _, _, _, _, applyScope in
+            saves += 1
+            appliedScope = applyScope
+            return true
+        }
+        var draft = NetworkProfileDraft(model: fixtureProfiles)
+        guard draft.commit(to: fixtureProfiles) == nil, saves == 0 else { fail("unchanged profile draft") }
+        draft.name = "Fixture alias"
+        guard draft.commit(to: fixtureProfiles) == nil, saves == 1, !appliedScope else { fail("name only profile edit") }
+        draft.category = .external
+        guard draft.commit(to: fixtureProfiles) == nil, saves == 2, appliedScope else { fail("explicit classification") }
+        fixtureProfiles.contextID = UUID()
+        guard draft.commit(to: fixtureProfiles) != nil, saves == 2 else { fail("stale profile draft") }
+        draft = NetworkProfileDraft(model: fixtureProfiles)
+        draft.remember = true
+        guard draft.commit(to: fixtureProfiles) != nil, saves == 2 else { fail("empty remembered name") }
+        draft.name = "Fixture alias"
+        fixtureProfiles.save = { _, _, _, _, _ in false }
+        guard draft.commit(to: fixtureProfiles) != nil else { fail("profile save failure") }
+        fixtureProfiles.save = { _, _, _, _, _ in false }
         let quick = QuickPanelModel()
         quick.state = QuickPanelState(networkName: "Fixture campus", connectionKnown: true, scope: .dorm,
             received: 1024, sent: 512, receiveLimit: 7 * 1_073_741_824, sendLimit: 4 * 1_073_741_824,

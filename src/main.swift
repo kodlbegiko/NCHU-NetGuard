@@ -334,10 +334,13 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
         networkProfiles.setEnabled = { [weak self] value in self?.setWiFiNamesEnabled(value) }
         networkProfiles.requestPermission = { [weak self] in self?.requestWiFiNamePermission() }
-        networkProfiles.save = { [weak self] token, name, scope, remember in
-            self?.saveNetworkProfile(token: token, name: name, scope: scope, remember: remember)
+        networkProfiles.save = { [weak self] token, name, scope, remember, applyScope in
+            self?.saveNetworkProfile(token: token, name: name, scope: scope, remember: remember, applyScope: applyScope) ?? false
         }
-        networkProfiles.forget = { [weak self] id in self?.forgetNetworkProfile(id) }
+        networkProfiles.editSaved = { [weak self] profile, name, scope in
+            self?.editSavedNetworkProfile(profile, name: name, scope: scope) ?? false
+        }
+        networkProfiles.forget = { [weak self] id in self?.forgetNetworkProfile(id) ?? false }
         if networkProfiles.enabled {
             let manager = CLLocationManager()
             wifiLocationManager = manager
@@ -359,6 +362,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         networkProfiles.ssid = nil
         networkProfiles.alias = nil
         networkProfiles.suggested = nil
+        networkProfiles.matchedProfileID = nil
         networkProfiles.canEdit = false
         networkProfiles.canRemember = false
         networkProfiles.contextID = UUID()
@@ -478,6 +482,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         if networkProfiles.alias != alias { networkProfiles.alias = alias }
         if networkProfiles.scope != scope { networkProfiles.scope = scope }
         if networkProfiles.suggested != matched?.category { networkProfiles.suggested = matched?.category }
+        if networkProfiles.matchedProfileID != matched?.id { networkProfiles.matchedProfileID = matched?.id }
         if networkProfiles.canEdit != canEdit { networkProfiles.canEdit = canEdit }
         if networkProfiles.canRemember != canRemember { networkProfiles.canRemember = canRemember }
         let message: String
@@ -491,50 +496,78 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         if networkProfiles.message != message { networkProfiles.message = message }
     }
 
-    private func saveNetworkProfile(token: UUID, name: String, scope: NetworkScope, remember: Bool) {
+    private func persistNetworkProfiles(_ rows: [SavedNetworkProfile]) -> Bool {
+        guard !profileRestoreInvalid, let data = try? JSONEncoder().encode(rows),
+              SavedNetworkProfile.restore(data) != nil else { return false }
+        UserDefaults.standard.set(data, forKey: "NetGuard.networkProfiles")
+        networkProfiles.saved = rows
+        return true
+    }
+
+    private func saveNetworkProfile(token: UUID, name: String, scope: NetworkScope,
+                                    remember: Bool, applyScope: Bool) -> Bool {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard token == networkProfiles.contextID, let candidate = manualScopeCandidate(),
-              profileCandidate?.matches(candidate) == true, SavedNetworkProfile.validName(name),
+              profileCandidate?.matches(candidate) == true,
+              name.isEmpty ? !remember : SavedNetworkProfile.validName(name),
               let identity = ManualScopeSelection(scope: .external, sample: candidate) else {
-            networkProfiles.message = "連線已變更或名稱不合法；請重新確認"
-            return
+            return false
         }
         if remember {
-            guard networkProfiles.canRemember, let id = wifiEvidenceID, let ssid = networkProfiles.ssid,
-                  let profile = SavedNetworkProfile(id: id, ssid: ssid, alias: name, category: scope) else { return }
+            guard networkProfiles.canRemember, let id = wifiEvidenceID, let ssid = networkProfiles.ssid else { return false }
+            // A name-only edit must not overwrite a previously saved classification hint.
+            let savedScope = applyScope ? scope : networkProfiles.saved.first(where: { $0.id == id })?.category ?? scope
+            guard let profile = SavedNetworkProfile(id: id, ssid: ssid, alias: name, category: savedScope) else { return false }
             var rows = networkProfiles.saved.filter { $0.id != id }
-            guard rows.count < 100 else { networkProfiles.message = "設定檔已達 100 筆上限"; return }
+            guard rows.count < 100 else { return false }
             rows.append(profile)
-            guard let data = try? JSONEncoder().encode(rows), SavedNetworkProfile.restore(data) != nil else { return }
-            UserDefaults.standard.set(data, forKey: "NetGuard.networkProfiles")
-            networkProfiles.saved = rows
+            guard persistNetworkProfiles(rows) else { return false }
         }
         profileSession = identity
-        profileSessionAlias = name
+        profileSessionAlias = name.isEmpty ? nil : name
         profileSessionFingerprint = wifiEvidenceID
-        // Existing explicit local-scope action; never auto-apply a saved profile.
-        setManualScope(scope == .unknown ? nil : scope)
+        if applyScope { setManualScope(scope == .unknown ? nil : scope) }
         syncNetworkProfileContext()
         networkProfiles.contextID = UUID()
         updateStatusBar()
         updateQuickPanel()
+        return true
     }
 
-    private func forgetNetworkProfile(_ id: String) {
-        guard !profileRestoreInvalid else { return }
-        let rows = networkProfiles.saved.filter { $0.id != id }
-        guard let data = try? JSONEncoder().encode(rows) else { return }
-        UserDefaults.standard.set(data, forKey: "NetGuard.networkProfiles")
-        networkProfiles.saved = rows
+    private func editSavedNetworkProfile(_ original: SavedNetworkProfile, name: String, scope: NetworkScope) -> Bool {
+        guard let index = networkProfiles.saved.firstIndex(where: { $0.id == original.id }),
+              networkProfiles.saved[index] == original,
+              let replacement = SavedNetworkProfile(id: original.id, ssid: original.ssid,
+                  alias: name.trimmingCharacters(in: .whitespacesAndNewlines), category: scope) else { return false }
+        var rows = networkProfiles.saved
+        rows[index] = replacement
+        guard persistNetworkProfiles(rows) else { return false }
+        if wifiEvidenceID == original.id {
+            // Show the edited saved name, without changing the current accounting scope.
+            profileSession = nil
+            profileSessionAlias = nil
+            profileSessionFingerprint = nil
+        }
+        syncNetworkProfileContext()
+        networkProfiles.contextID = UUID()
+        updateStatusBar()
+        updateQuickPanel()
+        return true
+    }
+
+    private func forgetNetworkProfile(_ id: String) -> Bool {
+        guard networkProfiles.saved.contains(where: { $0.id == id }),
+              persistNetworkProfiles(networkProfiles.saved.filter { $0.id != id }) else { return false }
         if wifiEvidenceID == id {
             profileSession = nil
             profileSessionAlias = nil
             profileSessionFingerprint = nil
-            networkProfiles.contextID = UUID()
         }
         syncNetworkProfileContext()
+        networkProfiles.contextID = UUID()
         updateStatusBar()
         updateQuickPanel()
+        return true
     }
 
     var statusItem: NSStatusItem!
