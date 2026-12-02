@@ -90,14 +90,21 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         management.automation = AutomationSnapshot(alertsEnabled: false, focusEnabled: false,
             sleeping: false, assessment: nil, ledger: QuotaAlertLedger(),
             day: "2026-11-25", ledgerStatus: "Fixture")
-        host(ManagementView(model: management, refresh: {}, openProvider: {},
+        let fixtureManagement = ManagementView(model: management, refresh: {}, openProvider: {},
             setAlerts: { _ in }, setFocus: { _ in }, saveObservationRules: { _ in }, setHistoryEnabled: { _ in }, setAgentHistoryEnabled: { _ in }, reloadAgentHistory: {}, deleteAgentHistory: {},
             setProcessBackground: { _ in }, reloadHistory: {}, testDNS: {}, measureFlow: { _ in },
             configureTrafficEvents: { _ in }, setEventNotifications: { _ in }, saveEventArchive: {}, loadEventArchive: {},
             clearEventArchive: {}, clearTrafficEvents: {}, startConnectionSession: { _, _ in },
             stopConnectionSession: {}, saveConnectionArchive: {}, loadConnectionArchive: {},
-            deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}),
-            title: "Smoke · Management", width: 540, height: 510)
+            deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}, centerPage: .network)
+        let center = CenterNavigation()
+        center.page = .network
+        guard CenterPage.allCases.count == 8, !CenterPage.overview.usesManagement,
+              !CenterPage.history.usesManagement, !CenterPage.settings.usesManagement,
+              CenterPage.ai.usesManagement, CenterPage.network.usesManagement else { fail("center routing") }
+        host(ManagementCenter(navigation: center, select: { center.page = $0 },
+            content: { _ in AnyView(fixtureManagement) }),
+            title: "Smoke · Management", width: 900, height: 620)
 
         guard let row = try? HistoryDay(day: "2026-11-24", total: 15, download: 10, upload: 5) else {
             fail("history fixture")

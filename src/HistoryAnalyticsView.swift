@@ -159,8 +159,12 @@ struct HistoryTrafficChart: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("每日流量").font(.subheadline.weight(.medium))
                 Spacer()
-                Text(String(format: "最高 %.2f GiB", Double(period.rows.compactMap { $0.record?.total }.max() ?? 0) / 1_073_741_824))
-                    .font(.caption).foregroundStyle(.secondary)
+                if let peak = period.rows.compactMap({ $0.record?.total }).max() {
+                    Text(String(format: "最高 %.2f GiB", Double(peak) / 1_073_741_824))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("無紀錄").font(.caption).foregroundStyle(.secondary)
+                }
             }
             HStack(alignment: .bottom, spacing: period.rows.count > 30 ? 1 : 3) {
                 ForEach(period.rows) { row in
@@ -171,8 +175,8 @@ struct HistoryTrafficChart: View {
                                 Capsule().strokeBorder(record.download == nil ? Color.orange : Color.secondary, lineWidth: 1)
                                     .frame(height: 4)
                             } else if let dl = record.download, let ul = record.upload {
-                                Rectangle().fill(Color.teal).frame(height: barHeight(ul))
-                                Rectangle().fill(Color.accentColor).frame(height: barHeight(dl))
+                                Rectangle().fill(Color.purple).frame(height: barHeight(ul))
+                                Rectangle().fill(Color.blue).frame(height: barHeight(dl))
                             } else {
                                 Rectangle().fill(Color.orange.opacity(0.75)).frame(height: barHeight(record.total))
                             }
@@ -193,8 +197,8 @@ struct HistoryTrafficChart: View {
             }
             .font(.caption2).foregroundStyle(.secondary)
             HStack(spacing: 9) {
-                Label("下載", systemImage: "square.fill").foregroundStyle(Color.accentColor)
-                Label("上傳", systemImage: "square.fill").foregroundStyle(Color.teal)
+                Label("下載", systemImage: "square.fill").foregroundStyle(Color.blue)
+                Label("上傳", systemImage: "square.fill").foregroundStyle(Color.purple)
                 Label("未分類", systemImage: "square.fill").foregroundStyle(Color.orange)
                 Label("無紀錄", systemImage: "minus")
                 Label("零", systemImage: "capsule")

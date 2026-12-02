@@ -61,6 +61,7 @@ struct ManagementView: View {
     let deleteConnectionArchive: (UUID) -> Void
     let setHistoryRetention: (Int) -> Void
     let deleteHistory: () -> Void
+    var centerPage: CenterPage? = nil
     @State private var tab = 0
     @State private var showAgentHistory = false
     @State private var confirmDeleteAgentHistory = false
@@ -95,6 +96,18 @@ struct ManagementView: View {
     @State private var surgeFactor = "4"
     @State private var confirmClearTrafficEvents = false
 
+    private var activeTab: Int {
+        switch centerPage {
+        case .network: return 0
+        case .applications, .ai: return 1
+        case .diagnostics: return 2
+        case .automation: return 3
+        default: return tab
+        }
+    }
+
+    private var activeProcessMode: Int { centerPage == .ai ? 3 : processMode }
+
     private func visibleProcesses(_ rows: [ProcessSampleRow]) -> [ProcessSampleRow] {
         ProcessSamplePresentation.visible(rows, query: processQuery,
                                           order: ProcessSampleOrdering(rawValue: processOrder) ?? .descendingBytes)
@@ -104,22 +117,24 @@ struct ManagementView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("網路管理").font(.title2.weight(.semibold))
+                    Text(centerPage?.title ?? "網路管理").font(.title2.weight(.semibold))
                     Text("唯讀監控，不變更系統設定").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button(action: refresh) { Label("重新整理", systemImage: "arrow.clockwise") }
             }
-            Picker("功能", selection: $tab) {
-                Text("網路連線").tag(0)
-                Text("應用程式").tag(1)
-                Text("診斷").tag(2)
-                Text("自動化").tag(3)
-            }.pickerStyle(.segmented)
+            if centerPage == nil {
+                Picker("功能", selection: $tab) {
+                    Text("網路連線").tag(0)
+                    Text("應用程式").tag(1)
+                    Text("診斷").tag(2)
+                    Text("自動化").tag(3)
+                }.pickerStyle(.segmented)
+            }
             if let snapshot = model.snapshot {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if tab == 0 {
+                        if activeTab == 0 {
                             Text(snapshot.connectionStatus).font(.subheadline)
                             Text(snapshot.routeStatus).font(.caption)
                             Text("LAN／Internet 個別流量：未確認").font(.caption)
@@ -163,31 +178,35 @@ struct ManagementView: View {
                                 Divider()
                             }
                             Text("自動切換與分流尚未開放。").font(.caption).foregroundStyle(.secondary)
-                        } else if tab == 1 {
+                        } else if activeTab == 1 {
                             Toggle("本次執行允許背景程序監控", isOn: Binding(
                                 get: { snapshot.processBackgroundEnabled }, set: setProcessBackground))
                             Text(snapshot.processObservationStatus).font(.caption)
                             Text("預設關閉；背景監控會增加本機探測成本。是否儲存歷史需另外同意。")
                                 .font(.caption2).foregroundStyle(.secondary)
-                            Picker("統計類型", selection: $processMode) {
-                                Text("目前快照").tag(0)
-                                Text("本次觀測用量").tag(1)
-                                Text("本機歷史").tag(2)
-                                Text("AI 工具").tag(3)
-                            }.pickerStyle(.segmented)
-                            if processMode == 0 {
+                            if centerPage != .ai {
+                                Picker("統計類型", selection: $processMode) {
+                                    Text("目前快照").tag(0)
+                                    Text("本次觀測用量").tag(1)
+                                    Text("本機歷史").tag(2)
+                                    if centerPage == nil { Text("AI 工具").tag(3) }
+                                }.pickerStyle(.segmented)
+                            }
+                            if activeProcessMode == 0 {
                                 Text(snapshot.processStatus).font(.caption).foregroundStyle(.secondary)
-                            } else if processMode == 1 {
+                            } else if activeProcessMode == 1 {
                                 Text("僅累計獲准觀測期間可辨識的程序增量，不是完整今日用量。").font(.caption).foregroundStyle(.secondary)
                             }
-                            TextField(processMode == 0 ? "搜尋目前前 20 個程序" : "搜尋已觀測程序", text: $processQuery)
-                                .textFieldStyle(.roundedBorder)
-                            Picker("排序", selection: $processOrder) {
-                                Text("流量由大到小").tag(0)
-                                Text("流量由小到大").tag(1)
-                                Text("名稱").tag(2)
-                            }.pickerStyle(.segmented)
-                            if processMode == 0 {
+                            if activeProcessMode == 0 || activeProcessMode == 1 {
+                                TextField(activeProcessMode == 0 ? "搜尋目前前 20 個程序" : "搜尋已觀測程序", text: $processQuery)
+                                    .textFieldStyle(.roundedBorder)
+                                Picker("排序", selection: $processOrder) {
+                                    Text("流量由大到小").tag(0)
+                                    Text("流量由小到大").tag(1)
+                                    Text("名稱").tag(2)
+                                }.pickerStyle(.segmented)
+                            }
+                            if activeProcessMode == 0 {
                                 if snapshot.processes.isEmpty {
                                     Text("沒有可顯示的近期程序採樣").foregroundStyle(.secondary)
                                 } else if visibleProcesses(snapshot.processes).isEmpty {
@@ -201,10 +220,10 @@ struct ManagementView: View {
                                     }
                                     Divider()
                                 }
-                            } else if processMode == 3 {
+                            } else if activeProcessMode == 3 {
                                 agentUsagePanel(snapshot)
                                 agentHistoryPanel
-                            } else if processMode == 2 {
+                            } else if activeProcessMode == 2 {
                                 processHistoryPanel
                             } else if let report = snapshot.sessionUsage {
                                 Text("有效配對採樣區間：\(report.measuredIntervals)").font(.caption)
@@ -231,7 +250,7 @@ struct ManagementView: View {
                             } else {
                                 Text("尚無工作階段資料").foregroundStyle(.secondary)
                             }
-                        } else if tab == 2 {
+                        } else if activeTab == 2 {
                             Text("連線品質").font(.headline)
                             Text(snapshot.echoStatus).font(.caption)
                             Text(snapshot.dnsStatus).font(.caption)
@@ -756,8 +775,8 @@ struct ManagementView: View {
                     } else {
                         GeometryReader { geometry in
                             HStack(spacing: 0) {
-                                Rectangle().fill(Color.accentColor).frame(width: geometry.size.width * CGFloat(Double(day.download) / maxBytes))
-                                Rectangle().fill(Color.teal).frame(width: geometry.size.width * CGFloat(Double(day.upload) / maxBytes))
+                                Rectangle().fill(Color.blue).frame(width: geometry.size.width * CGFloat(Double(day.download) / maxBytes))
+                                Rectangle().fill(Color.purple).frame(width: geometry.size.width * CGFloat(Double(day.upload) / maxBytes))
                                 Spacer(minLength: 0)
                             }
                         }.frame(height: 12).accessibilityHidden(true)
@@ -770,8 +789,8 @@ struct ManagementView: View {
                 .accessibilityLabel(day.hasObservation ? day.day + "，已觀測下載 \(day.download) bytes，上傳 \(day.upload) bytes" + (day.limited ? "，部分資料未計入" : "") : day.day + "，無觀測")
             }
             HStack {
-                Label("下載", systemImage: "square.fill").foregroundStyle(Color.accentColor)
-                Label("上傳", systemImage: "square.fill").foregroundStyle(Color.teal)
+                Label("下載", systemImage: "square.fill").foregroundStyle(Color.blue)
+                Label("上傳", systemImage: "square.fill").foregroundStyle(Color.purple)
             }.font(.caption2)
             Text("期間工具排名（觀測值）").font(.subheadline.weight(.medium))
             if trend.ranking.isEmpty { Text("無可歸屬資料").font(.caption) }
@@ -830,4 +849,119 @@ struct ManagementView: View {
         }
     }
 
+}
+
+
+// A single window owns navigation. Data and actions remain in their original
+// host models; changing a page is a presentation action, not an opt-in.
+enum CenterPage: String, CaseIterable, Hashable {
+    case overview, history, applications, ai, network, diagnostics, automation, settings
+
+    var title: String {
+        switch self {
+        case .overview: return "總覽"
+        case .history: return "歷史流量"
+        case .applications: return "應用程式"
+        case .ai: return "AI 工具"
+        case .network: return "網路連線"
+        case .diagnostics: return "診斷"
+        case .automation: return "提醒與規則"
+        case .settings: return "設定"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .overview: return "square.grid.2x2"
+        case .history: return "chart.bar"
+        case .applications: return "app.dashed"
+        case .ai: return "cpu"
+        case .network: return "network"
+        case .diagnostics: return "waveform.path.ecg"
+        case .automation: return "bell"
+        case .settings: return "gearshape"
+        }
+    }
+
+    var usesManagement: Bool {
+        switch self {
+        case .applications, .ai, .network, .diagnostics, .automation: return true
+        default: return false
+        }
+    }
+}
+
+struct CenterHistorySnapshot {
+    let records: [HistoryDay]
+    let scopedRecords: [NetworkScope: [HistoryDay]]
+    let today: String
+    let healthy: Bool
+}
+
+final class CenterNavigation: ObservableObject {
+    @Published var page: CenterPage = .overview
+    @Published var history: CenterHistorySnapshot?
+}
+
+struct ManagementCenter: View {
+    @ObservedObject var navigation: CenterNavigation
+    let select: (CenterPage) -> Void
+    let content: (CenterPage) -> AnyView
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .font(.system(size: 22))
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("NetGuard").font(.headline)
+                        Text("管理中心").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 14)
+                List(selection: Binding<CenterPage?>(
+                    get: { navigation.page },
+                    set: { if let page = $0 { select(page) } }
+                )) {
+                    Section("監控") {
+                        ForEach([CenterPage.overview, .history, .applications, .ai], id: \.self) { page in
+                            Label(page.title, systemImage: page.symbol).tag(page)
+                        }
+                    }
+                    Section("網路與設定") {
+                        ForEach([CenterPage.network, .diagnostics, .automation, .settings], id: \.self) { page in
+                            Label(page.title, systemImage: page.symbol).tag(page)
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                .accessibilityLabel("管理中心導覽")
+                Text("本機唯讀觀測\n校方配額尚待驗證")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .padding(12)
+            }
+            .frame(width: 184)
+            .background(.regularMaterial)
+            Divider()
+            Group {
+                if navigation.page == .history {
+                    if let history = navigation.history {
+                        HistoryAnalyticsView(records: history.records, scopedRecords: history.scopedRecords,
+                            today: history.today, storageHealthy: history.healthy)
+                    } else {
+                        Text("尚未取得歷史資料").foregroundStyle(.secondary)
+                    }
+                } else {
+                    content(navigation.page)
+                        .id(navigation.page)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(minWidth: 680, minHeight: 460)
+    }
 }

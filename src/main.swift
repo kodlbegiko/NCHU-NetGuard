@@ -313,9 +313,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     var webView: WKWebView!
     var nativePanelEnabled = true
     let quickPanelModel = QuickPanelModel()
-    var historyWindowController: NSWindowController?
-    var settingsWindowController: NSWindowController?
     var managementWindowController: NSWindowController?
+    let centerNavigation = CenterNavigation()
     let managementModel = ManagementModel()
     let settingsModel = NetGuardSettingsModel()
     var activeSpeedMeasured = false
@@ -1159,7 +1158,20 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     }
 
     private var processObservationVisible: Bool {
-        popover?.isShown == true || managementWindowController?.window?.isVisible == true
+        popover?.isShown == true || centerManagementVisible
+    }
+
+    private var centerVisible: Bool { managementWindowController?.window?.isVisible == true }
+    private var centerManagementVisible: Bool { centerVisible && centerNavigation.page.usesManagement }
+
+    private func syncVisibleCenter() {
+        guard centerVisible else { return }
+        switch centerNavigation.page {
+        case .overview: updateQuickPanel()
+        case .settings: syncSettingsModel()
+        case .history: break
+        default: syncManagementModel()
+        }
     }
 
     private var processObservationAllowed: Bool {
@@ -1232,7 +1244,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.pushDataToWebUI() },
                 openHistory: { [weak self] in self?.openHistoryAnalytics() },
                 openSettings: { [weak self] in self?.openNativeSettings() },
-                openManagement: { [weak self] in self?.openNativeManagement() },
+                openManagement: { [weak self] in self?.openManagementCenter() },
                 openAdvanced: { [weak self] in self?.switchPanel(native: false) }
             ))
             return
@@ -1296,8 +1308,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
     }
 
-    @objc func openHistoryAnalytics() {
-        popover?.performClose(nil)
+    @objc func openHistoryAnalytics() { openCenter(.history) }
+
+    private func loadCenterHistory() {
         let manager = TrafficHistoryManager.shared
         let records: [HistoryDay]
         let scopedRecords: [NetworkScope: [HistoryDay]]
@@ -1315,27 +1328,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             scopedRecords = [:]
             healthy = false
         }
-        let content = NSHostingController(rootView: HistoryAnalyticsView(
-            records: records, scopedRecords: scopedRecords, today: getTodayString(), storageHealthy: healthy))
-        let controller: NSWindowController
-        if let existing = historyWindowController, let window = existing.window {
-            controller = existing
-            window.contentViewController = content
-        } else {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 560),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered, defer: false)
-            window.title = "NetGuard · 歷史流量"
-            window.contentViewController = content
-            window.minSize = NSSize(width: 480, height: 420)
-            window.isReleasedWhenClosed = false
-            window.center()
-            controller = NSWindowController(window: window)
-            historyWindowController = controller
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        centerNavigation.history = CenterHistorySnapshot(records: records, scopedRecords: scopedRecords,
+            today: getTodayString(), healthy: healthy)
     }
 
     private func startConnectionSession(label: String, text: String) {
@@ -1596,7 +1590,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 self.managementModel.flowBusy = false
                 guard self.workflowPowerGuard.generation == generation, self.routeEventToken == route,
                       self.workflowPowerGuard.allowsOptionalProbes,
-                      self.managementWindowController?.window?.isVisible == true else {
+                      self.centerVisible, self.centerNavigation.page == .network else {
                     self.managementModel.flowStatus = "觀測期間狀態改變，結果已捨棄"
                     return
                 }
@@ -1606,14 +1600,71 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
     }
 
-    @objc func openNativeManagement() {
+    @objc func openNativeManagement() { openCenter(.network) }
+
+    @objc func openManagementCenter() { openCenter(.overview) }
+
+    private func selectCenterPage(_ page: CenterPage) {
+        let wasAllowed = processObservationAllowed
+        centerNavigation.page = page
+        if wasAllowed && !processObservationAllowed { breakProcessContinuity() }
+        if page == .history { loadCenterHistory() }
+        syncVisibleCenter()
+        if page.usesManagement {
+            measurePingLatency()
+            inspectTopAppConsumers()
+        }
+    }
+
+    private func openCenter(_ page: CenterPage) {
         popover?.performClose(nil)
-        syncManagementModel()
         let controller: NSWindowController
         if let existing = managementWindowController {
             controller = existing
         } else {
-            let content = NSHostingController(rootView: ManagementView(
+            let content = NSHostingController(rootView: ManagementCenter(
+                navigation: centerNavigation,
+                select: { [weak self] in self?.selectCenterPage($0) },
+                content: { [weak self] page in
+                    guard let self else { return AnyView(EmptyView()) }
+                    return self.centerContent(page)
+                }))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 620),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered, defer: false)
+            window.title = "NetGuard · 管理中心"
+            window.contentViewController = content
+            window.minSize = NSSize(width: 680, height: 460)
+            window.isReleasedWhenClosed = false
+            window.center()
+            controller = NSWindowController(window: window)
+            managementWindowController = controller
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        selectCenterPage(page)
+    }
+
+    private func centerContent(_ page: CenterPage) -> AnyView {
+        switch page {
+        case .overview:
+            return AnyView(QuickPanel(model: quickPanelModel,
+                refresh: { [weak self] in self?.manualRefresh(); self?.updateQuickPanel() },
+                toggleFocus: { [weak self] in self?.toggleFocusMode(); self?.updateQuickPanel() },
+                toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.updateQuickPanel() },
+                openHistory: { [weak self] in self?.openHistoryAnalytics() },
+                openSettings: { [weak self] in self?.openNativeSettings() },
+                openManagement: { [weak self] in self?.openManagementCenter() },
+                openAdvanced: { [weak self] in self?.switchPanel(native: false) }, embedded: true))
+        case .settings: return AnyView(makeSettingsView())
+        case .history: return AnyView(EmptyView()) // rendered from explicit snapshot
+        default: return AnyView(makeManagementView(page))
+        }
+    }
+
+    private func makeManagementView(_ page: CenterPage) -> ManagementView {
+        ManagementView(
                 model: managementModel,
                 refresh: { [weak self] in self?.manualRefresh(); self?.syncManagementModel() },
                 openProvider: { [weak self] in self?.openTop100() },
@@ -1660,23 +1711,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 loadConnectionArchive: { [weak self] in self?.loadConnectionArchive() },
                 deleteConnectionArchive: { [weak self] id in self?.deleteConnectionArchive(id: id) },
                 setHistoryRetention: { [weak self] in self?.setProcessHistoryRetention($0) },
-                deleteHistory: { [weak self] in self?.deleteProcessHistory() }
-            ))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 510),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-            window.title = "NetGuard · 網路管理"
-            window.contentViewController = content
-            window.minSize = NSSize(width: 460, height: 400)
-            window.isReleasedWhenClosed = false
-            window.center()
-            controller = NSWindowController(window: window)
-            managementWindowController = controller
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
-        measurePingLatency()
-        inspectTopAppConsumers()
+                deleteHistory: { [weak self] in self?.deleteProcessHistory() },
+                centerPage: page
+        )
     }
 
     func createHistoryBundle() {
@@ -1891,16 +1928,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         if settingsModel.persistenceStatus != persistenceStatus { settingsModel.persistenceStatus = persistenceStatus }
     }
 
-    @objc func openNativeSettings() {
-        popover?.performClose(nil)
-        syncSettingsModel()
-        if let controller = settingsWindowController {
-            NSApp.activate(ignoringOtherApps: true)
-            controller.showWindow(nil)
-            controller.window?.makeKeyAndOrderFront(nil)
-            return
-        }
-        let content = NSHostingController(rootView: NetGuardSettingsView(
+    @objc func openNativeSettings() { openCenter(.settings) }
+
+    private func makeSettingsView() -> NetGuardSettingsView {
+        NetGuardSettingsView(
             model: settingsModel,
             setAlerts: { [weak self] enabled in
                 guard let self, self.isAlertEnabled != enabled else { return }
@@ -1937,20 +1968,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             createBundle: { [weak self] in self?.createHistoryBundle() },
             inspectBundle: { [weak self] in self?.inspectHistoryBundle() },
             recoverBundle: { [weak self] in self?.recoverHistoryBundleCopy() }
-        ))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 540),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered, defer: false)
-        window.title = "NetGuard · 設定"
-        window.contentViewController = content
-        window.minSize = NSSize(width: 460, height: 390)
-        window.isReleasedWhenClosed = false
-        window.center()
-        let controller = NSWindowController(window: window)
-        settingsWindowController = controller
-        NSApp.activate(ignoringOtherApps: true)
-        controller.showWindow(nil)
-        window.makeKeyAndOrderFront(nil)
+        )
     }
 
     @objc func toggleNativePanelPreview() {
@@ -2690,9 +2708,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                     historyHealthy: TrafficHistoryManager.shared.healthy,
                     routeBusy: isDetectingNetwork, appsBusy: appProbeInFlight, pingBusy: pingInFlight,
                     providerBusy: providerPollGate.isInFlight, dnsBusy: dnsInFlight,
-                    uiVisible: popover?.isShown == true || historyWindowController?.window?.isVisible == true ||
-                        settingsWindowController?.window?.isVisible == true ||
-                        managementWindowController?.window?.isVisible == true)
+                    uiVisible: popover?.isShown == true || centerVisible)
             }
         }
         guard workflowPowerGuard.allowsSampling else { return }
@@ -2718,8 +2734,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 persistenceStatus = "系統日期倒退；保留原帳本，暫停計量"
             }
             updateStatusBar()
-            if settingsWindowController?.window?.isVisible == true { syncSettingsModel() }
-            if managementWindowController?.window?.isVisible == true { syncManagementModel() }
+            syncVisibleCenter()
             if popover?.isShown == true { pushDataToWebUI() }
             return
         }
@@ -2897,8 +2912,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
         
         updateStatusBar()
-        if settingsWindowController?.window?.isVisible == true { syncSettingsModel() }
-        if managementWindowController?.window?.isVisible == true { syncManagementModel() }
+        syncVisibleCenter()
         
         if popover.isShown {
             pushDataToWebUI()
@@ -3249,6 +3263,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         let nativeItem = NSMenuItem(title: nativePanelEnabled ? "返回完整管理面板" : "試用原生快速面板（預覽）", action: #selector(toggleNativePanelPreview), keyEquivalent: "")
         nativeItem.target = self
         menu.addItem(nativeItem)
+        let centerItem = NSMenuItem(title: "開啟管理中心", action: #selector(openManagementCenter), keyEquivalent: "")
+        centerItem.target = self
+        menu.addItem(centerItem)
         let historyItem = NSMenuItem(title: "歷史流量與 CSV 匯出", action: #selector(openHistoryAnalytics), keyEquivalent: "")
         historyItem.target = self
         menu.addItem(historyItem)

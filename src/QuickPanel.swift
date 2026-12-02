@@ -44,6 +44,7 @@ struct QuickPanel: View {
     let openSettings: () -> Void
     let openManagement: () -> Void
     let openAdvanced: () -> Void
+    var embedded = false
     @State private var showDetails = false
 
     private var state: QuickPanelState { model.state }
@@ -77,13 +78,15 @@ struct QuickPanel: View {
                 .padding(QuickPanelStyle.inset)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Divider()
-            navigation
-                .padding(.horizontal, QuickPanelStyle.inset)
-                .padding(.vertical, 9)
-                .background(.bar)
+            if !embedded {
+                Divider()
+                navigation
+                    .padding(.horizontal, QuickPanelStyle.inset)
+                    .padding(.vertical, 9)
+                    .background(.bar)
+            }
         }
-        .frame(width: QuickPanelStyle.width)
+        .frame(width: embedded ? nil : QuickPanelStyle.width)
     }
 
     private var header: some View {
@@ -247,7 +250,7 @@ struct QuickPanel: View {
                     .toggleStyle(.switch)
                 Text("自動網路切換與程序控制尚未開放。")
                     .foregroundStyle(.secondary)
-                Button("返回舊版管理面板", action: openAdvanced)
+                if !embedded { Button("返回舊版管理面板", action: openAdvanced) }
             }
             .font(.caption)
             .fixedSize(horizontal: false, vertical: true)
@@ -259,7 +262,7 @@ struct QuickPanel: View {
     private var navigation: some View {
         HStack(spacing: 6) {
             destination("歷史", symbol: "chart.bar", description: "歷史流量與匯出", action: openHistory)
-            destination("診斷", symbol: "network", description: "網路管理與診斷", action: openManagement)
+            destination("管理中心", symbol: "square.grid.2x2", description: "開啟統一管理中心", action: openManagement)
             destination("設定", symbol: "gearshape", description: "設定", action: openSettings)
         }
     }
