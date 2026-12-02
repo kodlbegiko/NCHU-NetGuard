@@ -554,6 +554,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         guard let observation = providerObservation else { return "校方資料尚未確認" }
         return observation.displayStatus(for: getTodayString(), now: Date())
     }
+    private var barComponents: [BarComponent] = [.graph, .capacity]
+    private var barEnglish = false
+    private var dashboardPalette = DashboardPalette.classic
+    private var dashboardAppearance = DashboardAppearance.system
     private var lastMenuBarDashboard: MenuBarDashboard?
     private var lastMenuBarAppearance: NSAppearance.Name?
     var displayMode: Int = 0
@@ -1229,6 +1233,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
 
     func setupPopoverUI() {
         popover = NSPopover()
+        popover.appearance = dashboardAppearance.native
         let availableHeight = NSScreen.main?.visibleFrame.height ?? 650
         let panelHeight = max(280, min(570, availableHeight - 70))
         popover.contentSize = NSSize(width: 380, height: panelHeight)
@@ -1651,7 +1656,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 backing: .buffered, defer: false)
             window.title = "NetGuard · 管理中心"
             window.contentViewController = content
-            window.minSize = NSSize(width: 760, height: 500)
+            window.contentMinSize = NSSize(width: 520, height: 360)
+            window.appearance = dashboardAppearance.native
             window.isReleasedWhenClosed = false
             window.center()
             controller = NSWindowController(window: window)
@@ -1881,8 +1887,25 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
     }
 
+    private func loadUIPreferences() {
+        let defaults = UserDefaults.standard
+        barComponents = BarComponent.decode(defaults.string(forKey: "NetGuard.barComponents") ?? "graph,capacity")
+        barEnglish = defaults.bool(forKey: "NetGuard.barEnglish")
+        dashboardPalette = DashboardPalette(rawValue: defaults.string(forKey: "NetGuard.palette") ?? "") ?? .classic
+        dashboardAppearance = DashboardAppearance(rawValue: defaults.string(forKey: "NetGuard.appearance") ?? "") ?? .system
+    }
+
+    private func applyUIPreferences() {
+        loadUIPreferences()
+        managementWindowController?.window?.appearance = dashboardAppearance.native
+        popover?.appearance = dashboardAppearance.native
+        popover?.contentViewController?.view.appearance = dashboardAppearance.native
+        updateStatusBar()
+    }
+
     private func loadDisplayPreferences() {
         let defaults = UserDefaults.standard
+        loadUIPreferences()
         rateDisplayUnit = RateDisplayUnit(rawValue: defaults.string(forKey: "NetGuard.rateUnit") ?? "") ?? .binaryBytes
         if let data = defaults.data(forKey: "NetGuard.personalBudget") {
             do {
@@ -1980,7 +2003,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             inspectBackup: { [weak self] in self?.inspectHistoryBackup() },
             createBundle: { [weak self] in self?.createHistoryBundle() },
             inspectBundle: { [weak self] in self?.inspectHistoryBundle() },
-            recoverBundle: { [weak self] in self?.recoverHistoryBundleCopy() }
+            recoverBundle: { [weak self] in self?.recoverHistoryBundleCopy() },
+            applyAppearance: { [weak self] in self?.applyUIPreferences() }
         )
     }
 
@@ -3075,11 +3099,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         let now = ProcessInfo.processInfo.systemUptime
         let rateFresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
         let measured = isConnected && activeSpeedMeasured && rateFresh && !clockHeld && workflowPowerGuard.allowsSampling
-        let points = measured && displayMode == 0 ? throughputWindow.recent(at: now) : []
-        let rateText = measured ? "↓ " + formatSpeed(currentDownSpeed) + " ↑ " + formatSpeed(currentUpSpeed) : "即時網速未量測"
-        func showDashboard(upload: String, download: String, description: String, warning: Bool = false) {
+        func tr(_ zh: String, _ en: String) -> String { barEnglish ? en : zh }
+        let points = measured && displayMode == 0 && barComponents.contains(.graph) ? throughputWindow.recent(at: now) : []
+        let speedUpload = measured ? "↑ " + formatSpeed(currentUpSpeed) : "↑ —"
+        let speedDownload = measured ? "↓ " + formatSpeed(currentDownSpeed) : "↓ —"
+        let rateText = measured ? speedDownload + " " + speedUpload : tr("即時網速未量測", "Speed unavailable")
+        func showDashboard(upload: String, download: String, description: String, warning: Bool = false, status: String = "?") {
             let presentation = MenuBarDashboard(upload: upload, download: download,
-                description: description, points: points, warning: warning)
+                description: description, points: points, warning: warning, components: barComponents,
+                speedUpload: speedUpload, speedDownload: speedDownload, statusText: status, english: barEnglish, palette: dashboardPalette)
             let appearance = button.effectiveAppearance
             if lastMenuBarDashboard != presentation || lastMenuBarAppearance != appearance.name || button.image == nil {
                 button.title = ""
@@ -3093,23 +3121,23 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
         
         if clockHeld {
-            setTitle("日期異常 · 暫停計量")
+            setTitle(tr("日期異常 · 暫停計量", "Clock error · paused"))
             return
         }
         if !isConnected {
-            setTitle("網路未確認")
+            setTitle(tr("網路未確認", "Network unknown"))
             return
         }
         
         if accountingOverflow {
-            setTitle("流量紀錄不完整")
+            setTitle(tr("流量紀錄不完整", "Incomplete accounting"))
             return
         }
         if isQuotaRestricted {
             guard localQuotaAssessment() != nil else {
                 if displayMode == 0 {
-                    showDashboard(upload: "↑ 剩 —", download: "↓ 剩 —", description: "本機配額未確認")
-                } else { setTitle("配額未確認") }
+                    showDashboard(upload: tr("↑ 剩 —", "↑ Left —"), download: tr("↓ 剩 —", "↓ Left —"), description: tr("本機配額未確認", "Local quota unknown"))
+                } else { setTitle(tr("配額未確認", "Quota unknown")) }
                 return
             }
             let (totalUsed, dlUsed, ulUsed) = getEffectiveUsedBytes()
@@ -3141,13 +3169,13 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             case 0:
                 let warning = maxUsagePct >= 75.0 || bottleneckRemGB <= warningThreshold
                 let highRisk = maxUsagePct >= 90.0 || bottleneckRemGB <= dangerThreshold
-                showDashboard(upload: String(format: "↑ 剩 %.2f GiB", remUlGB),
-                    download: String(format: "↓ 剩 %.2f GiB", remDlGB),
-                    description: highRisk ? "本機估計：高用量，非校方確認餘額" :
-                        (warning ? "本機估計：接近額度，非校方確認餘額" : "本機估計剩餘，非校方確認餘額"),
-                    warning: warning)
+                showDashboard(upload: String(format: tr("↑ 剩 %.2f GiB", "↑ Left %.2f GiB"), remUlGB),
+                    download: String(format: tr("↓ 剩 %.2f GiB", "↓ Left %.2f GiB"), remDlGB),
+                    description: highRisk ? tr("本機估計：高用量，非校方確認餘額", "Local estimate: high usage; not provider balance") :
+                        (warning ? tr("本機估計：接近額度，非校方確認餘額", "Local estimate: near quota; not provider balance") : tr("本機估計剩餘，非校方確認餘額", "Estimated remaining; not provider balance")),
+                    warning: warning, status: highRisk ? "!!" : (warning ? "!" : tr("估計", "Est.")))
             case 1:
-                setTitle(String(format: "%@ 剩 %.2f GiB", statusIcon, displayGB))
+                setTitle(String(format: tr("%@ 剩 %.2f GiB", "%@ Left %.2f GiB"), statusIcon, displayGB))
             case 2:
                 setTitle(rateText)
             case 3:
@@ -3162,8 +3190,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             guard hasLocalScopeEvidence(.external),
                   displayMode != 0 || sampledScopes[activeInterface] == .external else {
                 if displayMode == 0 {
-                    showDashboard(upload: "↑ —", download: "↓ —", description: "網路歸屬或本機用量未確認")
-                } else { setTitle("流量未確認") }
+                    showDashboard(upload: "↑ —", download: "↓ —", description: tr("網路歸屬或本機用量未確認", "Network or local usage unknown"))
+                } else { setTitle(tr("流量未確認", "Usage unknown")) }
                 return
             }
             let extTotalBytes = extTodayInBytes + extTodayOutBytes
@@ -3172,11 +3200,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             
             switch displayMode {
             case 0:
-                showDashboard(upload: "↑ 用 " + formatBytes(extTodayOutBytes),
-                    download: "↓ 用 " + formatBytes(extTodayInBytes),
-                    description: "今日外部網路分類累計，本機觀測；實際配額未確認")
+                showDashboard(upload: tr("↑ 用 ", "↑ Used ") + formatBytes(extTodayOutBytes),
+                    download: tr("↓ 用 ", "↓ Used ") + formatBytes(extTodayInBytes),
+                    description: tr("今日外部網路分類累計，本機觀測；實際配額未確認", "External usage today, locally observed; quota unknown"), status: tr("用量", "Used"))
             case 1:
-                setTitle(String(format: "%@ 已用 %@", statusIcon, extTotalStr))
+                setTitle(String(format: tr("%@ 已用 %@", "%@ Used %@"), statusIcon, extTotalStr))
             case 2:
                 setTitle(rateText)
             case 3:
@@ -3269,152 +3297,59 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
 
     func showContextMenu() {
         let menu = NSMenu()
-        
-        let titleItem = NSMenuItem(title: "⚙️ 網路流量監控 設定 (\(networkTypeName))", action: nil, keyEquivalent: "")
-        titleItem.isEnabled = false
-        menu.addItem(titleItem)
-        let nativeItem = NSMenuItem(title: nativePanelEnabled ? "返回完整管理面板" : "試用原生快速面板（預覽）", action: #selector(toggleNativePanelPreview), keyEquivalent: "")
-        nativeItem.target = self
-        menu.addItem(nativeItem)
-        let centerItem = NSMenuItem(title: "開啟管理中心", action: #selector(openManagementCenter), keyEquivalent: "")
-        centerItem.target = self
-        menu.addItem(centerItem)
-        let historyItem = NSMenuItem(title: "歷史流量與 CSV 匯出", action: #selector(openHistoryAnalytics), keyEquivalent: "")
-        historyItem.target = self
-        menu.addItem(historyItem)
-        let settingsItem = NSMenuItem(title: "原生設定中心", action: #selector(openNativeSettings), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-        let managementItem = NSMenuItem(title: "原生網路管理與診斷", action: #selector(openNativeManagement), keyEquivalent: "")
-        managementItem.target = self
-        menu.addItem(managementItem)
-        menu.addItem(NSMenuItem.separator())
-        
-        let netModeMenu = NSMenu()
-        netModeMenu.autoenablesItems = false
-        let canSelectScope = manualScopeCandidate() != nil
-        let nAuto = NSMenuItem(title: "自動偵測 (目前: \(networkTypeName))", action: #selector(setNetModeAuto), keyEquivalent: "")
-        nAuto.target = self; nAuto.state = (networkModeOverride == 0) ? .on : .off
-        netModeMenu.addItem(nAuto)
-        
-        let nDorm = NSMenuItem(title: "指定宿網觀測範圍（本機估計）", action: #selector(setNetModeDorm), keyEquivalent: "")
-        nDorm.target = self; nDorm.state = (networkModeOverride == 1) ? .on : .off
-        nDorm.isEnabled = canSelectScope
-        netModeMenu.addItem(nDorm)
-        
-        let nWifi = NSMenuItem(title: "指定校園 Wi-Fi 觀測範圍（本機估計）", action: #selector(setNetModeWifi), keyEquivalent: "")
-        nWifi.target = self; nWifi.state = (networkModeOverride == 2) ? .on : .off
-        nWifi.isEnabled = canSelectScope
-        netModeMenu.addItem(nWifi)
-        
-        let nExt = NSMenuItem(title: "指定外部網路觀測範圍（配額未確認）", action: #selector(setNetModeExt), keyEquivalent: "")
-        nExt.target = self; nExt.state = (networkModeOverride == 3) ? .on : .off
-        nExt.isEnabled = canSelectScope
-        netModeMenu.addItem(nExt)
-        
-        let netModeParent = NSMenuItem(title: "🌐 網路環境模式: \(networkTypeName)", action: nil, keyEquivalent: "")
-        netModeParent.submenu = netModeMenu
-        menu.addItem(netModeParent)
-        menu.addItem(NSMenuItem.separator())
-        
-        let loginState = loginItemState()
-        let autoLaunchItem = NSMenuItem(title: loginState == .unknown ? "登入啟動設定未確認" : "下次登入自動啟動設定", action: #selector(handleToggleAutoLaunch), keyEquivalent: "")
-        autoLaunchItem.target = self
-        autoLaunchItem.state = loginState == .configured ? .on : (loginState == .unknown ? .mixed : .off)
-        autoLaunchItem.isEnabled = loginState != .unknown
-        menu.addItem(autoLaunchItem)
-        
-        let alertToggleItem = NSMenuItem(title: "🔔 啟用流量預警推播 (宿網 & 校園 Wi-Fi)", action: #selector(handleToggleAlert), keyEquivalent: "")
-        alertToggleItem.target = self
-        alertToggleItem.state = isAlertEnabled ? .on : .off
-        menu.addItem(alertToggleItem)
-        
-        let lidGuardToggleItem = NSMenuItem(title: "盒蓋／睡眠背景傳輸提醒", action: #selector(handleToggleLidGuard), keyEquivalent: "")
-        lidGuardToggleItem.target = self
-        lidGuardToggleItem.state = isLidGuardEnabled ? .on : .off
-        menu.addItem(lidGuardToggleItem)
-        
-        let idleGuardToggleItem = NSMenuItem(title: "離座背景傳輸提醒（10 分鐘）", action: #selector(handleToggleIdleGuard), keyEquivalent: "")
-        idleGuardToggleItem.target = self
-        idleGuardToggleItem.state = isIdleGuardEnabled ? .on : .off
-        menu.addItem(idleGuardToggleItem)
-        
-        let failoverItem = NSMenuItem(title: "自動換網（尚未開放）", action: nil, keyEquivalent: "")
-        failoverItem.target = self
-        failoverItem.state = isAutoWifiFailoverEnabled ? .on : .off
-        menu.addItem(failoverItem)
-        
-        let splitItem = NSMenuItem(title: "智慧分流（尚未開放）", action: nil, keyEquivalent: "")
-        splitItem.target = self
-        splitItem.state = isSplitRoutingEnabled ? .on : .off
-        menu.addItem(splitItem)
-        
-        let midnightItem = NSMenuItem(title: "換日自動排程（尚未開放）", action: nil, keyEquivalent: "")
-        midnightItem.target = self
-        midnightItem.state = isMidnightScheduleEnabled ? .on : .off
-        menu.addItem(midnightItem)
-        
-        let p2pShieldItem = NSMenuItem(title: "P2P 風險提示（不會終止程序）", action: #selector(handleToggleP2PShield), keyEquivalent: "")
-        p2pShieldItem.target = self
-        p2pShieldItem.state = isP2PShieldAutoKillEnabled ? .on : .off
-        menu.addItem(p2pShieldItem)
-        
-        let blocklistItem = NSMenuItem(title: "校方鎖卡狀態（需官方核對）", action: #selector(handleCheckBlocklistNow), keyEquivalent: "")
-        blocklistItem.target = self
-        menu.addItem(blocklistItem)
-        
-        if isWiredTemporarilyDisabled {
-            let restoreItem = NSMenuItem(title: "有線復原（尚未開放）", action: nil, keyEquivalent: "")
-            restoreItem.target = self
-            menu.addItem(restoreItem)
-        } else if isDormNetwork {
-            let switchWifiItem = NSMenuItem(title: "手動換網（尚未開放）", action: nil, keyEquivalent: "")
-            switchWifiItem.target = self
-            menu.addItem(switchWifiItem)
+        menu.autoenablesItems = false
+        func item(_ title: String, _ action: Selector, symbol: String? = nil,
+                  key: String = "", checked: Bool? = nil, enabled: Bool = true) -> NSMenuItem {
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            entry.target = self
+            entry.isEnabled = enabled
+            if let checked { entry.state = checked ? .on : .off }
+            if let symbol { entry.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+            return entry
         }
-        
-        let panicTitle = pausedPIDs.isEmpty ? "背景流量檢查提醒" : "背景流量檢查提醒"
-        let panicItem = NSMenuItem(title: panicTitle, action: #selector(handlePanicFreeze), keyEquivalent: "p")
-        panicItem.target = self
-        menu.addItem(panicItem)
-        
-        let modeMenu = NSMenu()
-        let m0 = NSMenuItem(title: "雙向流量圖＋容量（預設）", action: #selector(setMode0), keyEquivalent: "")
-        m0.target = self; m0.state = (displayMode == 0) ? .on : .off
-        modeMenu.addItem(m0)
-        
-        let m1 = NSMenuItem(title: "僅顯示容量 (例如: 剩 10.7G / 已用 1.2G)", action: #selector(setMode1), keyEquivalent: "")
-        m1.target = self; m1.state = (displayMode == 1) ? .on : .off
-        modeMenu.addItem(m1)
-        
-        let m2 = NSMenuItem(title: "僅顯示即時雙向網速 (例如: ↓ 1.2M ↑ 85K)", action: #selector(setMode2), keyEquivalent: "")
-        m2.target = self; m2.state = (displayMode == 2) ? .on : .off
-        modeMenu.addItem(m2)
-        
-        let m3 = NSMenuItem(title: "本機估計等級＋容量", action: #selector(setMode3), keyEquivalent: "")
-        m3.target = self; m3.state = (displayMode == 3) ? .on : .off
-        modeMenu.addItem(m3)
-        
-        let m4 = NSMenuItem(title: "極簡純數字 (例如: 10.77G / 1.25G)", action: #selector(setMode4), keyEquivalent: "")
-        m4.target = self; m4.state = (displayMode == 4) ? .on : .off
-        modeMenu.addItem(m4)
-        
-        let modeParent = NSMenuItem(title: "🖥️ 選單列顯示樣式", action: nil, keyEquivalent: "")
-        modeParent.submenu = modeMenu
-        menu.addItem(modeParent)
-        
+        func submenu(_ title: String, _ entries: [NSMenuItem]) {
+            let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let child = NSMenu()
+            child.autoenablesItems = false
+            for entry in entries { child.addItem(entry) }
+            parent.submenu = child
+            parent.isEnabled = true
+            menu.addItem(parent)
+        }
+        menu.addItem(item("開啟管理中心", #selector(openManagementCenter), symbol: "square.grid.2x2"))
+        menu.addItem(item("設定…", #selector(openNativeSettings), symbol: "gearshape", key: ","))
         menu.addItem(NSMenuItem.separator())
-        
-        let resetItem = NSMenuItem(title: "重設採樣基準（保留今日紀錄）", action: #selector(manualResetToday), keyEquivalent: "")
-        resetItem.target = self
-        menu.addItem(resetItem)
-        
+        menu.addItem(item("重要工作模式", #selector(toggleFocusMode), checked: workflowPowerGuard.focusEnabled))
+        menu.addItem(item("流量用量提醒", #selector(handleToggleAlert), checked: isAlertEnabled))
+        let canSelectScope = manualScopeCandidate() != nil
+        submenu("網路分類 · " + networkTypeName, [
+            item("自動偵測", #selector(setNetModeAuto), checked: networkModeOverride == 0),
+            item("宿網（本機估計）", #selector(setNetModeDorm), checked: networkModeOverride == 1, enabled: canSelectScope),
+            item("校園 Wi-Fi（本機估計）", #selector(setNetModeWifi), checked: networkModeOverride == 2, enabled: canSelectScope),
+            item("外部網路（配額未確認）", #selector(setNetModeExt), checked: networkModeOverride == 3, enabled: canSelectScope)
+        ])
+        submenu("選單列樣式", [
+            item("自訂組合", #selector(setMode0), checked: displayMode == 0),
+            item("容量與文字", #selector(setMode1), checked: displayMode == 1),
+            item("即時雙向網速", #selector(setMode2), checked: displayMode == 2),
+            item("容量與狀態", #selector(setMode3), checked: displayMode == 3),
+            item("純數字", #selector(setMode4), checked: displayMode == 4)
+        ])
+        let login = loginItemState()
+        submenu("進階工具", [
+            item("歷史流量與匯出", #selector(openHistoryAnalytics)),
+            item("網路連線", #selector(openNativeManagement)),
+            item("登入時啟動", #selector(handleToggleAutoLaunch), checked: login == .configured, enabled: login != .unknown),
+            item("盒蓋／睡眠傳輸提醒", #selector(handleToggleLidGuard), checked: isLidGuardEnabled),
+            item("離座傳輸提醒（10 分鐘）", #selector(handleToggleIdleGuard), checked: isIdleGuardEnabled),
+            item("P2P 風險提示（不終止程序）", #selector(handleToggleP2PShield), checked: isP2PShieldAutoKillEnabled),
+            item("校方鎖卡狀態（需官方核對）", #selector(handleCheckBlocklistNow)),
+            item("背景流量檢查提醒", #selector(handlePanicFreeze), key: "p"),
+            item("重設採樣基準（保留今日紀錄）", #selector(manualResetToday)),
+            item(nativePanelEnabled ? "切換至舊版面板" : "切換至原生面板", #selector(toggleNativePanelPreview))
+        ])
         menu.addItem(NSMenuItem.separator())
-        
-        let quitItem = NSMenuItem(title: "❌ 退出監控", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-        
+        menu.addItem(item("退出 NetGuard", #selector(quitApp), symbol: "power", key: "q"))
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil

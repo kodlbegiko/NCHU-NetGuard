@@ -21,6 +21,7 @@ struct HistoryCSVDocument: FileDocument {
 }
 
 struct HistoryAnalyticsView: View {
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     let records: [HistoryDay]
     let scopedRecords: [NetworkScope: [HistoryDay]]
     let today: String
@@ -39,6 +40,7 @@ struct HistoryAnalyticsView: View {
     }
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
@@ -87,8 +89,8 @@ struct HistoryAnalyticsView: View {
                     }
                     Divider()
                     HStack {
-                        DashboardMetric(label: "可分類下載", value: directional.isEmpty ? "無紀錄" : gib(directional.reduce(0.0) { $0 + Double($1.download ?? 0) }), tint: DashboardStyle.download)
-                        DashboardMetric(label: "可分類上傳", value: directional.isEmpty ? "無紀錄" : gib(directional.reduce(0.0) { $0 + Double($1.upload ?? 0) }), tint: DashboardStyle.upload)
+                        DashboardMetric(label: "可分類下載", value: directional.isEmpty ? "無紀錄" : gib(directional.reduce(0.0) { $0 + Double($1.download ?? 0) }), tint: palette.download)
+                        DashboardMetric(label: "可分類上傳", value: directional.isEmpty ? "無紀錄" : gib(directional.reduce(0.0) { $0 + Double($1.upload ?? 0) }), tint: palette.upload)
                     }
                     Text("方向已分類 \(directional.count)／\(recorded.count) 個有紀錄日；未分類總量不計入上下行。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -96,8 +98,7 @@ struct HistoryAnalyticsView: View {
                 HistoryTrafficChart(period: report)
                 Text("無紀錄不等於零流量；歷史資料可能有採樣缺口，不代表校方計費用量。")
                     .font(.caption).foregroundStyle(.secondary)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(report.rows.reversed()) { row in
                             HStack {
                                 Text(row.day).font(.system(.caption, design: .monospaced))
@@ -117,7 +118,6 @@ struct HistoryAnalyticsView: View {
                             Divider()
                         }
                     }
-                }
             } else {
                 Text("歷史資料無法驗證。").foregroundStyle(.secondary)
             }
@@ -126,7 +126,9 @@ struct HistoryAnalyticsView: View {
             }
         }
         .padding(DashboardStyle.inset)
-        .frame(minWidth: 460, minHeight: 400)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minWidth: 0, minHeight: 0)
         .fileExporter(isPresented: $exporting, document: document,
                       contentType: .commaSeparatedText, defaultFilename: "NetGuard-history") { result in
             switch result {
@@ -141,6 +143,7 @@ struct HistoryAnalyticsView: View {
 /// Native SwiftUI stacked bars. Missing, zero and unknown directions are
 /// distinguished by symbols and accompanying accessible text.
 struct HistoryTrafficChart: View {
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     let period: HistoryPeriod
     private let chartHeight: CGFloat = 64
     @State private var selectedDay: String?
@@ -180,7 +183,7 @@ struct HistoryTrafficChart: View {
                                 Spacer(minLength: 0)
                                 if let record = row.record {
                                     if let ul = record.upload {
-                                        Rectangle().fill(Color.purple).frame(height: barHeight(ul))
+                                        Rectangle().fill(palette.upload).frame(height: barHeight(ul))
                                     } else if record.total > 0 {
                                         Rectangle().fill(Color.orange.opacity(0.75)).frame(height: barHeight(record.total))
                                     }
@@ -192,7 +195,7 @@ struct HistoryTrafficChart: View {
                                     if record.total == 0 {
                                         Capsule().strokeBorder(record.download == nil ? Color.orange : Color.secondary, lineWidth: 1).frame(height: 4)
                                     } else if let dl = record.download {
-                                        Rectangle().fill(Color.blue).frame(height: barHeight(dl))
+                                        Rectangle().fill(palette.download).frame(height: barHeight(dl))
                                     }
                                 } else {
                                     Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 2)
@@ -219,9 +222,9 @@ struct HistoryTrafficChart: View {
             }
             .font(.caption2).foregroundStyle(.secondary)
             HStack(spacing: 9) {
-                Label("下載", systemImage: "square.fill").foregroundStyle(Color.blue)
-                Label("上傳", systemImage: "square.fill").foregroundStyle(Color.purple)
-                Label("未分類總量（上半區）", systemImage: "square.fill").foregroundStyle(Color.orange)
+                Label("下載", systemImage: "square.fill").foregroundStyle(palette.download)
+                Label("上傳", systemImage: "square.fill").foregroundStyle(palette.upload)
+                Label("未分類", systemImage: "square.fill").foregroundStyle(Color.orange)
                 Label("無紀錄", systemImage: "minus")
                 Label("零", systemImage: "capsule")
             }.font(.caption2)

@@ -34,6 +34,8 @@ final class ManagementModel: ObservableObject {
 }
 
 struct ManagementView: View {
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
+    @State private var snapshotLogScale = true
     @ObservedObject var model: ManagementModel
     let refresh: () -> Void
     let openProvider: () -> Void
@@ -216,8 +218,19 @@ struct ManagementView: View {
                                 }
                                 let maximum = snapshot.processes.map(\.bytes).max() ?? 0
                                 DashboardCard(title: "程序快照排行") {
+                                    Text("程序累計快照，非今日用量；方向未分類。以下圖示與分類只是名稱提示，並非已驗證的 App 身分。")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Picker("長條比例", selection: $snapshotLogScale) {
+                                        Text("對數（比較大小差異）").tag(true)
+                                        Text("線性（原始比例）").tag(false)
+                                    }.pickerStyle(.segmented)
+                                    if snapshotLogScale {
+                                        Text("長度依 log(1 + bytes) 正規化；數字仍顯示實際容量。").font(.caption2).foregroundStyle(.secondary)
+                                    }
                                     ForEach(visibleProcesses(snapshot.processes)) { item in
-                                        TrafficRankRow(name: item.name, total: item.bytes, download: nil, upload: nil, maximum: maximum)
+                                        TrafficRankRow(name: item.name, total: item.bytes, download: nil, upload: nil, maximum: maximum,
+                                            logarithmic: snapshotLogScale, snapshot: true)
+                                        Divider()
                                     }
                                 }
                             } else if activeProcessMode == 3 {
@@ -277,7 +290,7 @@ struct ManagementView: View {
             }
         }
         .padding(DashboardStyle.inset)
-        .frame(minWidth: 460, minHeight: 400)
+        .frame(minWidth: 0, minHeight: 0)
     }
 
     private var processHistoryPanel: some View {
@@ -765,8 +778,8 @@ struct ManagementView: View {
                     } else {
                         GeometryReader { geometry in
                             HStack(spacing: 0) {
-                                Rectangle().fill(Color.blue).frame(width: geometry.size.width * CGFloat(Double(day.download) / maxBytes))
-                                Rectangle().fill(Color.purple).frame(width: geometry.size.width * CGFloat(Double(day.upload) / maxBytes))
+                                Rectangle().fill(palette.download).frame(width: geometry.size.width * CGFloat(Double(day.download) / maxBytes))
+                                Rectangle().fill(palette.upload).frame(width: geometry.size.width * CGFloat(Double(day.upload) / maxBytes))
                                 Spacer(minLength: 0)
                             }
                         }.frame(height: 12).accessibilityHidden(true)
@@ -779,8 +792,8 @@ struct ManagementView: View {
                 .accessibilityLabel(day.hasObservation ? day.day + "，已觀測下載 \(day.download) bytes，上傳 \(day.upload) bytes" + (day.limited ? "，部分資料未計入" : "") : day.day + "，無觀測")
             }
             HStack {
-                Label("下載", systemImage: "square.fill").foregroundStyle(Color.blue)
-                Label("上傳", systemImage: "square.fill").foregroundStyle(Color.purple)
+                Label("下載", systemImage: "square.fill").foregroundStyle(palette.download)
+                Label("上傳", systemImage: "square.fill").foregroundStyle(palette.upload)
             }.font(.caption2)
             Text("期間工具排名（觀測值）").font(.subheadline.weight(.medium))
             if trend.ranking.isEmpty { Text("無可歸屬資料").font(.caption) }
@@ -899,7 +912,30 @@ struct ManagementCenter: View {
     let content: (CenterPage) -> AnyView
 
     var body: some View {
-        HStack(spacing: 0) {
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                if geometry.size.width < 820 {
+                    HStack {
+                        Label("NetGuard", systemImage: "shield.lefthalf.filled")
+                        Spacer()
+                        Picker("頁面", selection: Binding(get: { navigation.page }, set: select)) {
+                            ForEach(CenterPage.allCases, id: \.self) { page in
+                                Label(page.title, systemImage: page.symbol).tag(page)
+                            }
+                        }.pickerStyle(.menu)
+                    }.padding(12).background(.regularMaterial)
+                    Divider()
+                }
+                HStack(spacing: 0) {
+                    if geometry.size.width >= 820 { sidebar; Divider() }
+                    detail
+                }
+            }
+        }
+        .frame(minWidth: 520, minHeight: 360)
+    }
+
+    private var sidebar: some View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "shield.lefthalf.filled")
@@ -936,7 +972,9 @@ struct ManagementCenter: View {
             }
             .frame(width: 196)
             .background(.regularMaterial)
-            Divider()
+    }
+
+    private var detail: some View {
             Group {
                 if navigation.page == .history {
                     if let history = navigation.history {
@@ -951,7 +989,5 @@ struct ManagementCenter: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-        .frame(minWidth: 760, minHeight: 500)
     }
 }

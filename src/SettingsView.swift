@@ -33,6 +33,25 @@ struct NetGuardSettingsView: View {
     let createBundle: () -> Void
     let inspectBundle: () -> Void
     let recoverBundle: () -> Void
+    var applyAppearance: () -> Void = {}
+    @AppStorage("NetGuard.barComponents") private var barComponents = "graph,capacity"
+    @AppStorage("NetGuard.barEnglish") private var barEnglish = false
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
+    @AppStorage("NetGuard.appearance") private var appearance = DashboardAppearance.system
+
+    private var selectedParts: [BarComponent] { BarComponent.decode(barComponents) }
+    private func storeParts(_ parts: [BarComponent]) {
+        guard !parts.isEmpty else { return }
+        barComponents = parts.map(\.rawValue).joined(separator: ",")
+        setDisplayMode(0)
+        applyAppearance()
+    }
+    private func move(_ part: BarComponent, by offset: Int) {
+        var parts = selectedParts
+        guard let i = parts.firstIndex(of: part), parts.indices.contains(i + offset) else { return }
+        parts.swapAt(i, i + offset)
+        storeParts(parts)
+    }
 
     @State private var budgetScope = NetworkScope.external
     @State private var budgetGB = ""
@@ -59,13 +78,46 @@ struct NetGuardSettingsView: View {
                 }
                 if category == 1 {
                     Section("外觀") {
+                        Picker("介面外觀", selection: $appearance) {
+                            ForEach(DashboardAppearance.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }.onChange(of: appearance) { _ in applyAppearance() }
+                        Picker("流量配色", selection: $palette) {
+                            ForEach(DashboardPalette.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }.onChange(of: palette) { _ in applyAppearance() }
+                        HStack {
+                            Label("下載", systemImage: "arrow.down").foregroundStyle(palette.download)
+                            Label("上傳", systemImage: "arrow.up").foregroundStyle(palette.upload)
+                        }
+                        Text("外觀套用管理中心及面板；選單列背景仍跟隨 macOS。").font(.caption).foregroundStyle(.secondary)
                         Toggle("原生快速面板（本次執行預覽）", isOn: Binding(get: { model.nativePreview }, set: setNativePreview))
                         Picker("選單列顯示", selection: Binding(get: { model.displayMode }, set: setDisplayMode)) {
-                            Text("雙向流量圖＋容量（預設）").tag(0)
+                            Text("自訂組合（預設）").tag(0)
                             Text("容量與文字").tag(1)
                             Text("即時雙向速率").tag(2)
                             Text("容量與狀態符號").tag(3)
                             Text("純數字").tag(4)
+                        }
+                        Toggle("選單列使用英文 / English menu bar", isOn: $barEnglish)
+                            .onChange(of: barEnglish) { _ in applyAppearance() }
+                        if model.displayMode == 0 {
+                            ForEach(selectedParts) { part in
+                                HStack {
+                                    Text(part.title)
+                                    Spacer()
+                                    Button { move(part, by: -1) } label: { Image(systemName: "chevron.up") }
+                                        .accessibilityLabel("上移 " + part.title)
+                                        .disabled(selectedParts.first == part)
+                                    Button { move(part, by: 1) } label: { Image(systemName: "chevron.down") }
+                                        .accessibilityLabel("下移 " + part.title)
+                                        .disabled(selectedParts.last == part)
+                                    Button { storeParts(selectedParts.filter { $0 != part }) } label: { Image(systemName: "minus.circle") }
+                                        .accessibilityLabel("移除 " + part.title).disabled(selectedParts.count == 1)
+                                }
+                            }
+                            ForEach(BarComponent.allCases.filter { !selectedParts.contains($0) }) { part in
+                                Button { storeParts(selectedParts + [part]) } label: { Label("加入 " + part.title, systemImage: "plus.circle") }
+                            }
+                            Button("恢復預設組合") { storeParts([.graph, .capacity]) }
                         }
                         Picker("選單列與快速面板網速", selection: Binding(get: { model.rateUnit }, set: setRateUnit)) {
                             Text("KiB/s、MiB/s").tag(RateDisplayUnit.binaryBytes)
@@ -128,7 +180,7 @@ struct NetGuardSettingsView: View {
             }
             .formStyle(.grouped)
         }
-        .frame(minWidth: 460, minHeight: 390)
+        .frame(minWidth: 0, minHeight: 0)
     }
 
     private func scopeLabel(_ scope: NetworkScope) -> String {

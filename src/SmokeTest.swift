@@ -52,6 +52,14 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             description: "Fixture", points: chartWindow.recent(at: 2), warning: false)
         let unknownDashboard = MenuBarDashboard(upload: "↑ —", download: "↓ —",
             description: "Fixture unknown", points: [], warning: false)
+        guard BarComponent.decode("speed,graph,speed,bad") == [.speed, .graph],
+              BarComponent.decode("") == [.graph, .capacity],
+              BarComponent.decode("invalid") == [.graph, .capacity] else { fail("bar preferences") }
+        let customDashboard = MenuBarDashboard(upload: "↑ Left 3.58 GiB", download: "↓ Left 5.82 GiB",
+            description: "Local estimate", points: [], warning: false, components: [.icon, .speed, .status],
+            speedUpload: "↑ —", speedDownload: "↓ —", statusText: "?", english: true, palette: .ocean)
+        guard !customDashboard.accessibilityDescription.contains("Left"),
+              customDashboard.accessibilityDescription.contains("↑ —") else { fail("bar component labels") }
         let zeroBins = measuredDashboard.bins
         guard zeroBins.count == 16, zeroBins.contains(where: { $0.download == nil }),
               zeroBins.contains(where: { $0.download == 128 && $0.upload == 32 }),
@@ -60,9 +68,9 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         }
         for name: NSAppearance.Name in [.aqua, .darkAqua] {
             guard let appearance = NSAppearance(named: name) else { fail("menu-bar appearance") }
-            for dashboard in [measuredDashboard, unknownDashboard] {
+            for dashboard in [measuredDashboard, unknownDashboard, customDashboard] {
                 let image = dashboard.image(appearance: appearance)
-                guard image.size.height == 22, image.size.width >= 126,
+                guard image.size.height == 22, image.size.width >= 18,
                       image.tiffRepresentation != nil else { fail("menu-bar rendering") }
             }
         }
@@ -140,6 +148,7 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
                 speedText: "未量測", diagnostic: "Fixture", forecast: "未確認", provider: "未確認",
                 focusEnabled: false, alertsEnabled: false)
             quick.context = DashboardContext(externalDownload: 1024, externalUpload: 512, interfaceName: "en0")
+            self.windows[2].setContentSize(NSSize(width: 540, height: 390))
             center.page = .network
         }
 

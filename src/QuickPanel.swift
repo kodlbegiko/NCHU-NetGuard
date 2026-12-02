@@ -5,6 +5,64 @@ import SwiftUI
 import AppKit
 import Foundation
 
+enum BarComponent: String, CaseIterable, Identifiable {
+    case graph, capacity, speed, status, icon
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .graph: return "即時圖表 / Graph"
+        case .capacity: return "雙向容量 / Capacity"
+        case .speed: return "雙向網速 / Speed"
+        case .status: return "觀測狀態 / Status"
+        case .icon: return "品牌圖示 / Icon"
+        }
+    }
+    static func decode(_ raw: String) -> [Self] {
+        var seen = Set<Self>()
+        let values = raw.split(separator: ",").compactMap { Self(rawValue: String($0)) }.filter { seen.insert($0).inserted }
+        return values.isEmpty ? [.graph, .capacity] : values
+    }
+}
+
+enum DashboardPalette: String, CaseIterable {
+    case classic, ocean, warm
+    var title: String {
+        switch self {
+        case .classic: return "藍紫"
+        case .ocean: return "藍綠"
+        case .warm: return "藍橙"
+        }
+    }
+    var downloadNS: NSColor { .systemBlue }
+    var uploadNS: NSColor {
+        switch self {
+        case .classic: return .systemPurple
+        case .ocean: return .systemTeal
+        case .warm: return .systemOrange
+        }
+    }
+    var download: Color { Color(nsColor: downloadNS) }
+    var upload: Color { Color(nsColor: uploadNS) }
+}
+
+enum DashboardAppearance: String, CaseIterable {
+    case system, light, dark
+    var title: String {
+        switch self {
+        case .system: return "跟隨系統"
+        case .light: return "淺色"
+        case .dark: return "深色"
+        }
+    }
+    var native: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 struct DashboardContext: Equatable {
     var externalDownload: UInt64? = nil
     var externalUpload: UInt64? = nil
@@ -62,22 +120,56 @@ struct DashboardMetric: View {
 }
 
 struct TrafficRankRow: View {
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     let name: String
     let total: UInt64
     let download: UInt64?
     let upload: UInt64?
     let maximum: UInt64
 
+    var logarithmic = false
+    var snapshot = false
+
     private func amount(_ bytes: UInt64) -> String {
-        String(format: "%.2f MiB", Double(bytes) / 1_048_576)
+        let value = Double(bytes)
+        for (unit, divisor) in [("GiB", 1_073_741_824.0), ("MiB", 1_048_576.0), ("KiB", 1024.0)] {
+            if value >= divisor { return String(format: "%.2f %@", value / divisor, unit) }
+        }
+        return "\(bytes) B"
     }
     private var scale: Double { Double(max(1, maximum)) }
+    private var totalFraction: Double {
+        logarithmic ? min(1, log1p(Double(total)) / log1p(scale)) : min(1, Double(total) / scale)
+    }
+    // These are hints based on the observed process name, not signed identity.
+    private var identityHint: (symbol: String, explanation: String) {
+        let n = name.lowercased()
+        switch n {
+        case "mdnsresponder": return ("network", "名稱提示：DNS／Bonjour 系統服務")
+        case "sharingd": return ("arrow.left.arrow.right", "名稱提示：分享與接續互通服務")
+        case "netbiosd": return ("server.rack", "名稱提示：NetBIOS 網路名稱服務")
+        case "cloudflarewarp", "cloudflare warp": return ("shield", "名稱提示：Cloudflare WARP 網路服務")
+        default:
+            if n.contains("chrome") { return ("globe", "名稱提示：Chrome／相關子程序") }
+            if n.contains("safari") { return ("safari", "名稱提示：Safari／相關子程序") }
+            if n.contains("chatgpt") || n.contains("codex") || n.contains("claude") {
+                return ("cpu", "名稱提示：AI 工具／相關子程序")
+            }
+            return ("gearshape", "程序身分未確認")
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Image(systemName: "app.dashed").foregroundStyle(.secondary).accessibilityHidden(true)
-                Text(name).lineLimit(2)
+                Image(systemName: identityHint.symbol).font(.system(size: 18))
+                    .frame(width: 32, height: 32)
+                    .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(.secondary).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name).fixedSize(horizontal: false, vertical: true)
+                    Text(identityHint.explanation).font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Text(amount(total)).monospacedDigit()
             }
@@ -86,13 +178,13 @@ struct TrafficRankRow: View {
                     Capsule().fill(Color.secondary.opacity(0.12))
                     HStack(spacing: 0) {
                         if let download, let upload {
-                            Rectangle().fill(DashboardStyle.download)
+                            Rectangle().fill(palette.download)
                                 .frame(width: g.size.width * CGFloat(min(1, Double(download) / scale)))
-                            Rectangle().fill(DashboardStyle.upload)
+                            Rectangle().fill(palette.upload)
                                 .frame(width: g.size.width * CGFloat(min(1, Double(upload) / scale)))
                         } else {
                             Rectangle().fill(Color.secondary.opacity(0.7))
-                                .frame(width: g.size.width * CGFloat(min(1, Double(total) / scale)))
+                                .frame(width: g.size.width * CGFloat(totalFraction))
                         }
                     }
                 }.clipShape(Capsule())
@@ -100,11 +192,11 @@ struct TrafficRankRow: View {
             .frame(height: 7).accessibilityHidden(true)
             if let download, let upload {
                 HStack {
-                    Label("下載 " + amount(download), systemImage: "arrow.down").foregroundStyle(DashboardStyle.download)
-                    Label("上傳 " + amount(upload), systemImage: "arrow.up").foregroundStyle(DashboardStyle.upload)
+                    Label("下載 " + amount(download), systemImage: "arrow.down").foregroundStyle(palette.download)
+                    Label("上傳 " + amount(upload), systemImage: "arrow.up").foregroundStyle(palette.upload)
                 }.font(.caption).monospacedDigit()
             } else {
-                Text("僅有總量快照，方向未分類").font(.caption).foregroundStyle(.secondary)
+                if !snapshot { Text("方向未分類").font(.caption).foregroundStyle(.secondary) }
             }
         }
         .padding(.vertical, 5)
@@ -139,6 +231,7 @@ private struct PanelSurface: ViewModifier {
 }
 
 struct QuickPanel: View {
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     @ObservedObject var model: QuickPanelModel
     let refresh: () -> Void
     let toggleFocus: () -> Void
@@ -239,9 +332,9 @@ struct QuickPanel: View {
                 .accessibilityAddTraits(.isHeader)
             if let download = state.download, let upload = state.upload {
                 HStack(alignment: .top, spacing: 12) {
-                    budget("下載", "arrow.down", download, color: QuickPanelStyle.download)
+                    budget("下載", "arrow.down", download, color: palette.download)
                     Divider()
-                    budget("上傳", "arrow.up", upload, color: QuickPanelStyle.upload)
+                    budget("上傳", "arrow.up", upload, color: palette.upload)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Text("依本機設定額度計算，非校方確認餘額。")
@@ -249,8 +342,8 @@ struct QuickPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else if let dl = model.context.externalDownload, let ul = model.context.externalUpload {
                 HStack(spacing: 12) {
-                    DashboardMetric(label: "下載已用", value: gib(dl), tint: DashboardStyle.download)
-                    DashboardMetric(label: "上傳已用", value: gib(ul), tint: DashboardStyle.upload)
+                    DashboardMetric(label: "下載已用", value: gib(dl), tint: palette.download)
+                    DashboardMetric(label: "上傳已用", value: gib(ul), tint: palette.upload)
                 }
                 Text("外部網路分類累計；實際配額未確認。").font(.caption).foregroundStyle(.secondary)
             } else {
@@ -296,8 +389,8 @@ struct QuickPanel: View {
                 .accessibilityAddTraits(.isHeader)
             if let rate = directionalSpeed {
                 HStack(alignment: .top, spacing: 12) {
-                    rateColumn("下載", symbol: "arrow.down", value: rate.download, color: QuickPanelStyle.download)
-                    rateColumn("上傳", symbol: "arrow.up", value: rate.upload, color: QuickPanelStyle.upload)
+                    rateColumn("下載", symbol: "arrow.down", value: rate.download, color: palette.download)
+                    rateColumn("上傳", symbol: "arrow.up", value: rate.upload, color: palette.upload)
                 }
             } else {
                 Text(state.speedText)
@@ -393,6 +486,7 @@ struct QuickPanel: View {
 
 /// Both directions share one vertical scale. No extrapolation or synthetic zeroes.
 struct LiveThroughputChart: View {
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     let points: [ThroughputPoint]
     var rateUnit = RateDisplayUnit.binaryBytes
     var chartHeight: CGFloat = 72
@@ -437,9 +531,9 @@ struct LiveThroughputChart: View {
                     }
                     .stroke(Color.secondary.opacity(0.17), style: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
                     line(geometry.size, upload: false, scale: scale)
-                        .stroke(QuickPanelStyle.download, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                        .stroke(palette.download, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
                     line(geometry.size, upload: true, scale: scale)
-                        .stroke(QuickPanelStyle.upload, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round, dash: [4, 3]))
+                        .stroke(palette.upload, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round, dash: [4, 3]))
                 }
             }
             .frame(height: chartHeight)
@@ -447,9 +541,9 @@ struct LiveThroughputChart: View {
             .accessibilityHidden(true)
             HStack {
                 Label("下載（實線）", systemImage: "line.diagonal")
-                    .foregroundStyle(QuickPanelStyle.download)
+                    .foregroundStyle(palette.download)
                 Label("上傳（虛線）", systemImage: "line.diagonal")
-                    .foregroundStyle(QuickPanelStyle.upload)
+                    .foregroundStyle(palette.upload)
                 Spacer(minLength: 4)
                 if let first = points.first, let last = points.last {
                     Text(String(format: "近 %.0f 秒", last.uptime - first.uptime))
@@ -471,6 +565,12 @@ struct MenuBarDashboard: Equatable {
     let description: String
     let points: [ThroughputPoint]
     let warning: Bool
+    var components: [BarComponent] = [.graph, .capacity]
+    var speedUpload = "↑ —"
+    var speedDownload = "↓ —"
+    var statusText = "?"
+    var english = false
+    var palette = DashboardPalette.classic
 
     private static let binCount = 16
 
@@ -491,56 +591,96 @@ struct MenuBarDashboard: Equatable {
     }
 
     var accessibilityDescription: String {
-        description + "；" + upload + "；" + download +
-            (points.count >= 2 ? "；最近最多 60 秒實測速率趨勢，上方上傳、下方下載" : "；即時趨勢未量測")
+        var parts = [description]
+        if components.contains(.capacity) { parts += [upload, download] }
+        if components.contains(.speed) { parts += [speedUpload, speedDownload] }
+        if components.contains(.status) { parts.append(statusText) }
+        if components.contains(.graph) {
+            parts.append(points.count >= 2
+                ? (english ? "Measured trend, up to 60 seconds; upload above, download below" : "最近最多 60 秒實測速率趨勢，上方上傳、下方下載")
+                : (english ? "Trend unavailable" : "即時趨勢未量測"))
+        }
+        return parts.joined(separator: english ? "; " : "；")
     }
 
     func image(appearance: NSAppearance) -> NSImage {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-        let top = (warning ? "! " : "") + upload
-        let bottom = download
         let fontAttributes: [NSAttributedString.Key: Any] = [.font: font]
-        let textWidth = max((top as NSString).size(withAttributes: fontAttributes).width,
-                            (bottom as NSString).size(withAttributes: fontAttributes).width)
-        let size = NSSize(width: max(126, 48 + ceil(textWidth) + 3), height: 22)
+        let top = (warning ? "! " : "") + upload
+        func pairWidth(_ a: String, _ b: String) -> CGFloat {
+            max((a as NSString).size(withAttributes: fontAttributes).width,
+                (b as NSString).size(withAttributes: fontAttributes).width)
+        }
+        func width(_ part: BarComponent) -> CGFloat {
+            switch part {
+            case .graph: return 46
+            case .capacity: return max(77, ceil(pairWidth(top, download)) + 4)
+            case .speed: return max(65, ceil(pairWidth(speedUpload, speedDownload)) + 4)
+            case .status: return max(18, ceil(pairWidth(statusText, "")) + 4)
+            case .icon: return 20
+            }
+        }
+        let size = NSSize(width: max(18, components.reduce(CGFloat(0)) { $0 + width($1) + 3 }), height: 22)
         let samples = bins
         let maximum = samples.reduce(0.0) { max($0, max($1.upload ?? 0, $1.download ?? 0)) }
         let scale = max(1, maximum)
         let image = NSImage(size: size, flipped: false) { _ in
             appearance.performAsCurrentDrawingAppearance {
-                NSColor.labelColor.withAlphaComponent(0.30).setFill()
-                NSBezierPath.fill(NSRect(x: 1, y: 10.75, width: 43, height: 0.5))
-                if samples.allSatisfy({ $0.upload == nil && $0.download == nil }) {
-                    let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
-                    ("—" as NSString).draw(at: NSPoint(x: 17, y: 5), withAttributes: attrs)
-                } else {
-                    for (index, bin) in samples.enumerated() {
-                        let x = 1 + CGFloat(index) * 2.7
-                        if let rate = bin.upload {
-                            let height = CGFloat(rate / scale) * 9
-                            NSColor.systemPurple.setFill()
-                            if rate == 0 {
-                                NSBezierPath.fill(NSRect(x: x, y: 11.5, width: 2, height: 0.5))
-                            } else {
-                                NSBezierPath.fill(NSRect(x: x, y: 11.5, width: 2, height: height))
+                let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
+                var origin: CGFloat = 0
+                for part in components {
+                    switch part {
+                    case .graph:
+                        NSColor.labelColor.withAlphaComponent(0.30).setFill()
+                        NSBezierPath.fill(NSRect(x: origin + 1, y: 10.75, width: 43, height: 0.5))
+                        if samples.allSatisfy({ $0.upload == nil && $0.download == nil }) {
+                            ("—" as NSString).draw(at: NSPoint(x: origin + 17, y: 5), withAttributes: attributes)
+                        } else {
+                            for (index, bin) in samples.enumerated() {
+                                let x = origin + 1 + CGFloat(index) * 2.7
+                                if let rate = bin.upload {
+                                    let height = max(0.5, CGFloat(rate / scale) * 9)
+                                    palette.uploadNS.setFill()
+                                    NSBezierPath.fill(NSRect(x: x, y: 11.5, width: 2, height: height))
+                                }
+                                if let rate = bin.download {
+                                    let height = max(0.5, CGFloat(rate / scale) * 9)
+                                    palette.downloadNS.setFill()
+                                    NSBezierPath.fill(NSRect(x: x, y: 10.5 - height, width: 2, height: height))
+                                }
                             }
                         }
-                        if let rate = bin.download {
-                            let height = CGFloat(rate / scale) * 9
-                            NSColor.systemBlue.setFill()
-                            if rate == 0 {
-                                NSBezierPath.fill(NSRect(x: x, y: 10, width: 2, height: 0.5))
-                            } else {
-                                NSBezierPath.fill(NSRect(x: x, y: 10.5 - height, width: 2, height: height))
-                            }
-                        }
+                    case .capacity:
+                        (top as NSString).draw(at: NSPoint(x: origin, y: 11), withAttributes: attributes)
+                        (download as NSString).draw(at: NSPoint(x: origin, y: 0), withAttributes: attributes)
+                    case .speed:
+                        (speedUpload as NSString).draw(at: NSPoint(x: origin, y: 11), withAttributes: attributes)
+                        (speedDownload as NSString).draw(at: NSPoint(x: origin, y: 0), withAttributes: attributes)
+                    case .status:
+                        (statusText as NSString).draw(at: NSPoint(x: origin, y: 5), withAttributes: attributes)
+                    case .icon:
+                        NSColor.labelColor.setStroke()
+                        let shield = NSBezierPath()
+                        shield.move(to: NSPoint(x: origin + 10, y: 20))
+                        shield.line(to: NSPoint(x: origin + 17, y: 17))
+                        shield.line(to: NSPoint(x: origin + 17, y: 9))
+                        shield.line(to: NSPoint(x: origin + 10, y: 2))
+                        shield.line(to: NSPoint(x: origin + 3, y: 9))
+                        shield.line(to: NSPoint(x: origin + 3, y: 17))
+                        shield.close()
+                        shield.lineWidth = 1.4
+                        shield.stroke()
+                        let pulse = NSBezierPath()
+                        pulse.move(to: NSPoint(x: origin + 5, y: 11))
+                        pulse.line(to: NSPoint(x: origin + 8, y: 11))
+                        pulse.line(to: NSPoint(x: origin + 10, y: 15))
+                        pulse.line(to: NSPoint(x: origin + 12, y: 8))
+                        pulse.line(to: NSPoint(x: origin + 15, y: 11))
+                        pulse.lineWidth = 1.2
+                        pulse.stroke()
                     }
+                    origin += width(part) + 3
                 }
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: font, .foregroundColor: NSColor.labelColor
-                ]
-                (top as NSString).draw(at: NSPoint(x: 48, y: 11), withAttributes: attributes)
-                (bottom as NSString).draw(at: NSPoint(x: 48, y: 0), withAttributes: attributes)
             }
             return true
         }
@@ -552,6 +692,7 @@ struct MenuBarDashboard: Equatable {
 
 /// Desktop overview is distinct from the compact menu-bar panel.
 struct DashboardOverview: View {
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     @ObservedObject var model: QuickPanelModel
     let refresh: () -> Void
     let toggleFocus: () -> Void
@@ -584,15 +725,15 @@ struct DashboardOverview: View {
                 }
                 if let down = state.download, let up = state.upload {
                     HStack(alignment: .top, spacing: 16) {
-                        quota("下載剩餘", down, DashboardStyle.download)
-                        quota("上傳剩餘", up, DashboardStyle.upload)
+                        quota("下載剩餘", down, palette.download)
+                        quota("上傳剩餘", up, palette.upload)
                     }
                     Text("依本機設定額度計算，非校方確認餘額。").font(.caption).foregroundStyle(.secondary)
                 } else if let down = context.externalDownload, let up = context.externalUpload {
                     DashboardCard(title: "今日外部網路用量") {
                         HStack {
-                            DashboardMetric(label: "下載已用", value: gib(down), tint: DashboardStyle.download)
-                            DashboardMetric(label: "上傳已用", value: gib(up), tint: DashboardStyle.upload)
+                            DashboardMetric(label: "下載已用", value: gib(down), tint: palette.download)
+                            DashboardMetric(label: "上傳已用", value: gib(up), tint: palette.upload)
                         }
                         Text("外部分類累計；實際配額未確認。").font(.caption).foregroundStyle(.secondary)
                     }
@@ -605,8 +746,8 @@ struct DashboardOverview: View {
                 DashboardCard(title: "即時網路活動") {
                     if let point = state.throughput.last, state.speedText != "未量測" {
                         HStack {
-                            DashboardMetric(label: "下載速率", value: context.rateUnit.format(point.downloadBytesPerSecond), tint: DashboardStyle.download)
-                            DashboardMetric(label: "上傳速率", value: context.rateUnit.format(point.uploadBytesPerSecond), tint: DashboardStyle.upload)
+                            DashboardMetric(label: "下載速率", value: context.rateUnit.format(point.downloadBytesPerSecond), tint: palette.download)
+                            DashboardMetric(label: "上傳速率", value: context.rateUnit.format(point.uploadBytesPerSecond), tint: palette.upload)
                         }
                     } else {
                         Text(state.speedText).font(.title3.monospacedDigit())
