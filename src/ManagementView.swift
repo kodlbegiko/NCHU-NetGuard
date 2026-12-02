@@ -1221,11 +1221,14 @@ struct StudioNetworkProfiles: View {
         }
         .confirmationDialog("忘記此網路設定檔？", isPresented: $confirmForget) {
             Button("忘記", role: .destructive) {
-                guard let original, model.saved.contains(original) else { issue = "設定檔已變更，請重新選擇。"; return }
+                guard let original, model.saved.contains(where: { $0.id == original.id }) else {
+                    issue = "設定檔已變更，請重新選擇。"
+                    return
+                }
                 if model.forget(original.id) { select(nil) } else { issue = "無法移除設定檔。" }
             }
             Button("取消", role: .cancel) {}
-        } message: { Text("只移除名稱及分類提示，不刪除流量紀錄。") }
+        } message: { Text("忘記後會移除名稱、分類與預算；本機流量紀錄仍會保留。") }
     }
 
     private var list: some View {
@@ -1280,12 +1283,109 @@ struct StudioNetworkProfiles: View {
                         } else { issue = "設定檔已變更或無法儲存，請重新選擇。" }
                     }.disabled(!SavedNetworkProfile.validName(name.trimmingCharacters(in: .whitespacesAndNewlines)))
                 }
-                Text("只修改名稱與分類提示，不自動套用本次連線分類。").font(.caption).foregroundStyle(.secondary)
+                Divider()
+                ProfileTrafficDetail(model: model, profileID: original.id).id(original.id)
             } else {
                 Text("目前連線").font(.headline)
                 NetworkProfileEditor(model: model)
             }
             if let issue { Text(issue).font(.caption).foregroundStyle(.secondary) }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+    }
+}
+
+private struct ProfileTrafficDetail: View {
+    @ObservedObject var model: NetworkProfilesModel
+    let profileID: String
+    @State private var olderMonth: String?
+    @State private var archivedUsage: ProfileTrafficMonth?
+    @State private var historyUnavailable = false
+    @State private var budgetText = ""
+    @State private var budgetIssue = false
+
+    private var configuredBudget: UInt64? {
+        model.saved.first { $0.id == profileID }?.monthlyBudgetGB
+    }
+
+    private var enteredBudget: UInt64? {
+        let text = budgetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = UInt64(text), SavedNetworkProfile.validBudget(value) else { return nil }
+        return value
+    }
+
+    private var displayedMonth: String { olderMonth ?? model.ledgerMonth }
+    private var usage: ProfileTrafficMonth? { olderMonth == nil ? model.usage[profileID] : archivedUsage }
+
+    private func moveMonth(by offset: Int) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let start = formatter.date(from: displayedMonth + "-01"),
+              let date = formatter.calendar.date(byAdding: .month, value: offset, to: start) else { return }
+        let month = String(formatter.string(from: date).prefix(7))
+        guard month <= model.ledgerMonth else { return }
+        olderMonth = month == model.ledgerMonth ? nil : month
+        archivedUsage = nil
+        historyUnavailable = false
+        if let olderMonth {
+            do { archivedUsage = try model.readHistory(profileID, olderMonth) }
+            catch { historyUnavailable = true }
+        }
+    }
+
+    private func saveBudget(_ value: UInt64?) {
+        budgetIssue = !model.saveBudget(profileID, value)
+        if !budgetIssue { budgetText = value.map(String.init) ?? "" }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("此網路的流量帳本").font(.headline)
+            HStack {
+                Button { moveMonth(by: -1) } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("上個月")
+                Text(displayedMonth).monospacedDigit()
+                Button { moveMonth(by: 1) } label: { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("下個月").disabled(olderMonth == nil)
+            }
+            if olderMonth == nil && model.ledgerUnavailable {
+                Text("本月帳本無法更新，剩餘預算暫不顯示。").foregroundStyle(.secondary)
+            } else if historyUnavailable {
+                Text("此月份的流量紀錄無法讀取。").foregroundStyle(.secondary)
+            }
+            if let usage {
+                LabeledContent("已記錄用量", value: NetworkProfilesModel.usageGB(usage.total))
+                if olderMonth == nil, !model.ledgerUnavailable,
+                   let configuredBudget, let remaining = usage.remaining(monthlyGB: configuredBudget) {
+                    LabeledContent("估計剩餘", value: NetworkProfilesModel.usageGB(remaining))
+                }
+                DisclosureGroup("每日下載與上傳") {
+                    ForEach(usage.days) { day in
+                        LabeledContent(day.day, value: "↓ " + NetworkProfilesModel.usageGB(day.received)
+                                       + "  ↑ " + NetworkProfilesModel.usageGB(day.sent))
+                    }
+                }
+            } else if !historyUnavailable && (olderMonth != nil || !model.ledgerUnavailable) {
+                Text("此月份尚無可歸屬的流量紀錄。").foregroundStyle(.secondary)
+            }
+            Divider()
+            Text("每月流量預算").font(.headline)
+            if let configuredBudget {
+                LabeledContent("已設定", value: "\(configuredBudget) GB")
+            }
+            HStack {
+                TextField("預算（1–10,000 GB）", text: $budgetText).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("每月流量預算（GB）")
+                Button("儲存") { if let enteredBudget { saveBudget(enteredBudget) } }
+                    .disabled(enteredBudget == nil || enteredBudget == configuredBudget)
+                if configuredBudget != nil { Button("清除") { saveBudget(nil) } }
+            }
+            if budgetIssue { Text("預算無法儲存。").foregroundStyle(.secondary) }
+            Text("以台北時間每月 1 日起算，合計下載與上傳。只計入 NetGuard 辨識此網路期間量到的流量。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear { budgetText = configuredBudget.map(String.init) ?? "" }
     }
 }

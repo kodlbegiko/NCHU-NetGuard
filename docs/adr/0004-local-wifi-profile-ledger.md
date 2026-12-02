@@ -1,0 +1,9 @@
+# ADR 0004 — Local Wi-Fi profile ledger
+
+Use the existing saved Wi-Fi profile ID to group physical interface usage locally. The ID is the original SSID and BSSID digest and stays fixed when additional associations are linked. An exact connection match is an accounting label. A saved profile may have an optional whole-GB monthly budget. Older profile records decode with no budget. Keep the aggregate scope ledger and v1 wire contracts compatible.
+
+Count a measured interval when the active physical Wi-Fi link and saved profile agree at both endpoints. Check the association around counter sampling and drop continuity on route, link or BSSID changes. Unknown identity, unavailable location permission and transition windows leave gaps in a profile ledger. Existing aggregate or category history cannot be assigned to individual profiles.
+
+Store Taipei calendar days in private, versioned monthly files using atomic checkpoints and stale-writer detection. Each entry contains only the profile digest, day and estimated received and sent bytes. The optional local budget includes both directions with decimal GB and renews on the first day of each month. Forgetting a profile removes its preferences and keeps accrued usage for an exact future match. When the observed BSSID changes, offer to link the association to an existing profile only if the SSID bytes match. Linking requires explicit confirmation of the destination profile and a fresh, unclaimed association digest. A profile may remember up to 16 additional digests. Each digest belongs to one profile. The existing ledger ID and budget stay intact. Later connections with a confirmed digest resume the same ledger automatically. An unseen digest requires confirmation even when the SSID matches.
+
+See [Network Profiles 2.0 device evidence](../acceptance/NETWORK-PROFILES-DEVICE-EVIDENCE.md) for the hotspot re-link and dorm return retests.

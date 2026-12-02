@@ -94,6 +94,22 @@ final class NetworkProfilesModel: ObservableObject {
     @Published var message = "尚未啟用 Wi-Fi 名稱辨識"
     @Published var saved: [SavedNetworkProfile] = []
     @Published var matchedProfileID: String?
+    @Published var usage: [String: ProfileTrafficMonth] = [:]
+    @Published var ledgerMonth = ""
+    @Published var ledgerUnavailable = false
+    var linkAssociation: (UUID, String) -> Bool = { _, _ in false }
+    var saveBudget: (String, UInt64?) -> Bool = { _, _ in false }
+    var readHistory: (String, String) throws -> ProfileTrafficMonth? = { _, _ in nil }
+
+    var linkableProfiles: [SavedNetworkProfile] {
+        guard canRemember, matchedProfileID == nil, let ssid else { return [] }
+        return saved.filter { $0.ssid.utf8.elementsEqual(ssid.utf8) }
+    }
+
+    static func usageGB(_ bytes: UInt64) -> String {
+        (Double(bytes) / 1_000_000_000).formatted(.number.precision(.fractionLength(3))) + " GB"
+    }
+
     var setEnabled: (Bool) -> Void = { _ in }
     var requestPermission: () -> Void = {}
     // Return failure instead of closing an editor whose changes were rejected.
@@ -213,6 +229,19 @@ struct NetworkProfileEditor: View {
             .accessibilityLabel("網路名稱與分類")
             .accessibilityValue(expanded ? "已展開" : "已收合")
             .accessibilityHint(expanded ? "收合並儲存有效修改" : "展開編輯")
+            if let id = model.matchedProfileID {
+                if model.ledgerUnavailable {
+                    Text("此網路的帳本目前無法更新").font(.caption).foregroundStyle(.secondary)
+                } else if let usage = model.usage[id] {
+                    LabeledContent("此網路本月用量", value: NetworkProfilesModel.usageGB(usage.total)).font(.caption)
+                    if let budget = model.saved.first(where: { $0.id == id })?.monthlyBudgetGB,
+                       let remaining = usage.remaining(monthlyGB: budget) {
+                        LabeledContent("此網路本月估計剩餘", value: NetworkProfilesModel.usageGB(remaining)).font(.caption)
+                    }
+                } else {
+                    Text("此網路本月尚無可歸屬的流量紀錄").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if expanded {
                 if let ssid = model.ssid {
                     Label(ssid, systemImage: "wifi").font(.subheadline.weight(.medium))
@@ -232,6 +261,20 @@ struct NetworkProfileEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text(model.message).font(.caption).foregroundStyle(.secondary)
+                if !model.linkableProfiles.isEmpty, let current = draft, current.contextID == model.contextID {
+                    Text("確認是同一個網路後，可接回原有帳本與預算。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(model.linkableProfiles) { profile in
+                        Button("接回「\(profile.alias)」帳本") {
+                            if model.linkAssociation(current.contextID, profile.id) {
+                                draft = NetworkProfileDraft(model: model)
+                                error = nil
+                            } else {
+                                error = "無法接回帳本；請確認目前的 Wi-Fi 連線。"
+                            }
+                        }.disabled(current.dirty)
+                    }
+                }
                 if model.canEdit, let current = draft, current.contextID == model.contextID {
                     HStack {
                         TextField(model.ssid ?? "自訂網路名稱（選填）", text: Binding(
@@ -341,7 +384,7 @@ struct NetworkProfileEditor: View {
                 }
                 Button("取消", role: .cancel) { pendingDelete = nil }
             } message: {
-                Text("只移除名稱及分類提示，不刪除流量紀錄。")
+                Text("忘記後會移除名稱、分類與預算；本機流量紀錄仍會保留。")
             }
     }
 }
