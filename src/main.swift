@@ -1919,7 +1919,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             return AnyView(DashboardOverview(model: quickPanelModel,
                 refresh: { [weak self] in self?.manualRefresh(); self?.updateQuickPanel() },
                 toggleFocus: { [weak self] in self?.toggleFocusMode(); self?.updateQuickPanel() },
-                toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.updateQuickPanel() }))
+                toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.updateQuickPanel() },
+                openNetwork: { [weak self] in self?.selectCenterPage(.network) }))
         case .settings: return AnyView(makeSettingsView())
         case .history: return AnyView(EmptyView()) // rendered from explicit snapshot
         default: return AnyView(makeManagementView(page))

@@ -117,13 +117,21 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}, centerPage: .network, profiles: fixtureProfiles)
         let center = CenterNavigation()
         center.page = .overview
+        let grouped = CenterSection.allCases.flatMap(\.pages)
+        guard CenterSection.allCases.count == 5, grouped.count == 8,
+              Set(grouped) == Set(CenterPage.allCases),
+              grouped.allSatisfy({ CenterSection.containing($0).pages.contains($0) }),
+              CenterSection.containing(.automation) == .settings,
+              CenterSection.containing(.ai) == .programs,
+              CenterSection.containing(.diagnostics) == .network else { fail("control center routes") }
         guard CenterPage.allCases.count == 8, !CenterPage.overview.usesManagement,
               !CenterPage.history.usesManagement, !CenterPage.settings.usesManagement,
               CenterPage.ai.usesManagement, CenterPage.network.usesManagement else { fail("center routing") }
         host(ManagementCenter(navigation: center, select: { center.page = $0 },
             content: { page in
                 if page == .overview {
-                    return AnyView(DashboardOverview(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {}))
+                    return AnyView(DashboardOverview(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
+                        openNetwork: { center.page = .network }))
                 }
                 return AnyView(fixtureManagement)
             }),
@@ -154,6 +162,10 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
                 focusEnabled: false, alertsEnabled: false)
             quick.context = DashboardContext(externalDownload: 1024, externalUpload: 512, interfaceName: "en0")
             self.windows[2].setContentSize(NSSize(width: 540, height: 390))
+            // Lay out the compact overview before navigating to the network page.
+            self.windows[2].contentView?.layoutSubtreeIfNeeded()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
             center.page = .network
         }
 

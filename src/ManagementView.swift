@@ -910,88 +910,123 @@ final class CenterNavigation: ObservableObject {
     @Published var history: CenterHistorySnapshot?
 }
 
+/// The five top-level destinations group all eight existing pages. No routing
+/// changes or observations are performed here: selection uses the host callback.
+enum CenterSection: String, CaseIterable, Hashable {
+    case overview, traffic, programs, network, settings
+
+    var title: String {
+        switch self {
+        case .overview: return "總覽"
+        case .traffic: return "流量"
+        case .programs: return "程式"
+        case .network: return "網路"
+        case .settings: return "設定"
+        }
+    }
+
+    var pages: [CenterPage] {
+        switch self {
+        case .overview: return [.overview]
+        case .traffic: return [.history]
+        case .programs: return [.applications, .ai]
+        case .network: return [.network, .diagnostics]
+        case .settings: return [.settings, .automation]
+        }
+    }
+
+    static func containing(_ page: CenterPage) -> Self {
+        switch page {
+        case .overview: return .overview
+        case .history: return .traffic
+        case .applications, .ai: return .programs
+        case .network, .diagnostics: return .network
+        case .settings, .automation: return .settings
+        }
+    }
+}
+
 struct ManagementCenter: View {
     @ObservedObject var navigation: CenterNavigation
     let select: (CenterPage) -> Void
     let content: (CenterPage) -> AnyView
+    @State private var lastPages: [CenterSection: CenterPage] = [:]
+
+    private var section: CenterSection { CenterSection.containing(navigation.page) }
 
     var body: some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
-                if geometry.size.width < 820 {
-                    HStack {
+                HStack(spacing: 12) {
+                    if geometry.size.width >= 850 {
                         Label("NetGuard", systemImage: "shield.lefthalf.filled")
-                        Spacer()
-                        Picker("頁面", selection: Binding(get: { navigation.page }, set: select)) {
-                            ForEach(CenterPage.allCases, id: \.self) { page in
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Picker("管理中心", selection: Binding(
+                        get: { section },
+                        set: { destination in
+                            if let page = lastPages[destination] ?? destination.pages.first {
+                                select(page)
+                            }
+                        })) {
+                        ForEach(CenterSection.allCases, id: \.self) { destination in
+                            Text(destination.title).tag(destination)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 500)
+                    .accessibilityLabel("管理中心主導覽")
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+                if section.pages.count > 1 {
+                    HStack {
+                        Picker("子頁面", selection: Binding(
+                            get: { navigation.page }, set: select)) {
+                            ForEach(section.pages, id: \.self) { page in
                                 Label(page.title, systemImage: page.symbol).tag(page)
                             }
-                        }.pickerStyle(.menu)
-                    }.padding(12).background(.regularMaterial)
-                    Divider()
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 340)
+                        .accessibilityLabel("目前分類的頁面")
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                    .background(.bar)
                 }
-                HStack(spacing: 0) {
-                    if geometry.size.width >= 820 { sidebar; Divider() }
-                    detail
-                }
+                Divider()
+                detail
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 520, minHeight: 360)
-    }
-
-    private var sidebar: some View {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 22))
-                        .foregroundStyle(Color.accentColor)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("NetGuard").font(.headline)
-                        Text("管理中心").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 14)
-                List(selection: Binding<CenterPage?>(
-                    get: { navigation.page },
-                    set: { if let page = $0 { select(page) } }
-                )) {
-                    Section("監控") {
-                        ForEach([CenterPage.overview, .history, .applications, .ai], id: \.self) { page in
-                            Label(page.title, systemImage: page.symbol).tag(page)
-                        }
-                    }
-                    Section("網路與設定") {
-                        ForEach([CenterPage.network, .diagnostics, .automation, .settings], id: \.self) { page in
-                            Label(page.title, systemImage: page.symbol).tag(page)
-                        }
-                    }
-                }
-                .listStyle(.sidebar)
-                .accessibilityLabel("管理中心導覽")
-                Text("本機唯讀觀測\n校方配額尚待驗證")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .padding(12)
-            }
-            .frame(width: 196)
-            .background(.regularMaterial)
+        .onAppear { lastPages[section] = navigation.page }
+        .onChange(of: navigation.page) { page in
+            lastPages[CenterSection.containing(page)] = page
+        }
     }
 
     private var detail: some View {
-            Group {
-                if navigation.page == .history {
-                    if let history = navigation.history {
-                        HistoryAnalyticsView(records: history.records, scopedRecords: history.scopedRecords,
-                            today: history.today, storageHealthy: history.healthy)
-                    } else {
-                        Text("尚未取得歷史資料").foregroundStyle(.secondary)
-                    }
+        Group {
+            if navigation.page == .history {
+                if let history = navigation.history {
+                    HistoryAnalyticsView(records: history.records, scopedRecords: history.scopedRecords,
+                        today: history.today, storageHealthy: history.healthy)
                 } else {
-                    content(navigation.page)
-                        .id(navigation.page)
+                    Text("尚未取得歷史資料").foregroundStyle(.secondary)
                 }
+            } else {
+                content(navigation.page).id(navigation.page)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
