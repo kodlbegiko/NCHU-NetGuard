@@ -989,9 +989,16 @@ struct MenuBarDashboard: Equatable {
 /// the geometry here measures its remaining content, not the screen.
 enum StudioLayout {
     static func overviewNeedsScroll(width: CGFloat, height: CGFloat) -> Bool {
-        width < 760 || height < 490
+        width < 760 || height < 540
     }
     static func showsInspector(width: CGFloat) -> Bool { width >= 900 }
+}
+
+private struct StudioSectionFrames: PreferenceKey {
+    static var defaultValue: [String: CGRect] { [:] }
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
 }
 
 struct DashboardOverview: View {
@@ -1001,6 +1008,9 @@ struct DashboardOverview: View {
     let toggleFocus: () -> Void
     let toggleAlerts: () -> Void
     var openNetwork: (() -> Void)? = nil
+    // Only the fixture supplies this callback. Production never measures section
+    // frames or publishes an additional geometry stream.
+    var onLayout: ((CGSize, [String: CGRect]) -> Void)? = nil
     @State private var showDetails = false
 
     private var state: QuickPanelState { model.state }
@@ -1023,30 +1033,48 @@ struct DashboardOverview: View {
 
     var body: some View {
         GeometryReader { geometry in
-            if StudioLayout.overviewNeedsScroll(width: geometry.size.width, height: geometry.size.height) {
-                ScrollView { workspace(wide: false, graphHeight: 150).padding(16) }
-            } else {
-                workspace(wide: true, graphHeight: max(100, min(320, geometry.size.height - 355)))
-                    .padding(16)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Group {
+                if StudioLayout.overviewNeedsScroll(width: geometry.size.width, height: geometry.size.height) {
+                    ScrollView { workspace(wide: false, graphHeight: 150).padding(16) }
+                } else {
+                    workspace(wide: true, graphHeight: nil)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+            }
+            .coordinateSpace(name: "studio.overview")
+            .onPreferenceChange(StudioSectionFrames.self) { frames in
+                onLayout?(geometry.size, frames)
             }
         }
     }
 
-    private func workspace(wide: Bool, graphHeight: CGFloat) -> some View {
+    @ViewBuilder private func measured<V: View>(_ view: V, _ name: String) -> some View {
+        if onLayout != nil {
+            view.background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: StudioSectionFrames.self,
+                        value: [name: geometry.frame(in: .named("studio.overview"))])
+                }
+            }
+        } else { view }
+    }
+
+    private func workspace(wide: Bool, graphHeight: CGFloat?) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            networkHeader
-            metrics(wide: wide)
-            Text(scopeDescription)
+            measured(networkHeader, "network")
+            measured(metrics(wide: wide), "metrics")
+            measured(Text(scopeDescription)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("studio.scope")
+                .accessibilityIdentifier("studio.scope"), "scope")
             if wide {
                 HStack(alignment: .top, spacing: 12) {
-                    activityCard(graphHeight: graphHeight).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    measured(activityCard(graphHeight: graphHeight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading), "activity")
                     VStack(alignment: .leading, spacing: 12) {
-                        connectionCard
-                        controlCard
+                        measured(connectionCard, "connection")
+                        measured(controlCard, "controls")
                     }.frame(width: 240)
                 }.frame(maxHeight: .infinity, alignment: .top)
             } else {
@@ -1054,7 +1082,7 @@ struct DashboardOverview: View {
                 connectionCard
                 controlCard
             }
-            HStack {
+            measured(HStack {
                 Label("唯讀本機觀測", systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -1070,7 +1098,7 @@ struct DashboardOverview: View {
                             Button("關閉") { showDetails = false }
                         }.font(.subheadline).padding(16).frame(width: 320)
                     }
-            }
+            }, "footer")
         }
     }
 
@@ -1156,7 +1184,7 @@ struct DashboardOverview: View {
             .accessibilityElement(children: .combine)
     }
 
-    private func activityCard(graphHeight: CGFloat) -> some View {
+    private func activityCard(graphHeight: CGFloat?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("即時網路活動").font(.headline).accessibilityAddTraits(.isHeader)
             if let point = state.throughput.last, state.speedText != "未量測" {
@@ -1172,7 +1200,7 @@ struct DashboardOverview: View {
                     upload: palette.upload, download: palette.download, graphHeight: graphHeight)
             } else {
                 Text("等待連續採樣，尚無可用趨勢").font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: graphHeight)
+                    .frame(maxWidth: .infinity, minHeight: graphHeight ?? 70, maxHeight: graphHeight ?? .infinity)
             }
         }.modifier(ControlCenterSurface()).accessibilityIdentifier("studio.activity")
     }
@@ -1183,7 +1211,7 @@ struct DashboardOverview: View {
             LabeledContent("介面", value: context.interfaceName ?? "未確認")
             LabeledContent("分類", value: state.networkName)
             Text(context.latency).font(.caption).foregroundStyle(.secondary)
-            if let openNetwork { Button("查看路由與診斷", action: openNetwork).buttonStyle(.borderless) }
+            if let openNetwork { Button("查看網路管理", action: openNetwork).buttonStyle(.borderless) }
         }.font(.subheadline).modifier(ControlCenterSurface())
             .accessibilityIdentifier("studio.connection")
     }
@@ -1220,7 +1248,7 @@ private struct ControlCenterTrend: View {
     let rateUnit: RateDisplayUnit
     let upload: Color
     let download: Color
-    var graphHeight: CGFloat = 132
+    var graphHeight: CGFloat? = 132
 
     var body: some View {
         let peak = points.map { max($0.uploadBytesPerSecond, $0.downloadBytesPerSecond) }.max() ?? 0
@@ -1251,7 +1279,7 @@ private struct ControlCenterTrend: View {
                     context.fill(Path(CGRect(x: x, y: mid + 1, width: width, height: dh)), with: .color(download))
                 }
             }
-            .frame(height: graphHeight)
+            .frame(minHeight: graphHeight ?? 70, maxHeight: graphHeight ?? .infinity)
             .accessibilityHidden(true)
             HStack {
                 Text(String(format: "%.0f 秒前", span))

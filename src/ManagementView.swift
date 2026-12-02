@@ -205,7 +205,13 @@ struct ManagementView: View {
                         }
                     }
                 } else if activeTab == 1 {
-                    programWorkspace(snapshot)
+                    GeometryReader { geometry in
+                        if geometry.size.height < 320 {
+                            ScrollView { programWorkspace(snapshot).frame(minHeight: 380) }
+                        } else {
+                            programWorkspace(snapshot)
+                        }
+                    }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {

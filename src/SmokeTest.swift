@@ -140,7 +140,7 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         let center = CenterNavigation()
         center.page = .overview
         guard !StudioLayout.overviewNeedsScroll(width: 1000, height: 600),
-              !StudioLayout.overviewNeedsScroll(width: 760, height: 490),
+              !StudioLayout.overviewNeedsScroll(width: 760, height: 540),
               StudioLayout.overviewNeedsScroll(width: 520, height: 600),
               StudioLayout.overviewNeedsScroll(width: 1000, height: 360),
               !StudioLayout.showsInspector(width: 760),
@@ -155,11 +155,13 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         guard CenterPage.allCases.count == 8, !CenterPage.overview.usesManagement,
               !CenterPage.history.usesManagement, !CenterPage.settings.usesManagement,
               CenterPage.ai.usesManagement, CenterPage.network.usesManagement else { fail("center routing") }
+        var overviewGeometry: (CGSize, [String: CGRect])?
         host(ManagementCenter(navigation: center, select: { center.page = $0 },
             content: { page in
                 if page == .overview {
                     return AnyView(DashboardOverview(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
-                        openNetwork: { center.page = .network }))
+                        openNetwork: { center.page = .network },
+                        onLayout: { size, frames in overviewGeometry = (size, frames) }))
                 }
                 return AnyView(fixtureManagement)
             }),
@@ -182,6 +184,16 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             guard overview.bounds.width > 0, overview.bounds.height > 0 else {
                 self.fail("center overview layout")
             }
+            let required = ["network", "metrics", "scope", "activity", "connection", "controls", "footer"]
+            guard let (size, frames) = overviewGeometry,
+                  !StudioLayout.overviewNeedsScroll(width: size.width, height: size.height),
+                  required.allSatisfy({ key in
+                      guard let frame = frames[key] else { return false }
+                      return frame.width > 0 && frame.height > 0 &&
+                          frame.minX >= -1 && frame.minY >= -1 &&
+                          frame.maxX <= size.width + 1 && frame.maxY <= size.height + 1
+                  }) else { self.fail("studio overview first viewport") }
+            self.timing["Smoke · Management"]?["first_viewport_sections"] = Double(required.count)
             // Render the external observation state in the compact panel and
             // navigate the same center window to the network page.
             quick.state = QuickPanelState(networkName: "Fixture external", connectionKnown: true,

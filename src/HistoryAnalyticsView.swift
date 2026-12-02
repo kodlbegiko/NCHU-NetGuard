@@ -41,7 +41,7 @@ struct HistoryAnalyticsView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            if geometry.size.height >= 440 {
+            if geometry.size.height >= 490 && geometry.size.width >= 720 {
                 workspace(compact: false)
             } else {
                 ScrollView { workspace(compact: true) }
@@ -123,7 +123,7 @@ struct HistoryAnalyticsView: View {
                             Divider()
                         }
                     }
-                }.frame(minHeight: 65, idealHeight: compact ? 160 : nil)
+                }.frame(minHeight: 65, idealHeight: compact ? 160 : nil, maxHeight: compact ? 180 : .infinity)
             } else {
                 Text("歷史資料無法驗證。").foregroundStyle(.secondary)
             }
