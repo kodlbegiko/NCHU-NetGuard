@@ -1287,7 +1287,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             ? "↓ " + formatSpeed(currentDownSpeed) + "   ↑ " + formatSpeed(currentUpSpeed) : "未量測"
         let externalAvailable = isConnected && workflowPowerGuard.allowsSampling &&
             scope == .external && !isQuotaRestricted && hasLocalScopeEvidence(.external)
-        let pingFresh = lastPingUptime.map { now >= $0 && now - $0 <= 60 } ?? false
+        let pingFresh = lastPingUptime.map { now >= $0 && now - $0 <= 120 } ?? false
         let context = DashboardContext(
             externalDownload: externalAvailable ? UInt64(exactly: extTodayInBytes) : nil,
             externalUpload: externalAvailable ? UInt64(exactly: extTodayOutBytes) : nil,

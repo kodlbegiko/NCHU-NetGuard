@@ -69,6 +69,11 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         button.image = measuredDashboard.image(appearance: button.effectiveAppearance)
 
         let quick = QuickPanelModel()
+        quick.state = QuickPanelState(networkName: "Fixture campus", connectionKnown: true, scope: .dorm,
+            received: 1024, sent: 512, receiveLimit: 7 * 1_073_741_824, sendLimit: 4 * 1_073_741_824,
+            speedText: "↓ 0 B/s   ↑ 0 B/s", diagnostic: "Fixture", forecast: "Fixture", provider: "未確認",
+            focusEnabled: false, alertsEnabled: false, throughput: chartWindow.recent(at: 2))
+        quick.context = DashboardContext(interfaceName: "en0")
         host(QuickPanel(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
             openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}),
             title: "Smoke · Quick panel", width: 380, height: 570)
@@ -98,7 +103,7 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             stopConnectionSession: {}, saveConnectionArchive: {}, loadConnectionArchive: {},
             deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}, centerPage: .network)
         let center = CenterNavigation()
-        center.page = .network
+        center.page = .overview
         guard CenterPage.allCases.count == 8, !CenterPage.overview.usesManagement,
               !CenterPage.history.usesManagement, !CenterPage.settings.usesManagement,
               CenterPage.ai.usesManagement, CenterPage.network.usesManagement else { fail("center routing") }
@@ -117,8 +122,29 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         host(HistoryAnalyticsView(records: [row], scopedRecords: [:], today: "2026-11-25", storageHealthy: true),
             title: "Smoke · History", width: 560, height: 560)
 
+        // First lay out the desktop overview with bounded measured fixture data.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.windows.indices.contains(2),
+                  let overview = self.windows[2].contentView else {
+                self?.fail("center overview fixture")
+                exit(1)
+            }
+            overview.layoutSubtreeIfNeeded()
+            guard overview.bounds.width > 0, overview.bounds.height > 0 else {
+                self.fail("center overview layout")
+            }
+            // Render the external observation state in the compact panel and
+            // navigate the same center window to the network page.
+            quick.state = QuickPanelState(networkName: "Fixture external", connectionKnown: true,
+                scope: .external, received: 0, sent: 0, receiveLimit: 0, sendLimit: 0,
+                speedText: "未量測", diagnostic: "Fixture", forecast: "未確認", provider: "未確認",
+                focusEnabled: false, alertsEnabled: false)
+            quick.context = DashboardContext(externalDownload: 1024, externalUpload: 512, interfaceName: "en0")
+            center.page = .network
+        }
+
         // Give AppKit and SwiftUI a run-loop turn to lay out hosted content.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, self.windows.count == 4, self.status?.button != nil else {
                 self?.fail("window lifetime")
                 exit(1)
