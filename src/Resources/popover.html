@@ -821,14 +821,14 @@
     <!-- Main External Usage Card -->
     <div class="card" style="margin-bottom: 8px;">
       <div style="display: flex; justify-content: space-between; align-items: baseline;">
-        <span style="font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-sub); font-weight: 600;">今日外部網路傳輸總量</span>
+        <span id="ext-usage-title" style="font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-sub); font-weight: 600;">今日網路用量</span>
         <span style="font-size: 10.5px; font-weight: 600; color: var(--capsule-safe-badge-text); background: var(--capsule-safe-bg); padding: 2px 6px; border-radius: 6px;">配額未確認</span>
       </div>
       <div style="display: flex; align-items: baseline; gap: 6px; margin: 4px 0 6px 0;">
         <span style="font-size: 34px; font-weight: 800; letter-spacing: -0.8px; color: var(--speed-text); font-variant-numeric: tabular-nums;" id="ext-total">0 B</span>
       </div>
       <div style="font-size: 10px; color: var(--text-muted); background: var(--bubble-bg); padding: 5px 8px; border-radius: 6px; margin: 6px 0 8px 0; border: 1px solid var(--bubble-border);">
-        外部或未確認網路：實際配額依網路服務提供者規範，以下為本機估計。
+        <span id="ext-usage-note">配額未確認；以下為本機觀測。</span>
       </div>
       <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-sub);">
         <span id="ext-sub-summary" style="font-variant-numeric: tabular-nums;">下載: 0 B  •  上傳: 0 B</span>
@@ -1094,11 +1094,14 @@
         document.getElementById('mode-tag').innerText = '配額未確認';
         document.getElementById('mode-tag').className = 'mode-tag ext';
 
-        const available = data.externalUsageAvailable === true;
-        document.getElementById('ext-total').textContent = available ? (data.extTotalStr || '未量測') : '未確認';
-        document.getElementById('ext-dl').textContent = available ? (data.extDlStr || '未量測') : '未確認';
-        document.getElementById('ext-ul').textContent = available ? (data.extUlStr || '未量測') : '未確認';
-        document.getElementById('ext-sub-summary').textContent = available ? '下載: ' + data.extDlStr + '  •  上傳: ' + data.extUlStr : '此網路用量尚未確認';
+        const available = data.nonQuotaUsageAvailable === true;
+        const aggregate = data.nonQuotaAggregate === true;
+        document.getElementById('ext-usage-title').textContent = !available ? '今日網路用量' : aggregate ? '今日全部網路已觀測用量' : '今日外部網路傳輸總量';
+        document.getElementById('ext-usage-note').textContent = !available ? '尚無可用觀測；配額未確認。' : aggregate ? '包含今日所有網路及未分類觀測；非單一網路用量。配額未確認。' : '外部網路分類累計；實際配額未確認。';
+        document.getElementById('ext-total').textContent = available ? data.nonQuotaTotalStr : '未確認';
+        document.getElementById('ext-dl').textContent = available ? data.nonQuotaDlStr : '未確認';
+        document.getElementById('ext-ul').textContent = available ? data.nonQuotaUlStr : '未確認';
+        document.getElementById('ext-sub-summary').textContent = available ? '下載: ' + data.nonQuotaDlStr + '  •  上傳: ' + data.nonQuotaUlStr : '此網路用量尚未確認';
         if (data.speedStr) document.getElementById('ext-speed-indicator').innerText = '⚡ ' + data.speedStr;
       }
 

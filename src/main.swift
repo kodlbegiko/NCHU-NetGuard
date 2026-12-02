@@ -8,6 +8,9 @@ import SwiftUI
 import IOKit
 import SystemConfiguration
 import Network
+import CoreWLAN
+import CoreLocation
+import CryptoKit
 import UserNotifications
 import Darwin
 
@@ -307,15 +310,273 @@ private final class QAHealthReporter {
 }
 
 // MARK: - 主應用程式
-class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, CLLocationManagerDelegate {
+    let networkProfiles = NetworkProfilesModel()
+    private var wifiLocationManager: CLLocationManager?
+    private let wifiNameQueue = DispatchQueue(label: "NetGuard.wifi-name", qos: .utility)
+    private var wifiReadToken = UUID()
+    private var wifiReadBusy = false
+    private var wifiReadUptime: TimeInterval?
+    private var wifiEvidenceID: String?
+    private var profileSession: ManualScopeSelection?
+    private var profileSessionAlias: String?
+    private var profileSessionFingerprint: String?
+    private var profileCandidate: ManualScopeSelection?
+    private var profileReadInterface: String?
+    private var profileRestoreInvalid = false
+
+    private func configureNetworkProfiles() {
+        let defaults = UserDefaults.standard
+        networkProfiles.enabled = defaults.bool(forKey: "NetGuard.wifiNameEnabled")
+        if let data = defaults.data(forKey: "NetGuard.networkProfiles") {
+            if let rows = SavedNetworkProfile.restore(data) { networkProfiles.saved = rows }
+            else { profileRestoreInvalid = true; networkProfiles.message = "設定檔無法驗證；不自動覆寫" }
+        }
+        networkProfiles.setEnabled = { [weak self] value in self?.setWiFiNamesEnabled(value) }
+        networkProfiles.requestPermission = { [weak self] in self?.requestWiFiNamePermission() }
+        networkProfiles.save = { [weak self] token, name, scope, remember, applyScope in
+            self?.saveNetworkProfile(token: token, name: name, scope: scope, remember: remember, applyScope: applyScope) ?? false
+        }
+        networkProfiles.editSaved = { [weak self] profile, name, scope in
+            self?.editSavedNetworkProfile(profile, name: name, scope: scope) ?? false
+        }
+        networkProfiles.forget = { [weak self] id in self?.forgetNetworkProfile(id) ?? false }
+        if networkProfiles.enabled {
+            let manager = CLLocationManager()
+            wifiLocationManager = manager
+            manager.delegate = self
+            // Never prompt at launch; read only if already authorized.
+        }
+    }
+
+    private func invalidateNetworkProfileContext() {
+        wifiReadToken = UUID()
+        wifiReadBusy = false
+        wifiReadUptime = nil
+        wifiEvidenceID = nil
+        profileReadInterface = nil
+        profileCandidate = nil
+        profileSession = nil
+        profileSessionAlias = nil
+        profileSessionFingerprint = nil
+        networkProfiles.ssid = nil
+        networkProfiles.alias = nil
+        networkProfiles.suggested = nil
+        networkProfiles.matchedProfileID = nil
+        networkProfiles.canEdit = false
+        networkProfiles.canRemember = false
+        networkProfiles.contextID = UUID()
+    }
+
+    private func setWiFiNamesEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "NetGuard.wifiNameEnabled")
+        networkProfiles.enabled = enabled
+        invalidateNetworkProfileContext()
+        if enabled { requestWiFiNamePermission() }
+        else {
+            wifiLocationManager?.delegate = nil
+            wifiLocationManager = nil
+            networkProfiles.message = "Wi-Fi 名稱辨識已關閉；可手動命名本次連線"
+        }
+        syncNetworkProfileContext()
+        updateStatusBar()
+        updateQuickPanel()
+    }
+
+    private func requestWiFiNamePermission() {
+        guard networkProfiles.enabled else { return }
+        if wifiLocationManager == nil {
+            let manager = CLLocationManager()
+            wifiLocationManager = manager
+            manager.delegate = self
+        }
+        guard let manager = wifiLocationManager else { return }
+        switch manager.authorizationStatus {
+        case .notDetermined: manager.requestWhenInUseAuthorization()
+        case .authorizedAlways: refreshWiFiName(force: true)
+        default: networkProfiles.message = "請在系統設定 → 隱私權與安全性 → 定位服務授權 NetGuard"
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard networkProfiles.enabled else { return }
+        switch manager.authorizationStatus {
+        case .authorizedAlways:
+            refreshWiFiName(force: true)
+        default:
+            invalidateNetworkProfileContext()
+            networkProfiles.message = "Wi-Fi 名稱尚未授權；流量監控不受影響"
+            syncNetworkProfileContext()
+            if statusItem != nil { updateStatusBar() }
+        }
+    }
+
+    private func refreshWiFiName(force: Bool = false) {
+        guard networkProfiles.enabled, isConnected, workflowPowerGuard.allowsOptionalProbes,
+              let manager = wifiLocationManager,
+              manager.authorizationStatus == .authorizedAlways,
+              !wifiReadBusy, let candidate = manualScopeCandidate() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, let last = wifiReadUptime, now >= last, now - last < 15 { return }
+        let interface = activeInterface
+        let route = routeEventToken
+        let token = wifiReadToken
+        guard let identity = ManualScopeSelection(scope: .external, sample: candidate) else { return }
+        wifiReadUptime = now
+        wifiReadBusy = true
+        wifiNameQueue.async { [weak self] in
+            let wifi = CWWiFiClient.shared().interface(withName: interface)
+            let ssid = wifi?.ssid().flatMap { SavedNetworkProfile.validName($0) ? $0 : nil }
+            let bssid = wifi?.bssid()?.lowercased()
+            // Exact association only; BSSID may be withheld by macOS. Never
+            // store raw BSSID, scan neighboring networks or infer a quota.
+            let digest: String?
+            if let ssid, let bssid,
+               bssid.range(of: "^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", options: .regularExpression) != nil,
+               bssid != "00:00:00:00:00:00", bssid != "ff:ff:ff:ff:ff:ff" {
+                digest = SHA256.hash(data: Data((ssid + "\u{0}" + bssid).utf8)).map { String(format: "%02x", $0) }.joined()
+            } else { digest = nil }
+            DispatchQueue.main.async {
+                guard let self, self.wifiReadToken == token else { return }
+                self.wifiReadBusy = false
+                guard self.networkProfiles.enabled, self.routeEventToken == route,
+                      self.activeInterface == interface,
+                      let current = self.manualScopeCandidate(), identity.matches(current) else { return }
+                if self.networkProfiles.ssid != ssid || self.wifiEvidenceID != digest {
+                    self.profileSession = nil
+                    self.profileSessionAlias = nil
+                    self.profileSessionFingerprint = nil
+                    self.networkProfiles.contextID = UUID()
+                }
+                self.networkProfiles.ssid = ssid
+                self.wifiEvidenceID = digest
+                self.profileReadInterface = interface
+                self.syncNetworkProfileContext()
+                self.updateStatusBar()
+                self.updateQuickPanel()
+            }
+        }
+    }
+
+    private func syncNetworkProfileContext() {
+        let candidate = manualScopeCandidate()
+        if let candidate {
+            if profileCandidate?.matches(candidate) != true {
+                if profileCandidate != nil { invalidateNetworkProfileContext() }
+                profileCandidate = ManualScopeSelection(scope: .external, sample: candidate)
+                networkProfiles.contextID = UUID()
+            }
+        } else if profileCandidate != nil {
+            invalidateNetworkProfileContext()
+        }
+        let scope = sampledScopes[activeInterface] ?? .unknown
+        let matched = profileReadInterface == activeInterface
+            ? SavedNetworkProfile.matching(networkProfiles.saved, id: wifiEvidenceID, ssid: networkProfiles.ssid) : nil
+        let sessionAlias = candidate.flatMap { sample in
+            profileSession?.matches(sample) == true && profileSessionFingerprint == wifiEvidenceID ? profileSessionAlias : nil
+        }
+        let alias = sessionAlias ?? matched?.alias
+        let canEdit = candidate != nil
+        let canRemember = canEdit && networkProfiles.enabled && wifiEvidenceID != nil &&
+            networkProfiles.ssid != nil && profileReadInterface == activeInterface && !profileRestoreInvalid
+        if networkProfiles.alias != alias { networkProfiles.alias = alias }
+        if networkProfiles.scope != scope { networkProfiles.scope = scope }
+        if networkProfiles.suggested != matched?.category { networkProfiles.suggested = matched?.category }
+        if networkProfiles.matchedProfileID != matched?.id { networkProfiles.matchedProfileID = matched?.id }
+        if networkProfiles.canEdit != canEdit { networkProfiles.canEdit = canEdit }
+        if networkProfiles.canRemember != canRemember { networkProfiles.canRemember = canRemember }
+        let message: String
+        if profileRestoreInvalid { message = "已保存設定檔無法驗證；本次命名仍可用" }
+        else if !canEdit { message = "等待有效連線採樣" }
+        else if !networkProfiles.enabled { message = "Wi-Fi 名稱辨識關閉；可手動命名" }
+        else if let matched { message = "已辨識設定檔；建議分類： " + matched.category.rawValue + "（須自行確認）" }
+        else if networkProfiles.ssid != nil && !canRemember { message = "已讀取 Wi-Fi 名稱；基地台證據不足，僅本次命名" }
+        else if canRemember { message = "新 Wi-Fi，可儲存名稱與分類提示" }
+        else { message = "Wi-Fi 名稱不可用；可手動命名，流量監控不受影響" }
+        if networkProfiles.message != message { networkProfiles.message = message }
+    }
+
+    private func persistNetworkProfiles(_ rows: [SavedNetworkProfile]) -> Bool {
+        guard !profileRestoreInvalid, let data = try? JSONEncoder().encode(rows),
+              SavedNetworkProfile.restore(data) != nil else { return false }
+        UserDefaults.standard.set(data, forKey: "NetGuard.networkProfiles")
+        networkProfiles.saved = rows
+        return true
+    }
+
+    private func saveNetworkProfile(token: UUID, name: String, scope: NetworkScope,
+                                    remember: Bool, applyScope: Bool) -> Bool {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token == networkProfiles.contextID, let candidate = manualScopeCandidate(),
+              profileCandidate?.matches(candidate) == true,
+              name.isEmpty ? !remember : SavedNetworkProfile.validName(name),
+              let identity = ManualScopeSelection(scope: .external, sample: candidate) else {
+            return false
+        }
+        if remember {
+            guard networkProfiles.canRemember, let id = wifiEvidenceID, let ssid = networkProfiles.ssid else { return false }
+            // A name-only edit must not overwrite a previously saved classification hint.
+            let savedScope = applyScope ? scope : networkProfiles.saved.first(where: { $0.id == id })?.category ?? scope
+            guard let profile = SavedNetworkProfile(id: id, ssid: ssid, alias: name, category: savedScope) else { return false }
+            var rows = networkProfiles.saved.filter { $0.id != id }
+            guard rows.count < 100 else { return false }
+            rows.append(profile)
+            guard persistNetworkProfiles(rows) else { return false }
+        }
+        profileSession = identity
+        profileSessionAlias = name.isEmpty ? nil : name
+        profileSessionFingerprint = wifiEvidenceID
+        if applyScope { setManualScope(scope == .unknown ? nil : scope) }
+        syncNetworkProfileContext()
+        networkProfiles.contextID = UUID()
+        updateStatusBar()
+        updateQuickPanel()
+        return true
+    }
+
+    private func editSavedNetworkProfile(_ original: SavedNetworkProfile, name: String, scope: NetworkScope) -> Bool {
+        guard let index = networkProfiles.saved.firstIndex(where: { $0.id == original.id }),
+              networkProfiles.saved[index] == original,
+              let replacement = SavedNetworkProfile(id: original.id, ssid: original.ssid,
+                  alias: name.trimmingCharacters(in: .whitespacesAndNewlines), category: scope) else { return false }
+        var rows = networkProfiles.saved
+        rows[index] = replacement
+        guard persistNetworkProfiles(rows) else { return false }
+        if wifiEvidenceID == original.id {
+            // Show the edited saved name, without changing the current accounting scope.
+            profileSession = nil
+            profileSessionAlias = nil
+            profileSessionFingerprint = nil
+        }
+        syncNetworkProfileContext()
+        networkProfiles.contextID = UUID()
+        updateStatusBar()
+        updateQuickPanel()
+        return true
+    }
+
+    private func forgetNetworkProfile(_ id: String) -> Bool {
+        guard networkProfiles.saved.contains(where: { $0.id == id }),
+              persistNetworkProfiles(networkProfiles.saved.filter { $0.id != id }) else { return false }
+        if wifiEvidenceID == id {
+            profileSession = nil
+            profileSessionAlias = nil
+            profileSessionFingerprint = nil
+        }
+        syncNetworkProfileContext()
+        networkProfiles.contextID = UUID()
+        updateStatusBar()
+        updateQuickPanel()
+        return true
+    }
+
     var statusItem: NSStatusItem!
     var popover: NSPopover!
     var webView: WKWebView!
-    var nativePanelEnabled = false
+    var nativePanelEnabled = true
     let quickPanelModel = QuickPanelModel()
-    var historyWindowController: NSWindowController?
-    var settingsWindowController: NSWindowController?
     var managementWindowController: NSWindowController?
+    let centerNavigation = CenterNavigation()
     let managementModel = ManagementModel()
     let settingsModel = NetGuardSettingsModel()
     var activeSpeedMeasured = false
@@ -332,6 +593,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     private var accountingOverflow = false
     private var dailyScopeCoverage = DailyScopeCoverage()
     private var clockHeld = false
+
+    private func nonQuotaUsageDisplay() -> NonQuotaUsageDisplay? {
+        guard isConnected, workflowPowerGuard.allowsSampling, !isQuotaRestricted else { return nil }
+        let observed = !clockHeld && currentDateString == getTodayString() &&
+            !accountingOverflow && !persistenceBlocked && measuredSampleCount > 0
+        return NonQuotaUsageDisplay.select(scope: sampledScopes[activeInterface] ?? .unknown,
+            ledger: trafficLedger, todayObserved: observed,
+            externalObserved: hasLocalScopeEvidence(.external))
+    }
 
     private func hasLocalScopeEvidence(_ scope: NetworkScope) -> Bool {
         !clockHeld && currentDateString == getTodayString() && !accountingOverflow &&
@@ -555,6 +825,12 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         guard let observation = providerObservation else { return "校方資料尚未確認" }
         return observation.displayStatus(for: getTodayString(), now: Date())
     }
+    private var barComponents: [BarComponent] = [.graph, .capacity]
+    private var barEnglish = false
+    private var dashboardPalette = DashboardPalette.classic
+    private var dashboardAppearance = DashboardAppearance.system
+    private var lastMenuBarDashboard: MenuBarDashboard?
+    private var lastMenuBarAppearance: NSAppearance.Name?
     var displayMode: Int = 0
     var rateDisplayUnit = RateDisplayUnit.binaryBytes
     var personalBudget: PersonalDailyBudget?
@@ -744,6 +1020,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
 
     @objc func systemWillSleep() {
         guard workflowPowerGuard.systemSleep() else { return }
+        invalidateNetworkProfileContext()
         interfaceMetadataCache.invalidate()
         clearManualScope()
         sampledScopes.removeAll()
@@ -834,6 +1111,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         
         currentDateString = getTodayString()
         loadDisplayPreferences()
+        configureNetworkProfiles()
         if let data = UserDefaults.standard.data(forKey: "NetGuard.eventRules"),
            let rules = TrafficEventRules.validatedDecode(data) {
             trafficEventDetector.configure(rules)
@@ -894,13 +1172,20 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
 
     }
 
+    private var lastObservedPathKey: String?
+
     private func startPathObservation() {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] _ in
+        monitor.pathUpdateHandler = { [weak self] path in
+            let ifaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.joined(separator: ",")
+            let pathKey = "\(path.status)|\(ifaces)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.wiredEthernet))|\(path.usesInterfaceType(.cellular))"
             DispatchQueue.main.async {
                 guard let self else { return }
+                if self.lastObservedPathKey == pathKey { return }
+                self.lastObservedPathKey = pathKey
                 self.routeEventToken = UUID()
+                self.invalidateNetworkProfileContext()
                 self.interfaceMetadataCache.invalidate()
                 self.clearManualScope()
                 self.sampledScopes.removeAll()
@@ -1157,7 +1442,20 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     }
 
     private var processObservationVisible: Bool {
-        popover?.isShown == true || managementWindowController?.window?.isVisible == true
+        popover?.isShown == true || centerManagementVisible
+    }
+
+    private var centerVisible: Bool { managementWindowController?.window?.isVisible == true }
+    private var centerManagementVisible: Bool { centerVisible && centerNavigation.page.usesManagement }
+
+    private func syncVisibleCenter() {
+        guard centerVisible else { return }
+        switch centerNavigation.page {
+        case .overview: updateQuickPanel()
+        case .settings: syncSettingsModel()
+        case .history: break
+        default: syncManagementModel()
+        }
     }
 
     private var processObservationAllowed: Bool {
@@ -1209,6 +1507,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
 
     func setupPopoverUI() {
         popover = NSPopover()
+        popover.appearance = dashboardAppearance.native
         let availableHeight = NSScreen.main?.visibleFrame.height ?? 650
         let panelHeight = max(280, min(570, availableHeight - 70))
         popover.contentSize = NSSize(width: 380, height: panelHeight)
@@ -1230,8 +1529,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.pushDataToWebUI() },
                 openHistory: { [weak self] in self?.openHistoryAnalytics() },
                 openSettings: { [weak self] in self?.openNativeSettings() },
-                openManagement: { [weak self] in self?.openNativeManagement() },
-                openAdvanced: { [weak self] in self?.switchPanel(native: false) }
+                openManagement: { [weak self] in self?.openManagementCenter() },
+                openAdvanced: { [weak self] in self?.switchPanel(native: false) },
+                profiles: networkProfiles
             ))
             return
         }
@@ -1271,6 +1571,19 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         let fresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
         let speed = activeSpeedMeasured && fresh && workflowPowerGuard.allowsSampling
             ? "↓ " + formatSpeed(currentDownSpeed) + "   ↑ " + formatSpeed(currentUpSpeed) : "未量測"
+        let nonQuota = nonQuotaUsageDisplay()
+        let pingFresh = lastPingUptime.map { now >= $0 && now - $0 <= 120 } ?? false
+        let context = DashboardContext(
+            externalDownload: nonQuota?.kind == .external ? nonQuota?.totals.received : nil,
+            externalUpload: nonQuota?.kind == .external ? nonQuota?.totals.sent : nil,
+            interfaceName: isConnected && workflowPowerGuard.allowsSampling && !activeInterface.isEmpty ? activeInterface : nil,
+            latency: isConnected && pingFresh && pingLatencyMs >= 0 && workflowPowerGuard.allowsOptionalProbes
+                ? String(format: "最近量測延遲 %.1f ms", pingLatencyMs) : "延遲未量測或已過期",
+            rateUnit: rateDisplayUnit,
+            aggregateUsage: nonQuota?.kind == .allObserved ? nonQuota?.totals : nil,
+            networkLabel: networkProfiles.alias ?? networkProfiles.ssid,
+            ssid: networkProfiles.ssid)
+        if quickPanelModel.context != context { quickPanelModel.context = context }
         let state = QuickPanelState(networkName: scope == .unknown ? "網路歸屬未確認" : networkTypeName,
             connectionKnown: isConnected && workflowPowerGuard.allowsSampling,
             scope: compatible && hasLocalScopeEvidence(scope) ? scope : .unknown,
@@ -1294,8 +1607,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
     }
 
-    @objc func openHistoryAnalytics() {
-        popover?.performClose(nil)
+    @objc func openHistoryAnalytics() { openCenter(.history) }
+
+    private func loadCenterHistory() {
         let manager = TrafficHistoryManager.shared
         let records: [HistoryDay]
         let scopedRecords: [NetworkScope: [HistoryDay]]
@@ -1313,27 +1627,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             scopedRecords = [:]
             healthy = false
         }
-        let content = NSHostingController(rootView: HistoryAnalyticsView(
-            records: records, scopedRecords: scopedRecords, today: getTodayString(), storageHealthy: healthy))
-        let controller: NSWindowController
-        if let existing = historyWindowController, let window = existing.window {
-            controller = existing
-            window.contentViewController = content
-        } else {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 560),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered, defer: false)
-            window.title = "NetGuard · 歷史流量"
-            window.contentViewController = content
-            window.minSize = NSSize(width: 480, height: 420)
-            window.isReleasedWhenClosed = false
-            window.center()
-            controller = NSWindowController(window: window)
-            historyWindowController = controller
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        centerNavigation.history = CenterHistorySnapshot(records: records, scopedRecords: scopedRecords,
+            today: getTodayString(), healthy: healthy)
     }
 
     private func startConnectionSession(label: String, text: String) {
@@ -1594,7 +1889,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 self.managementModel.flowBusy = false
                 guard self.workflowPowerGuard.generation == generation, self.routeEventToken == route,
                       self.workflowPowerGuard.allowsOptionalProbes,
-                      self.managementWindowController?.window?.isVisible == true else {
+                      self.centerVisible, self.centerNavigation.page == .network else {
                     self.managementModel.flowStatus = "觀測期間狀態改變，結果已捨棄"
                     return
                 }
@@ -1604,14 +1899,69 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
     }
 
-    @objc func openNativeManagement() {
+    @objc func openNativeManagement() { openCenter(.network) }
+
+    @objc func openManagementCenter() { openCenter(.overview) }
+
+    private func selectCenterPage(_ page: CenterPage) {
+        let wasAllowed = processObservationAllowed
+        centerNavigation.page = page
+        if wasAllowed && !processObservationAllowed { breakProcessContinuity() }
+        if page == .history { loadCenterHistory() }
+        syncVisibleCenter()
+        if page.usesManagement {
+            measurePingLatency()
+            inspectTopAppConsumers()
+        }
+    }
+
+    private func openCenter(_ page: CenterPage) {
         popover?.performClose(nil)
-        syncManagementModel()
         let controller: NSWindowController
         if let existing = managementWindowController {
             controller = existing
         } else {
-            let content = NSHostingController(rootView: ManagementView(
+            let content = NSHostingController(rootView: ManagementCenter(
+                navigation: centerNavigation,
+                select: { [weak self] in self?.selectCenterPage($0) },
+                content: { [weak self] page in
+                    guard let self else { return AnyView(EmptyView()) }
+                    return self.centerContent(page)
+                }))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 650),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered, defer: false)
+            window.title = "NetGuard · 管理中心"
+            window.contentViewController = content
+            window.contentMinSize = NSSize(width: 520, height: 360)
+            window.appearance = dashboardAppearance.native
+            window.isReleasedWhenClosed = false
+            window.center()
+            controller = NSWindowController(window: window)
+            managementWindowController = controller
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        selectCenterPage(page)
+    }
+
+    private func centerContent(_ page: CenterPage) -> AnyView {
+        switch page {
+        case .overview:
+            return AnyView(DashboardOverview(model: quickPanelModel,
+                refresh: { [weak self] in self?.manualRefresh(); self?.updateQuickPanel() },
+                toggleFocus: { [weak self] in self?.toggleFocusMode(); self?.updateQuickPanel() },
+                toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.updateQuickPanel() },
+                openNetwork: { [weak self] in self?.selectCenterPage(.network) }))
+        case .settings: return AnyView(makeSettingsView())
+        case .history: return AnyView(EmptyView()) // rendered from explicit snapshot
+        default: return AnyView(makeManagementView(page))
+        }
+    }
+
+    private func makeManagementView(_ page: CenterPage) -> ManagementView {
+        ManagementView(
                 model: managementModel,
                 refresh: { [weak self] in self?.manualRefresh(); self?.syncManagementModel() },
                 openProvider: { [weak self] in self?.openTop100() },
@@ -1658,23 +2008,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 loadConnectionArchive: { [weak self] in self?.loadConnectionArchive() },
                 deleteConnectionArchive: { [weak self] id in self?.deleteConnectionArchive(id: id) },
                 setHistoryRetention: { [weak self] in self?.setProcessHistoryRetention($0) },
-                deleteHistory: { [weak self] in self?.deleteProcessHistory() }
-            ))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 510),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-            window.title = "NetGuard · 網路管理"
-            window.contentViewController = content
-            window.minSize = NSSize(width: 460, height: 400)
-            window.isReleasedWhenClosed = false
-            window.center()
-            controller = NSWindowController(window: window)
-            managementWindowController = controller
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
-        measurePingLatency()
-        inspectTopAppConsumers()
+                deleteHistory: { [weak self] in self?.deleteProcessHistory() },
+                centerPage: page,
+                profiles: networkProfiles
+        )
     }
 
     func createHistoryBundle() {
@@ -1829,8 +2166,25 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
     }
 
+    private func loadUIPreferences() {
+        let defaults = UserDefaults.standard
+        barComponents = BarComponent.decode(defaults.string(forKey: "NetGuard.barComponents") ?? "graph,capacity")
+        barEnglish = defaults.bool(forKey: "NetGuard.barEnglish")
+        dashboardPalette = DashboardPalette(rawValue: defaults.string(forKey: "NetGuard.palette") ?? "") ?? .classic
+        dashboardAppearance = DashboardAppearance(rawValue: defaults.string(forKey: "NetGuard.appearance") ?? "") ?? .system
+    }
+
+    private func applyUIPreferences() {
+        loadUIPreferences()
+        managementWindowController?.window?.appearance = dashboardAppearance.native
+        popover?.appearance = dashboardAppearance.native
+        popover?.contentViewController?.view.appearance = dashboardAppearance.native
+        updateStatusBar()
+    }
+
     private func loadDisplayPreferences() {
         let defaults = UserDefaults.standard
+        loadUIPreferences()
         rateDisplayUnit = RateDisplayUnit(rawValue: defaults.string(forKey: "NetGuard.rateUnit") ?? "") ?? .binaryBytes
         if let data = defaults.data(forKey: "NetGuard.personalBudget") {
             do {
@@ -1889,16 +2243,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         if settingsModel.persistenceStatus != persistenceStatus { settingsModel.persistenceStatus = persistenceStatus }
     }
 
-    @objc func openNativeSettings() {
-        popover?.performClose(nil)
-        syncSettingsModel()
-        if let controller = settingsWindowController {
-            NSApp.activate(ignoringOtherApps: true)
-            controller.showWindow(nil)
-            controller.window?.makeKeyAndOrderFront(nil)
-            return
-        }
-        let content = NSHostingController(rootView: NetGuardSettingsView(
+    @objc func openNativeSettings() { openCenter(.settings) }
+
+    private func makeSettingsView() -> NetGuardSettingsView {
+        NetGuardSettingsView(
             model: settingsModel,
             setAlerts: { [weak self] enabled in
                 guard let self, self.isAlertEnabled != enabled else { return }
@@ -1934,21 +2282,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             inspectBackup: { [weak self] in self?.inspectHistoryBackup() },
             createBundle: { [weak self] in self?.createHistoryBundle() },
             inspectBundle: { [weak self] in self?.inspectHistoryBundle() },
-            recoverBundle: { [weak self] in self?.recoverHistoryBundleCopy() }
-        ))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 540),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered, defer: false)
-        window.title = "NetGuard · 設定"
-        window.contentViewController = content
-        window.minSize = NSSize(width: 460, height: 390)
-        window.isReleasedWhenClosed = false
-        window.center()
-        let controller = NSWindowController(window: window)
-        settingsWindowController = controller
-        NSApp.activate(ignoringOtherApps: true)
-        controller.showWindow(nil)
-        window.makeKeyAndOrderFront(nil)
+            recoverBundle: { [weak self] in self?.recoverHistoryBundleCopy() },
+            applyAppearance: { [weak self] in self?.applyUIPreferences() }
+        )
     }
 
     @objc func toggleNativePanelPreview() {
@@ -2072,6 +2408,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         let speedStr = activeSpeedMeasured && rateFresh && !clockHeld && workflowPowerGuard.allowsSampling
             ? String(format: "↓ %@   ↑ %@", formatSpeed(currentDownSpeed), formatSpeed(currentUpSpeed)) : "未量測"
         let extTotal = extTodayInBytes + extTodayOutBytes
+        let nonQuota = nonQuotaUsageDisplay()
         
         let forecast = forecastPresentation()
         let runoutText = forecast.message
@@ -2082,7 +2419,12 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             "isCampusWifi": isCampusWifi,
             "isQuotaRestricted": isQuotaRestricted,
             "localEstimateAvailable": localQuotaAssessment() != nil,
-            "externalUsageAvailable": !isQuotaRestricted && hasLocalScopeEvidence(.external),
+            "externalUsageAvailable": nonQuota?.kind == .external,
+            "nonQuotaUsageAvailable": nonQuota != nil,
+            "nonQuotaAggregate": nonQuota?.kind == .allObserved,
+            "nonQuotaDlStr": nonQuota.map { formatBytes(Double($0.totals.received)) } ?? "未量測",
+            "nonQuotaUlStr": nonQuota.map { formatBytes(Double($0.totals.sent)) } ?? "未量測",
+            "nonQuotaTotalStr": nonQuota.map { formatBytes(Double($0.totals.received) + Double($0.totals.sent)) } ?? "未量測",
             "networkTypeName": networkTypeName,
             "providerStatus": providerStatusText,
             "focusEnabled": workflowPowerGuard.focusEnabled,
@@ -2342,6 +2684,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
 
     private func applyDiscoveredNetwork(interface: String, ip: String) {
         if activeInterface != interface || currentIP != ip {
+            invalidateNetworkProfileContext()
             clearManualScope()
             sampledScopes.removeAll()
             scopedAccumulator.reset()
@@ -2688,9 +3031,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                     historyHealthy: TrafficHistoryManager.shared.healthy,
                     routeBusy: isDetectingNetwork, appsBusy: appProbeInFlight, pingBusy: pingInFlight,
                     providerBusy: providerPollGate.isInFlight, dnsBusy: dnsInFlight,
-                    uiVisible: popover?.isShown == true || historyWindowController?.window?.isVisible == true ||
-                        settingsWindowController?.window?.isVisible == true ||
-                        managementWindowController?.window?.isVisible == true)
+                    uiVisible: popover?.isShown == true || centerVisible)
             }
         }
         guard workflowPowerGuard.allowsSampling else { return }
@@ -2716,8 +3057,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 persistenceStatus = "系統日期倒退；保留原帳本，暫停計量"
             }
             updateStatusBar()
-            if settingsWindowController?.window?.isVisible == true { syncSettingsModel() }
-            if managementWindowController?.window?.isVisible == true { syncManagementModel() }
+            syncVisibleCenter()
             if popover?.isShown == true { pushDataToWebUI() }
             return
         }
@@ -2894,9 +3234,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             checkAndSendSmartAlerts()
         }
         
+        syncNetworkProfileContext()
+        refreshWiFiName()
         updateStatusBar()
-        if settingsWindowController?.window?.isVisible == true { syncSettingsModel() }
-        if managementWindowController?.window?.isVisible == true { syncManagementModel() }
+        syncVisibleCenter()
         
         if popover.isShown {
             pushDataToWebUI()
@@ -3035,25 +3376,57 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     func updateStatusBar() {
         guard let button = statusItem.button else { return }
         func setTitle(_ title: String) {
+            if button.image != nil { button.image = nil }
+            button.imagePosition = .noImage
             if button.title != title { button.title = title }
+            if button.toolTip != title { button.toolTip = title }
+            button.setAccessibilityLabel(title)
+            lastMenuBarDashboard = nil
+            lastMenuBarAppearance = nil
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let rateFresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
+        let measured = isConnected && activeSpeedMeasured && rateFresh && !clockHeld && workflowPowerGuard.allowsSampling
+        func tr(_ zh: String, _ en: String) -> String { barEnglish ? en : zh }
+        let points = measured && displayMode == 0 && barComponents.contains(.graph) ? throughputWindow.recent(at: now) : []
+        let speedUpload = measured ? "↑ " + formatSpeed(currentUpSpeed) : "↑ —"
+        let speedDownload = measured ? "↓ " + formatSpeed(currentDownSpeed) : "↓ —"
+        let rateText = measured ? speedDownload + " " + speedUpload : tr("即時網速未量測", "Speed unavailable")
+        func showDashboard(upload: String, download: String, description: String, warning: Bool = false, status: String = "?") {
+            let presentation = MenuBarDashboard(upload: upload, download: download,
+                description: description, points: points, warning: warning, components: barComponents,
+                speedUpload: speedUpload, speedDownload: speedDownload, statusText: status, english: barEnglish, palette: dashboardPalette,
+                networkName: networkProfiles.alias ?? networkProfiles.ssid)
+            let appearance = button.effectiveAppearance
+            if lastMenuBarDashboard != presentation || lastMenuBarAppearance != appearance.name || button.image == nil {
+                button.title = ""
+                button.imagePosition = .imageOnly
+                button.image = presentation.image(appearance: appearance)
+                button.toolTip = presentation.accessibilityDescription
+                button.setAccessibilityLabel(presentation.accessibilityDescription)
+                lastMenuBarDashboard = presentation
+                lastMenuBarAppearance = appearance.name
+            }
         }
         
         if clockHeld {
-            setTitle("日期異常 · 暫停計量")
+            setTitle(tr("日期異常 · 暫停計量", "Clock error · paused"))
             return
         }
         if !isConnected {
-            setTitle("網路未確認")
+            setTitle(tr("網路未確認", "Network unknown"))
             return
         }
         
         if accountingOverflow {
-            setTitle("流量紀錄不完整")
+            setTitle(tr("流量紀錄不完整", "Incomplete accounting"))
             return
         }
         if isQuotaRestricted {
             guard localQuotaAssessment() != nil else {
-                setTitle("配額未確認")
+                if displayMode == 0 {
+                    showDashboard(upload: tr("↑ 剩 —", "↑ Left —"), download: tr("↓ 剩 —", "↓ Left —"), description: tr("本機配額未確認", "Local quota unknown"))
+                } else { setTitle(tr("配額未確認", "Quota unknown")) }
                 return
             }
             let (totalUsed, dlUsed, ulUsed) = getEffectiveUsedBytes()
@@ -3083,11 +3456,17 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             
             switch displayMode {
             case 0:
-                setTitle(String(format: "%@ %.2f GiB", statusIcon, displayGB))
+                let warning = maxUsagePct >= 75.0 || bottleneckRemGB <= warningThreshold
+                let highRisk = maxUsagePct >= 90.0 || bottleneckRemGB <= dangerThreshold
+                showDashboard(upload: String(format: tr("↑ 剩 %.2f GiB", "↑ Left %.2f GiB"), remUlGB),
+                    download: String(format: tr("↓ 剩 %.2f GiB", "↓ Left %.2f GiB"), remDlGB),
+                    description: highRisk ? tr("本機估計：高用量，非校方確認餘額", "Local estimate: high usage; not provider balance") :
+                        (warning ? tr("本機估計：接近額度，非校方確認餘額", "Local estimate: near quota; not provider balance") : tr("本機估計剩餘，非校方確認餘額", "Estimated remaining; not provider balance")),
+                    warning: warning, status: highRisk ? "!!" : (warning ? "!" : tr("估計", "Est.")))
             case 1:
-                setTitle(String(format: "%@ 剩 %.2f GiB", statusIcon, displayGB))
+                setTitle(String(format: tr("%@ 剩 %.2f GiB", "%@ Left %.2f GiB"), statusIcon, displayGB))
             case 2:
-                setTitle(String(format: "%@ ↓%@ ↑%@", statusIcon, formatSpeed(currentDownSpeed), formatSpeed(currentUpSpeed)))
+                setTitle(rateText)
             case 3:
                 setTitle(String(format: "%@ %.2f GiB", dotIcon, displayGB))
             case 4:
@@ -3096,28 +3475,38 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                 setTitle(String(format: "%@ %.2f GiB", statusIcon, displayGB))
             }
         } else {
-            // 非宿網 / 外部網路模式 (無配額限制，暢連無負擔)
-            guard hasLocalScopeEvidence(.external) else {
-                setTitle("流量未確認")
+            // Preserve real observed usage without guessing network identity.
+            guard let usage = nonQuotaUsageDisplay() else {
+                if displayMode == 0 {
+                    showDashboard(upload: "↑ —", download: "↓ —",
+                        description: tr("網路歸屬或本機用量未確認", "Network or local usage unknown"))
+                } else if displayMode == 2 {
+                    setTitle(rateText)
+                } else {
+                    setTitle(tr("流量未確認", "Usage unknown"))
+                }
                 return
             }
-            let extTotalBytes = extTodayInBytes + extTodayOutBytes
-            let extTotalStr = formatBytes(extTotalBytes)
-            let statusIcon = "⚡"
-            
+            let aggregate = usage.kind == .allObserved
+            let dl = formatBytes(Double(usage.totals.received))
+            let ul = formatBytes(Double(usage.totals.sent))
+            let total = formatBytes(Double(usage.totals.received) + Double(usage.totals.sent))
+            let prefix = aggregate ? tr("總 ", "All ") : tr("用 ", "Used ")
+            let description = aggregate
+                ? tr("今日全部網路本機已觀測合計，含未分類；非目前單一網路用量", "All networks today, locally observed, including unclassified; not current network alone")
+                : tr("今日外部網路分類累計，本機觀測；實際配額未確認", "External usage today, locally observed; quota unknown")
             switch displayMode {
             case 0:
-                setTitle(String(format: "%@ %@", statusIcon, extTotalStr))
-            case 1:
-                setTitle(String(format: "%@ 已用 %@", statusIcon, extTotalStr))
+                showDashboard(upload: "↑ " + prefix + ul,
+                    download: "↓ " + prefix + dl, description: description,
+                    status: aggregate ? tr("未分類", "Scope ?") : tr("用量", "Used"))
             case 2:
-                setTitle(String(format: "%@ ↓%@ ↑%@", statusIcon, formatSpeed(currentDownSpeed), formatSpeed(currentUpSpeed)))
-            case 3:
-                setTitle(String(format: "🟢 %@", extTotalStr))
-            case 4:
-                setTitle(extTotalStr)
+                setTitle(rateText)
             default:
-                setTitle(String(format: "%@ %@", statusIcon, extTotalStr))
+                // Even compact modes must distinguish all-network totals.
+                setTitle(prefix + total)
+                if button.toolTip != description { button.toolTip = description }
+                button.setAccessibilityLabel(description + "; " + total)
             }
         }
     }
@@ -3202,149 +3591,60 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
 
     func showContextMenu() {
         let menu = NSMenu()
-        
-        let titleItem = NSMenuItem(title: "⚙️ 網路流量監控 設定 (\(networkTypeName))", action: nil, keyEquivalent: "")
-        titleItem.isEnabled = false
-        menu.addItem(titleItem)
-        let nativeItem = NSMenuItem(title: nativePanelEnabled ? "返回完整管理面板" : "試用原生快速面板（預覽）", action: #selector(toggleNativePanelPreview), keyEquivalent: "")
-        nativeItem.target = self
-        menu.addItem(nativeItem)
-        let historyItem = NSMenuItem(title: "歷史流量與 CSV 匯出", action: #selector(openHistoryAnalytics), keyEquivalent: "")
-        historyItem.target = self
-        menu.addItem(historyItem)
-        let settingsItem = NSMenuItem(title: "原生設定中心", action: #selector(openNativeSettings), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-        let managementItem = NSMenuItem(title: "原生網路管理與診斷", action: #selector(openNativeManagement), keyEquivalent: "")
-        managementItem.target = self
-        menu.addItem(managementItem)
-        menu.addItem(NSMenuItem.separator())
-        
-        let netModeMenu = NSMenu()
-        netModeMenu.autoenablesItems = false
-        let canSelectScope = manualScopeCandidate() != nil
-        let nAuto = NSMenuItem(title: "自動偵測 (目前: \(networkTypeName))", action: #selector(setNetModeAuto), keyEquivalent: "")
-        nAuto.target = self; nAuto.state = (networkModeOverride == 0) ? .on : .off
-        netModeMenu.addItem(nAuto)
-        
-        let nDorm = NSMenuItem(title: "指定宿網觀測範圍（本機估計）", action: #selector(setNetModeDorm), keyEquivalent: "")
-        nDorm.target = self; nDorm.state = (networkModeOverride == 1) ? .on : .off
-        nDorm.isEnabled = canSelectScope
-        netModeMenu.addItem(nDorm)
-        
-        let nWifi = NSMenuItem(title: "指定校園 Wi-Fi 觀測範圍（本機估計）", action: #selector(setNetModeWifi), keyEquivalent: "")
-        nWifi.target = self; nWifi.state = (networkModeOverride == 2) ? .on : .off
-        nWifi.isEnabled = canSelectScope
-        netModeMenu.addItem(nWifi)
-        
-        let nExt = NSMenuItem(title: "指定外部網路觀測範圍（配額未確認）", action: #selector(setNetModeExt), keyEquivalent: "")
-        nExt.target = self; nExt.state = (networkModeOverride == 3) ? .on : .off
-        nExt.isEnabled = canSelectScope
-        netModeMenu.addItem(nExt)
-        
-        let netModeParent = NSMenuItem(title: "🌐 網路環境模式: \(networkTypeName)", action: nil, keyEquivalent: "")
-        netModeParent.submenu = netModeMenu
-        menu.addItem(netModeParent)
-        menu.addItem(NSMenuItem.separator())
-        
-        let loginState = loginItemState()
-        let autoLaunchItem = NSMenuItem(title: loginState == .unknown ? "登入啟動設定未確認" : "下次登入自動啟動設定", action: #selector(handleToggleAutoLaunch), keyEquivalent: "")
-        autoLaunchItem.target = self
-        autoLaunchItem.state = loginState == .configured ? .on : (loginState == .unknown ? .mixed : .off)
-        autoLaunchItem.isEnabled = loginState != .unknown
-        menu.addItem(autoLaunchItem)
-        
-        let alertToggleItem = NSMenuItem(title: "🔔 啟用流量預警推播 (宿網 & 校園 Wi-Fi)", action: #selector(handleToggleAlert), keyEquivalent: "")
-        alertToggleItem.target = self
-        alertToggleItem.state = isAlertEnabled ? .on : .off
-        menu.addItem(alertToggleItem)
-        
-        let lidGuardToggleItem = NSMenuItem(title: "盒蓋／睡眠背景傳輸提醒", action: #selector(handleToggleLidGuard), keyEquivalent: "")
-        lidGuardToggleItem.target = self
-        lidGuardToggleItem.state = isLidGuardEnabled ? .on : .off
-        menu.addItem(lidGuardToggleItem)
-        
-        let idleGuardToggleItem = NSMenuItem(title: "離座背景傳輸提醒（10 分鐘）", action: #selector(handleToggleIdleGuard), keyEquivalent: "")
-        idleGuardToggleItem.target = self
-        idleGuardToggleItem.state = isIdleGuardEnabled ? .on : .off
-        menu.addItem(idleGuardToggleItem)
-        
-        let failoverItem = NSMenuItem(title: "自動換網（尚未開放）", action: nil, keyEquivalent: "")
-        failoverItem.target = self
-        failoverItem.state = isAutoWifiFailoverEnabled ? .on : .off
-        menu.addItem(failoverItem)
-        
-        let splitItem = NSMenuItem(title: "智慧分流（尚未開放）", action: nil, keyEquivalent: "")
-        splitItem.target = self
-        splitItem.state = isSplitRoutingEnabled ? .on : .off
-        menu.addItem(splitItem)
-        
-        let midnightItem = NSMenuItem(title: "換日自動排程（尚未開放）", action: nil, keyEquivalent: "")
-        midnightItem.target = self
-        midnightItem.state = isMidnightScheduleEnabled ? .on : .off
-        menu.addItem(midnightItem)
-        
-        let p2pShieldItem = NSMenuItem(title: "P2P 風險提示（不會終止程序）", action: #selector(handleToggleP2PShield), keyEquivalent: "")
-        p2pShieldItem.target = self
-        p2pShieldItem.state = isP2PShieldAutoKillEnabled ? .on : .off
-        menu.addItem(p2pShieldItem)
-        
-        let blocklistItem = NSMenuItem(title: "校方鎖卡狀態（需官方核對）", action: #selector(handleCheckBlocklistNow), keyEquivalent: "")
-        blocklistItem.target = self
-        menu.addItem(blocklistItem)
-        
-        if isWiredTemporarilyDisabled {
-            let restoreItem = NSMenuItem(title: "有線復原（尚未開放）", action: nil, keyEquivalent: "")
-            restoreItem.target = self
-            menu.addItem(restoreItem)
-        } else if isDormNetwork {
-            let switchWifiItem = NSMenuItem(title: "手動換網（尚未開放）", action: nil, keyEquivalent: "")
-            switchWifiItem.target = self
-            menu.addItem(switchWifiItem)
+        menu.autoenablesItems = false
+        func item(_ title: String, _ action: Selector, symbol: String? = nil,
+                  key: String = "", checked: Bool? = nil, enabled: Bool = true) -> NSMenuItem {
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            entry.target = self
+            entry.isEnabled = enabled
+            if let checked { entry.state = checked ? .on : .off }
+            if let symbol { entry.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+            return entry
         }
-        
-        let panicTitle = pausedPIDs.isEmpty ? "背景流量檢查提醒" : "背景流量檢查提醒"
-        let panicItem = NSMenuItem(title: panicTitle, action: #selector(handlePanicFreeze), keyEquivalent: "p")
-        panicItem.target = self
-        menu.addItem(panicItem)
-        
-        let modeMenu = NSMenu()
-        let m0 = NSMenuItem(title: "精簡容量 (預設，固定寬度無跳動)", action: #selector(setMode0), keyEquivalent: "")
-        m0.target = self; m0.state = (displayMode == 0) ? .on : .off
-        modeMenu.addItem(m0)
-        
-        let m1 = NSMenuItem(title: "僅顯示容量 (例如: 剩 10.7G / 已用 1.2G)", action: #selector(setMode1), keyEquivalent: "")
-        m1.target = self; m1.state = (displayMode == 1) ? .on : .off
-        modeMenu.addItem(m1)
-        
-        let m2 = NSMenuItem(title: "僅顯示即時雙向網速 (例如: ↓ 1.2M ↑ 85K)", action: #selector(setMode2), keyEquivalent: "")
-        m2.target = self; m2.state = (displayMode == 2) ? .on : .off
-        modeMenu.addItem(m2)
-        
-        let m3 = NSMenuItem(title: "本機估計等級＋容量", action: #selector(setMode3), keyEquivalent: "")
-        m3.target = self; m3.state = (displayMode == 3) ? .on : .off
-        modeMenu.addItem(m3)
-        
-        let m4 = NSMenuItem(title: "極簡純數字 (例如: 10.77G / 1.25G)", action: #selector(setMode4), keyEquivalent: "")
-        m4.target = self; m4.state = (displayMode == 4) ? .on : .off
-        modeMenu.addItem(m4)
-        
-        let modeParent = NSMenuItem(title: "🖥️ 選單列顯示樣式", action: nil, keyEquivalent: "")
-        modeParent.submenu = modeMenu
-        menu.addItem(modeParent)
-        
+        func submenu(_ title: String, _ entries: [NSMenuItem]) {
+            let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let child = NSMenu()
+            child.autoenablesItems = false
+            for entry in entries { child.addItem(entry) }
+            parent.submenu = child
+            parent.isEnabled = true
+            menu.addItem(parent)
+        }
+        menu.addItem(item("開啟管理中心", #selector(openManagementCenter), symbol: "square.grid.2x2"))
+        menu.addItem(item("設定…", #selector(openNativeSettings), symbol: "gearshape", key: ","))
         menu.addItem(NSMenuItem.separator())
-        
-        let resetItem = NSMenuItem(title: "重設採樣基準（保留今日紀錄）", action: #selector(manualResetToday), keyEquivalent: "")
-        resetItem.target = self
-        menu.addItem(resetItem)
-        
+        menu.addItem(item("重要工作模式", #selector(toggleFocusMode), checked: workflowPowerGuard.focusEnabled))
+        menu.addItem(item("流量用量提醒", #selector(handleToggleAlert), checked: isAlertEnabled))
+        let canSelectScope = manualScopeCandidate() != nil
+        submenu("網路分類 · " + networkTypeName, [
+            item("我的網路／命名與辨識", #selector(openNativeManagement)),
+            item("自動偵測", #selector(setNetModeAuto), checked: networkModeOverride == 0),
+            item("宿網（本機估計）", #selector(setNetModeDorm), checked: networkModeOverride == 1, enabled: canSelectScope),
+            item("校園 Wi-Fi（本機估計）", #selector(setNetModeWifi), checked: networkModeOverride == 2, enabled: canSelectScope),
+            item("外部網路（配額未確認）", #selector(setNetModeExt), checked: networkModeOverride == 3, enabled: canSelectScope)
+        ])
+        submenu("選單列樣式", [
+            item("自訂組合", #selector(setMode0), checked: displayMode == 0),
+            item("容量與文字", #selector(setMode1), checked: displayMode == 1),
+            item("即時雙向網速", #selector(setMode2), checked: displayMode == 2),
+            item("容量與狀態", #selector(setMode3), checked: displayMode == 3),
+            item("純數字", #selector(setMode4), checked: displayMode == 4)
+        ])
+        let login = loginItemState()
+        submenu("進階工具", [
+            item("歷史流量與匯出", #selector(openHistoryAnalytics)),
+            item("網路連線", #selector(openNativeManagement)),
+            item("登入時啟動", #selector(handleToggleAutoLaunch), checked: login == .configured, enabled: login != .unknown),
+            item("盒蓋／睡眠傳輸提醒", #selector(handleToggleLidGuard), checked: isLidGuardEnabled),
+            item("離座傳輸提醒（10 分鐘）", #selector(handleToggleIdleGuard), checked: isIdleGuardEnabled),
+            item("P2P 風險提示（不終止程序）", #selector(handleToggleP2PShield), checked: isP2PShieldAutoKillEnabled),
+            item("校方鎖卡狀態（需官方核對）", #selector(handleCheckBlocklistNow)),
+            item("背景流量檢查提醒", #selector(handlePanicFreeze), key: "p"),
+            item("重設採樣基準（保留今日紀錄）", #selector(manualResetToday)),
+            item(nativePanelEnabled ? "切換至舊版面板" : "切換至原生面板", #selector(toggleNativePanelPreview))
+        ])
         menu.addItem(NSMenuItem.separator())
-        
-        let quitItem = NSMenuItem(title: "❌ 退出監控", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-        
+        menu.addItem(item("退出 NetGuard", #selector(quitApp), symbol: "power", key: "q"))
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
@@ -3370,10 +3670,21 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         return sample
     }
 
+    private func freshManualScopeCandidate() -> ScopedInterfaceSample? {
+        guard isConnected, workflowPowerGuard.allowsSampling else { return nil }
+        let samples = readScopedInterfaces()
+        let candidates = samples.filter { $0.counters.interfaceID == activeInterface }
+        guard candidates.count == 1, let sample = candidates.first,
+              ManualScopeSelection(scope: .dorm, sample: sample) != nil else { return nil }
+        lastConnectionSamples = samples
+        lastSampleUptime = ProcessInfo.processInfo.systemUptime
+        return sample
+    }
+
     private func setManualScope(_ scope: NetworkScope?) {
         let next: ManualScopeSelection?
         if let scope {
-            guard let sample = manualScopeCandidate(),
+            guard let sample = manualScopeCandidate() ?? freshManualScopeCandidate(),
                   let selection = ManualScopeSelection(scope: scope, sample: sample) else { return }
             next = selection
         } else {
@@ -3381,7 +3692,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
         clearManualScope()
         manualScopeSelection = next
-        sampledScopes.removeValue(forKey: activeInterface)
+        if let scope, next != nil {
+            sampledScopes[activeInterface] = scope
+        } else {
+            sampledScopes.removeValue(forKey: activeInterface)
+        }
         activeSpeedMeasured = false
         predictionEngine.reset()
         providerObservation = nil

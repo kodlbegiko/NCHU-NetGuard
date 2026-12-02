@@ -44,9 +44,73 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         button.title = "NetGuard Smoke"
         status = item
 
+        // Fixture-only menu-bar rendering. No production delegate or counters.
+        var chartWindow = ThroughputWindow()
+        chartWindow.ingest(identity: "fixture", uptime: 1, download: 128, upload: 32)
+        chartWindow.ingest(identity: "fixture", uptime: 2, download: 0, upload: 0)
+        let measuredDashboard = MenuBarDashboard(upload: "↑ 剩 3.58 GiB", download: "↓ 剩 5.82 GiB",
+            description: "Fixture", points: chartWindow.recent(at: 2), warning: false)
+        let unknownDashboard = MenuBarDashboard(upload: "↑ —", download: "↓ —",
+            description: "Fixture unknown", points: [], warning: false)
+        guard BarComponent.decode("speed,graph,speed,bad") == [.speed, .graph],
+              BarComponent.decode("") == [.graph, .capacity],
+              BarComponent.decode("invalid") == [.graph, .capacity] else { fail("bar preferences") }
+        let customDashboard = MenuBarDashboard(upload: "↑ Left 3.58 GiB", download: "↓ Left 5.82 GiB",
+            description: "Local estimate", points: [], warning: false, components: [.icon, .speed, .status, .network],
+            speedUpload: "↑ —", speedDownload: "↓ —", statusText: "?", english: true, palette: .ocean, networkName: "Fixture Wi-Fi")
+        guard !customDashboard.accessibilityDescription.contains("Left"),
+              customDashboard.accessibilityDescription.contains("Fixture Wi-Fi"),
+              customDashboard.accessibilityDescription.contains("↑ —") else { fail("bar component labels") }
+        let zeroBins = measuredDashboard.bins
+        guard zeroBins.count == 16, zeroBins.contains(where: { $0.download == nil }),
+              zeroBins.contains(where: { $0.download == 128 && $0.upload == 32 }),
+              unknownDashboard.bins.allSatisfy({ $0.upload == nil && $0.download == nil }) else {
+            fail("menu-bar observation bins")
+        }
+        for name: NSAppearance.Name in [.aqua, .darkAqua] {
+            guard let appearance = NSAppearance(named: name) else { fail("menu-bar appearance") }
+            for dashboard in [measuredDashboard, unknownDashboard, customDashboard] {
+                let image = dashboard.image(appearance: appearance)
+                guard image.size.height == 22, image.size.width >= 18,
+                      image.tiffRepresentation != nil else { fail("menu-bar rendering") }
+            }
+        }
+        button.image = measuredDashboard.image(appearance: button.effectiveAppearance)
+
+        let fixtureProfiles = NetworkProfilesModel()
+        fixtureProfiles.ssid = "Fixture Wi-Fi"
+        fixtureProfiles.canEdit = true
+        fixtureProfiles.canRemember = true
+        var saves = 0
+        var appliedScope = false
+        fixtureProfiles.save = { _, _, _, _, applyScope in
+            saves += 1
+            appliedScope = applyScope
+            return true
+        }
+        var draft = NetworkProfileDraft(model: fixtureProfiles)
+        guard draft.commit(to: fixtureProfiles) == nil, saves == 0 else { fail("unchanged profile draft") }
+        draft.name = "Fixture alias"
+        guard draft.commit(to: fixtureProfiles) == nil, saves == 1, !appliedScope else { fail("name only profile edit") }
+        draft.category = .external
+        guard draft.commit(to: fixtureProfiles) == nil, saves == 2, appliedScope else { fail("explicit classification") }
+        fixtureProfiles.contextID = UUID()
+        guard draft.commit(to: fixtureProfiles) != nil, saves == 2 else { fail("stale profile draft") }
+        draft = NetworkProfileDraft(model: fixtureProfiles)
+        draft.remember = true
+        guard draft.commit(to: fixtureProfiles) != nil, saves == 2 else { fail("empty remembered name") }
+        draft.name = "Fixture alias"
+        fixtureProfiles.save = { _, _, _, _, _ in false }
+        guard draft.commit(to: fixtureProfiles) != nil else { fail("profile save failure") }
+        fixtureProfiles.save = { _, _, _, _, _ in false }
         let quick = QuickPanelModel()
+        quick.state = QuickPanelState(networkName: "Fixture campus", connectionKnown: true, scope: .dorm,
+            received: 1024, sent: 512, receiveLimit: 7 * 1_073_741_824, sendLimit: 4 * 1_073_741_824,
+            speedText: "↓ 0 B/s   ↑ 0 B/s", diagnostic: "Fixture", forecast: "Fixture", provider: "未確認",
+            focusEnabled: false, alertsEnabled: false, throughput: chartWindow.recent(at: 2))
+        quick.context = DashboardContext(interfaceName: "en0")
         host(QuickPanel(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
-            openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}),
+            openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}, profiles: fixtureProfiles),
             title: "Smoke · Quick panel", width: 380, height: 570)
 
         let settings = NetGuardSettingsModel()
@@ -66,14 +130,42 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         management.automation = AutomationSnapshot(alertsEnabled: false, focusEnabled: false,
             sleeping: false, assessment: nil, ledger: QuotaAlertLedger(),
             day: "2026-11-25", ledgerStatus: "Fixture")
-        host(ManagementView(model: management, refresh: {}, openProvider: {},
+        let fixtureManagement = ManagementView(model: management, refresh: {}, openProvider: {},
             setAlerts: { _ in }, setFocus: { _ in }, saveObservationRules: { _ in }, setHistoryEnabled: { _ in }, setAgentHistoryEnabled: { _ in }, reloadAgentHistory: {}, deleteAgentHistory: {},
             setProcessBackground: { _ in }, reloadHistory: {}, testDNS: {}, measureFlow: { _ in },
             configureTrafficEvents: { _ in }, setEventNotifications: { _ in }, saveEventArchive: {}, loadEventArchive: {},
             clearEventArchive: {}, clearTrafficEvents: {}, startConnectionSession: { _, _ in },
             stopConnectionSession: {}, saveConnectionArchive: {}, loadConnectionArchive: {},
-            deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}),
-            title: "Smoke · Management", width: 540, height: 510)
+            deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}, centerPage: .network, profiles: fixtureProfiles)
+        let center = CenterNavigation()
+        center.page = .overview
+        guard !StudioLayout.overviewNeedsScroll(width: 1000, height: 600),
+              !StudioLayout.overviewNeedsScroll(width: 760, height: 540),
+              StudioLayout.overviewNeedsScroll(width: 520, height: 600),
+              StudioLayout.overviewNeedsScroll(width: 1000, height: 360),
+              !StudioLayout.showsInspector(width: 760),
+              StudioLayout.showsInspector(width: 1200) else { fail("studio layout policy") }
+        let grouped = CenterSection.allCases.flatMap(\.pages)
+        guard CenterSection.allCases.count == 5, grouped.count == 8,
+              Set(grouped) == Set(CenterPage.allCases),
+              grouped.allSatisfy({ CenterSection.containing($0).pages.contains($0) }),
+              CenterSection.containing(.automation) == .settings,
+              CenterSection.containing(.ai) == .programs,
+              CenterSection.containing(.diagnostics) == .network else { fail("control center routes") }
+        guard CenterPage.allCases.count == 8, !CenterPage.overview.usesManagement,
+              !CenterPage.history.usesManagement, !CenterPage.settings.usesManagement,
+              CenterPage.ai.usesManagement, CenterPage.network.usesManagement else { fail("center routing") }
+        var overviewGeometry: (CGSize, [String: CGRect])?
+        host(ManagementCenter(navigation: center, select: { center.page = $0 },
+            content: { page in
+                if page == .overview {
+                    return AnyView(DashboardOverview(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
+                        openNetwork: { center.page = .network },
+                        onLayout: { size, frames in overviewGeometry = (size, frames) }))
+                }
+                return AnyView(fixtureManagement)
+            }),
+            title: "Smoke · Management", width: 1000, height: 650)
 
         guard let row = try? HistoryDay(day: "2026-11-24", total: 15, download: 10, upload: 5) else {
             fail("history fixture")
@@ -81,8 +173,44 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         host(HistoryAnalyticsView(records: [row], scopedRecords: [:], today: "2026-11-25", storageHealthy: true),
             title: "Smoke · History", width: 560, height: 560)
 
+        // First lay out the desktop overview with bounded measured fixture data.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.windows.indices.contains(2),
+                  let overview = self.windows[2].contentView else {
+                self?.fail("center overview fixture")
+                exit(1)
+            }
+            overview.layoutSubtreeIfNeeded()
+            guard overview.bounds.width > 0, overview.bounds.height > 0 else {
+                self.fail("center overview layout")
+            }
+            let required = ["network", "metrics", "scope", "activity", "connection", "controls", "footer"]
+            guard let (size, frames) = overviewGeometry,
+                  !StudioLayout.overviewNeedsScroll(width: size.width, height: size.height),
+                  required.allSatisfy({ key in
+                      guard let frame = frames[key] else { return false }
+                      return frame.width > 0 && frame.height > 0 &&
+                          frame.minX >= -1 && frame.minY >= -1 &&
+                          frame.maxX <= size.width + 1 && frame.maxY <= size.height + 1
+                  }) else { self.fail("studio overview first viewport") }
+            self.timing["Smoke · Management"]?["first_viewport_sections"] = Double(required.count)
+            // Render the external observation state in the compact panel and
+            // navigate the same center window to the network page.
+            quick.state = QuickPanelState(networkName: "Fixture external", connectionKnown: true,
+                scope: .external, received: 0, sent: 0, receiveLimit: 0, sendLimit: 0,
+                speedText: "未量測", diagnostic: "Fixture", forecast: "未確認", provider: "未確認",
+                focusEnabled: false, alertsEnabled: false)
+            quick.context = DashboardContext(externalDownload: 1024, externalUpload: 512, interfaceName: "en0")
+            self.windows[2].setContentSize(NSSize(width: 540, height: 390))
+            // Lay out the compact overview before navigating to the network page.
+            self.windows[2].contentView?.layoutSubtreeIfNeeded()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            center.page = .network
+        }
+
         // Give AppKit and SwiftUI a run-loop turn to lay out hosted content.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, self.windows.count == 4, self.status?.button != nil else {
                 self?.fail("window lifetime")
                 exit(1)
