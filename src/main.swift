@@ -389,7 +389,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         guard let manager = wifiLocationManager else { return }
         switch manager.authorizationStatus {
         case .notDetermined: manager.requestWhenInUseAuthorization()
-        case .authorizedAlways, .authorizedWhenInUse: refreshWiFiName(force: true)
+        case .authorizedAlways: refreshWiFiName(force: true)
         default: networkProfiles.message = "請在系統設定 → 隱私權與安全性 → 定位服務授權 NetGuard"
         }
     }
@@ -397,7 +397,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         guard networkProfiles.enabled else { return }
         switch manager.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse:
+        case .authorizedAlways:
             refreshWiFiName(force: true)
         default:
             invalidateNetworkProfileContext()
@@ -410,7 +410,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private func refreshWiFiName(force: Bool = false) {
         guard networkProfiles.enabled, isConnected, workflowPowerGuard.allowsOptionalProbes,
               let manager = wifiLocationManager,
-              manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse,
+              manager.authorizationStatus == .authorizedAlways,
               !wifiReadBusy, let candidate = manualScopeCandidate() else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if !force, let last = wifiReadUptime, now >= last, now - last < 15 { return }
