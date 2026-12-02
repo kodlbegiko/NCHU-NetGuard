@@ -8,6 +8,32 @@ final class QuickPanelModel: ObservableObject {
     @Published var state = QuickPanelState.initial
 }
 
+// Presentation only: the existing state projection owns all quota eligibility,
+// counter validation, freshness and sampling. No new observation is triggered.
+private enum QuickPanelStyle {
+    static let width: CGFloat = 380
+    static let inset: CGFloat = 16
+    static let spacing: CGFloat = 10
+    static let radius: CGFloat = 12
+    static let download = Color.blue
+    static let upload = Color.purple
+}
+
+private struct PanelSurface: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: QuickPanelStyle.radius))
+            .overlay {
+                RoundedRectangle(cornerRadius: QuickPanelStyle.radius)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+    }
+}
+
 struct QuickPanel: View {
     @ObservedObject var model: QuickPanelModel
     let refresh: () -> Void
@@ -24,108 +50,241 @@ struct QuickPanel: View {
         String(format: "%.2f GiB", Double(bytes) / 1_073_741_824)
     }
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 26))
-                        .foregroundStyle(.tint)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("NetGuard").font(.headline)
-                        Text(state.networkName).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(action: refresh) {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .help("重新整理")
-                    .accessibilityLabel("重新整理網路狀態")
-                    .accessibilityHint("重新取得本機觀測資料，不修改網路設定")
-                }
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("今日剩餘流量（本機估計）").font(.subheadline.weight(.semibold))
-                    if let download = state.download, let upload = state.upload {
-                        HStack(alignment: .top, spacing: 16) {
-                            budget("下載", "arrow.down", download)
-                            budget("上傳", "arrow.up", upload)
-                        }
-                        Text("依本機設定額度計算，非校方確認餘額。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("配額未確認").font(.title3.weight(.semibold))
-                        Text("尚無可用的網路與配額資料。").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(12)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
-                Text(state.speedText).font(.system(.subheadline, design: .monospaced))
-                    .accessibilityLabel("即時流量速率 " + state.speedText)
-                if state.throughput.count >= 2 {
-                    LiveThroughputChart(points: state.throughput)
-                } else {
-                    Text("即時趨勢：等待連續採樣").font(.caption2).foregroundStyle(.secondary)
-                }
-                Text(state.diagnostic).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Toggle(isOn: Binding(get: { state.focusEnabled }, set: { _ in toggleFocus() })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("重要工作模式").font(.subheadline.weight(.medium))
-                        Text("暫停額外探測，保留流量監控").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Divider()
-                DisclosureGroup("詳細資訊", isExpanded: $showDetails) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(state.forecast)
-                        Text(state.provider)
-                        Text("校方額度、計費單位及換日規則尚待確認。")
-                            .foregroundStyle(.secondary)
-                        Toggle("本機用量提醒", isOn: Binding(get: { state.alertsEnabled }, set: { _ in toggleAlerts() }))
-                        Text("自動網路切換與程序控制尚未開放。").foregroundStyle(.secondary)
-                    }
-                    .font(.caption)
-                    .padding(.top, 8)
-                }
-                Button("歷史流量與匯出", action: openHistory)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("網路管理與診斷", action: openManagement)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("設定", action: openSettings)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("返回舊版管理面板", action: openAdvanced)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(width: 380)
+    // Preserve the host's chosen rate units and missing-data wording. Only
+    // separate the existing, explicitly labelled directional values for layout.
+    private var directionalSpeed: (download: String, upload: String)? {
+        guard state.speedText.hasPrefix("↓ "),
+              let split = state.speedText.range(of: "↑") else { return nil }
+        let download = state.speedText[..<split.lowerBound]
+            .dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines)
+        let upload = state.speedText[split.upperBound...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !download.isEmpty, !upload.isEmpty else { return nil }
+        return (download, upload)
     }
 
-    private func budget(_ label: String, _ symbol: String, _ item: QuickPanelBudget) -> some View {
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: QuickPanelStyle.spacing) {
+                    header
+                    quotaCard
+                    trafficCard
+                    focusCard
+                    details
+                }
+                .padding(QuickPanelStyle.inset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
+            navigation
+                .padding(.horizontal, QuickPanelStyle.inset)
+                .padding(.vertical, 9)
+                .background(.bar)
+        }
+        .frame(width: QuickPanelStyle.width)
+    }
+
+    private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label(label, systemImage: symbol).font(.caption).foregroundStyle(.secondary)
-            Text(gib(item.remaining)).font(.system(.title3, design: .rounded).weight(.semibold))
+            HStack(spacing: 10) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 36, height: 36)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("NetGuard").font(.headline)
+                    Text(state.networkName)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button(action: refresh) {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.bordered)
+                .help("重新整理")
+                .accessibilityLabel("重新整理網路狀態")
+                .accessibilityHint("重新取得本機觀測資料，不修改網路設定")
+            }
+            // Diagnostic text is authoritative for this view; never infer
+            // connectivity or a healthy state from the network's display name.
+            Label {
+                Text(state.diagnostic)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "info.circle")
+                    .accessibilityHidden(true)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var quotaCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("今日剩餘流量（本機估計）")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            if let download = state.download, let upload = state.upload {
+                HStack(alignment: .top, spacing: 12) {
+                    budget("下載", "arrow.down", download, color: QuickPanelStyle.download)
+                    Divider()
+                    budget("上傳", "arrow.up", upload, color: QuickPanelStyle.upload)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Text("依本機設定額度計算，非校方確認餘額。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("配額未確認")
+                    .font(.title3.weight(.semibold))
+                Text("尚無可用的配額資料；未確認不代表不限量。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .modifier(PanelSurface())
+    }
+
+    private func budget(_ label: String, _ symbol: String, _ item: QuickPanelBudget, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(label + "剩餘", systemImage: symbol)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(gib(item.remaining))
+                .font(.system(size: 25, weight: .semibold, design: .rounded))
                 .monospacedDigit()
+                .minimumScaleFactor(0.7)
+                .lineLimit(1)
                 .accessibilityLabel(label + "本機估計剩餘 " + gib(item.remaining))
             ProgressView(value: item.fraction)
+                .tint(color)
                 .accessibilityLabel(label + "本機估計用量")
                 .accessibilityValue(String(format: "%.0f%%", item.fraction * 100))
-            Text("已用 " + gib(item.used)).font(.caption2).foregroundStyle(.secondary)
+            Text("已用 " + gib(item.used))
+                .font(.caption2).foregroundStyle(.secondary)
+                .monospacedDigit()
+            Text("設定額度 " + gib(item.limit))
+                .font(.caption2).foregroundStyle(.secondary)
+                .monospacedDigit()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-}
 
+    private var trafficCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("即時流量")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            if let rate = directionalSpeed {
+                HStack(alignment: .top, spacing: 12) {
+                    rateColumn("下載", symbol: "arrow.down", value: rate.download, color: QuickPanelStyle.download)
+                    rateColumn("上傳", symbol: "arrow.up", value: rate.upload, color: QuickPanelStyle.upload)
+                }
+            } else {
+                Text(state.speedText)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("即時流量速率 " + state.speedText)
+            }
+            if state.throughput.count >= 2 {
+                LiveThroughputChart(points: state.throughput)
+            } else {
+                Text("即時趨勢：等待連續採樣")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .modifier(PanelSurface())
+    }
+
+    private func rateColumn(_ label: String, symbol: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(label, systemImage: symbol)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(color)
+            Text(value)
+                .font(.system(.title3, design: .rounded).weight(.semibold))
+                .monospacedDigit()
+                .minimumScaleFactor(0.7)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var focusCard: some View {
+        Toggle(isOn: Binding(get: { state.focusEnabled }, set: { _ in toggleFocus() })) {
+            HStack(spacing: 8) {
+                Image(systemName: "moon")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("重要工作模式").font(.subheadline.weight(.medium))
+                    Text(state.focusEnabled ? "已啟用 · 暫停額外探測，保留流量監控" : "暫停額外探測，保留流量監控")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .toggleStyle(.switch)
+        .modifier(PanelSurface())
+    }
+
+    private var details: some View {
+        DisclosureGroup("詳細資訊", isExpanded: $showDetails) {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(state.forecast)
+                Text(state.provider)
+                Text("校方額度、計費單位及換日規則尚待確認。")
+                    .foregroundStyle(.secondary)
+                Toggle("本機用量提醒", isOn: Binding(get: { state.alertsEnabled }, set: { _ in toggleAlerts() }))
+                    .toggleStyle(.switch)
+                Text("自動網路切換與程序控制尚未開放。")
+                    .foregroundStyle(.secondary)
+                Button("返回舊版管理面板", action: openAdvanced)
+            }
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 8)
+        }
+        .font(.subheadline)
+    }
+
+    private var navigation: some View {
+        HStack(spacing: 6) {
+            destination("歷史", symbol: "chart.bar", description: "歷史流量與匯出", action: openHistory)
+            destination("診斷", symbol: "network", description: "網路管理與診斷", action: openManagement)
+            destination("設定", symbol: "gearshape", description: "設定", action: openSettings)
+        }
+    }
+
+    private func destination(_ label: String, symbol: String, description: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: symbol).font(.system(size: 16))
+                Text(label).font(.caption)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.bordered)
+        .help(description)
+        .accessibilityLabel(description)
+    }
+}
 
 /// Both directions share one vertical scale. No extrapolation or synthetic zeroes.
 struct LiveThroughputChart: View {
     let points: [ThroughputPoint]
     private var peak: Double {
-        max(1, points.map { max($0.downloadBytesPerSecond, $0.uploadBytesPerSecond) }.max() ?? 1)
+        points.map { max($0.downloadBytesPerSecond, $0.uploadBytesPerSecond) }.max() ?? 0
     }
-    private func line(_ size: CGSize, upload: Bool) -> Path {
+    private func line(_ size: CGSize, upload: Bool, scale: Double) -> Path {
         var path = Path()
         guard let first = points.first, let last = points.last,
               last.uptime > first.uptime else { return path }
@@ -133,34 +292,53 @@ struct LiveThroughputChart: View {
         for (index, point) in points.enumerated() {
             let rate = upload ? point.uploadBytesPerSecond : point.downloadBytesPerSecond
             let p = CGPoint(x: size.width * CGFloat((point.uptime - first.uptime) / span),
-                            y: size.height * CGFloat(1 - rate / peak))
+                            y: size.height * CGFloat(1 - rate / scale))
             if index == 0 { path.move(to: p) } else { path.addLine(to: p) }
         }
         return path
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        // The floor prevents division by zero; the legend reports the actual peak.
+        let observedPeak = peak
+        let scale = max(1, observedPeak)
+        return VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text("目前網卡 · 即時趨勢").font(.caption.weight(.medium))
                 Spacer()
-                Text(String(format: "峰值 %.2f MiB/s", peak / 1_048_576))
+                Text(String(format: "峰值 %.2f MiB/s", observedPeak / 1_048_576))
                     .font(.caption2).foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
             GeometryReader { geometry in
                 ZStack {
-                    Rectangle().fill(Color.secondary.opacity(0.10))
-                    line(geometry.size, upload: false).stroke(Color.accentColor, lineWidth: 1.5)
-                    line(geometry.size, upload: true).stroke(Color.teal, style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.secondary.opacity(0.07))
+                    Path { path in
+                        for fraction in [0.25, 0.5, 0.75] {
+                            let y = geometry.size.height * CGFloat(fraction)
+                            path.move(to: CGPoint(x: 0, y: y))
+                            path.addLine(to: CGPoint(x: geometry.size.width, y: y))
+                        }
+                    }
+                    .stroke(Color.secondary.opacity(0.17), style: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                    line(geometry.size, upload: false, scale: scale)
+                        .stroke(QuickPanelStyle.download, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                    line(geometry.size, upload: true, scale: scale)
+                        .stroke(QuickPanelStyle.upload, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round, dash: [4, 3]))
                 }
             }
-            .frame(height: 44)
+            .frame(height: 72)
+            .padding(.vertical, 2)
             .accessibilityHidden(true)
             HStack {
-                Label("下載", systemImage: "line.diagonal").foregroundStyle(Color.accentColor)
-                Label("上傳（虛線）", systemImage: "line.diagonal").foregroundStyle(Color.teal)
-                Spacer()
+                Label("下載（實線）", systemImage: "line.diagonal")
+                    .foregroundStyle(QuickPanelStyle.download)
+                Label("上傳（虛線）", systemImage: "line.diagonal")
+                    .foregroundStyle(QuickPanelStyle.upload)
+                Spacer(minLength: 4)
                 if let first = points.first, let last = points.last {
                     Text(String(format: "近 %.0f 秒", last.uptime - first.uptime))
+                        .monospacedDigit()
                 }
             }
             .font(.caption2).foregroundStyle(.secondary)
