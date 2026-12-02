@@ -42,7 +42,7 @@ struct HistoryAnalyticsView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("歷史流量").font(.title2.weight(.semibold))
+                    Text("歷史流量").font(.system(size: 24, weight: .semibold))
                     Text("本機統計・台灣日期・已結束的日期").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -77,19 +77,22 @@ struct HistoryAnalyticsView: View {
                     .foregroundStyle(.secondary)
             }
             if let report {
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text("有紀錄日").font(.caption).foregroundStyle(.secondary)
-                        Text("\(report.recordedDays) / \(days)").font(.title3.weight(.semibold)).monospacedDigit()
+                DashboardCard(title: "期間統計") {
+                    let recorded = report.rows.compactMap(\.record)
+                    let directional = recorded.filter { $0.download != nil && $0.upload != nil }
+                    HStack(alignment: .top) {
+                        DashboardMetric(label: "已記錄總量", value: recorded.isEmpty ? "無紀錄" : gib(recorded.reduce(0.0) { $0 + Double($1.total) }))
+                        DashboardMetric(label: "有紀錄日平均", value: report.averageBytes.map(gib) ?? "無紀錄")
+                        DashboardMetric(label: "有紀錄日", value: "\(report.recordedDays) / \(days)")
                     }
-                    Spacer()
-                    VStack(alignment: .trailing) {
-                        Text("有紀錄日平均").font(.caption).foregroundStyle(.secondary)
-                        Text(report.averageBytes.map(gib) ?? "無紀錄").font(.title3.weight(.semibold)).monospacedDigit()
+                    Divider()
+                    HStack {
+                        DashboardMetric(label: "可分類下載", value: directional.isEmpty ? "無紀錄" : gib(directional.reduce(0.0) { $0 + Double($1.download ?? 0) }), tint: DashboardStyle.download)
+                        DashboardMetric(label: "可分類上傳", value: directional.isEmpty ? "無紀錄" : gib(directional.reduce(0.0) { $0 + Double($1.upload ?? 0) }), tint: DashboardStyle.upload)
                     }
+                    Text("方向已分類 \(directional.count)／\(recorded.count) 個有紀錄日；未分類總量不計入上下行。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                .padding(12)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
                 HistoryTrafficChart(period: report)
                 Text("無紀錄不等於零流量；歷史資料可能有採樣缺口，不代表校方計費用量。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -122,7 +125,7 @@ struct HistoryAnalyticsView: View {
                 Text(exportMessage).font(.caption)
             }
         }
-        .padding(20)
+        .padding(DashboardStyle.inset)
         .frame(minWidth: 460, minHeight: 400)
         .fileExporter(isPresented: $exporting, document: document,
                       contentType: .commaSeparatedText, defaultFilename: "NetGuard-history") { result in
@@ -139,7 +142,8 @@ struct HistoryAnalyticsView: View {
 /// distinguished by symbols and accompanying accessible text.
 struct HistoryTrafficChart: View {
     let period: HistoryPeriod
-    private let chartHeight: CGFloat = 112
+    private let chartHeight: CGFloat = 64
+    @State private var selectedDay: String?
     private var maximum: Double { max(1, Double(period.rows.compactMap { $0.record?.total }.max() ?? 0)) }
 
     private func barHeight(_ bytes: UInt64) -> CGFloat {
@@ -166,29 +170,47 @@ struct HistoryTrafficChart: View {
                     Text("無紀錄").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            HStack(alignment: .bottom, spacing: period.rows.count > 30 ? 1 : 3) {
+            HStack(alignment: .center, spacing: period.rows.count > 30 ? 1 : 3) {
                 ForEach(period.rows) { row in
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                        if let record = row.record {
-                            if record.total == 0 {
-                                Capsule().strokeBorder(record.download == nil ? Color.orange : Color.secondary, lineWidth: 1)
-                                    .frame(height: 4)
-                            } else if let dl = record.download, let ul = record.upload {
-                                Rectangle().fill(Color.purple).frame(height: barHeight(ul))
-                                Rectangle().fill(Color.blue).frame(height: barHeight(dl))
-                            } else {
-                                Rectangle().fill(Color.orange.opacity(0.75)).frame(height: barHeight(record.total))
-                            }
-                        } else {
-                            Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 2)
+                    Button {
+                        selectedDay = selectedDay == row.day ? nil : row.day
+                    } label: {
+                        VStack(spacing: 1) {
+                            VStack(spacing: 0) {
+                                Spacer(minLength: 0)
+                                if let record = row.record {
+                                    if let ul = record.upload {
+                                        Rectangle().fill(Color.purple).frame(height: barHeight(ul))
+                                    } else if record.total > 0 {
+                                        Rectangle().fill(Color.orange.opacity(0.75)).frame(height: barHeight(record.total))
+                                    }
+                                }
+                            }.frame(height: chartHeight)
+                            Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 1)
+                            VStack(spacing: 0) {
+                                if let record = row.record {
+                                    if record.total == 0 {
+                                        Capsule().strokeBorder(record.download == nil ? Color.orange : Color.secondary, lineWidth: 1).frame(height: 4)
+                                    } else if let dl = record.download {
+                                        Rectangle().fill(Color.blue).frame(height: barHeight(dl))
+                                    }
+                                } else {
+                                    Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 2)
+                                }
+                                Spacer(minLength: 0)
+                            }.frame(height: chartHeight)
                         }
+                        .frame(maxWidth: .infinity)
+                        .background(selectedDay == row.day ? Color.primary.opacity(0.09) : Color.clear)
+                        .contentShape(Rectangle())
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: chartHeight + 4)
-                    .accessibilityElement(children: .ignore)
+                    .buttonStyle(.plain)
                     .accessibilityLabel(description(row))
+                    .help(description(row))
                 }
+            }
+            if let selectedDay, let row = period.rows.first(where: { $0.day == selectedDay }) {
+                Text(description(row)).font(.caption).monospacedDigit()
             }
             HStack {
                 Text(period.rows.first?.day ?? "")
@@ -199,7 +221,7 @@ struct HistoryTrafficChart: View {
             HStack(spacing: 9) {
                 Label("下載", systemImage: "square.fill").foregroundStyle(Color.blue)
                 Label("上傳", systemImage: "square.fill").foregroundStyle(Color.purple)
-                Label("未分類", systemImage: "square.fill").foregroundStyle(Color.orange)
+                Label("未分類總量（上半區）", systemImage: "square.fill").foregroundStyle(Color.orange)
                 Label("無紀錄", systemImage: "minus")
                 Label("零", systemImage: "capsule")
             }.font(.caption2)

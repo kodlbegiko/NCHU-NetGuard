@@ -5,8 +5,111 @@ import SwiftUI
 import AppKit
 import Foundation
 
+struct DashboardContext: Equatable {
+    var externalDownload: UInt64? = nil
+    var externalUpload: UInt64? = nil
+    var interfaceName: String? = nil
+    var latency: String = "未量測"
+    var rateUnit = RateDisplayUnit.binaryBytes
+}
+
 final class QuickPanelModel: ObservableObject {
     @Published var state = QuickPanelState.initial
+    @Published var context = DashboardContext()
+}
+
+// Shared visual language for desktop views. No animation, extra probes,
+// external dependencies, or data transformations in these components.
+enum DashboardStyle {
+    static let download = Color.blue
+    static let upload = Color.purple
+    static let inset: CGFloat = 24
+    static let spacing: CGFloat = 16
+}
+struct DashboardCard<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+}
+
+struct DashboardMetric: View {
+    let label: String
+    let value: String
+    var detail: String? = nil
+    var tint: Color = .primary
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 28, weight: .semibold, design: .rounded))
+                .monospacedDigit().foregroundStyle(tint).minimumScaleFactor(0.6).lineLimit(1)
+            if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct TrafficRankRow: View {
+    let name: String
+    let total: UInt64
+    let download: UInt64?
+    let upload: UInt64?
+    let maximum: UInt64
+
+    private func amount(_ bytes: UInt64) -> String {
+        String(format: "%.2f MiB", Double(bytes) / 1_048_576)
+    }
+    private var scale: Double { Double(max(1, maximum)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: "app.dashed").foregroundStyle(.secondary).accessibilityHidden(true)
+                Text(name).lineLimit(2)
+                Spacer()
+                Text(amount(total)).monospacedDigit()
+            }
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.12))
+                    HStack(spacing: 0) {
+                        if let download, let upload {
+                            Rectangle().fill(DashboardStyle.download)
+                                .frame(width: g.size.width * CGFloat(min(1, Double(download) / scale)))
+                            Rectangle().fill(DashboardStyle.upload)
+                                .frame(width: g.size.width * CGFloat(min(1, Double(upload) / scale)))
+                        } else {
+                            Rectangle().fill(Color.secondary.opacity(0.7))
+                                .frame(width: g.size.width * CGFloat(min(1, Double(total) / scale)))
+                        }
+                    }
+                }.clipShape(Capsule())
+            }
+            .frame(height: 7).accessibilityHidden(true)
+            if let download, let upload {
+                HStack {
+                    Label("下載 " + amount(download), systemImage: "arrow.down").foregroundStyle(DashboardStyle.download)
+                    Label("上傳 " + amount(upload), systemImage: "arrow.up").foregroundStyle(DashboardStyle.upload)
+                }.font(.caption).monospacedDigit()
+            } else {
+                Text("僅有總量快照，方向未分類").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 5)
+        .accessibilityElement(children: .combine)
+    }
 }
 
 // Presentation only: the existing state projection owns all quota eligibility,
@@ -131,7 +234,7 @@ struct QuickPanel: View {
 
     private var quotaCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("今日剩餘流量（本機估計）")
+            Text(model.context.externalDownload != nil && model.context.externalUpload != nil ? "今日外部網路用量（本機觀測）" : "今日剩餘流量（本機估計）")
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             if let download = state.download, let upload = state.upload {
@@ -144,6 +247,12 @@ struct QuickPanel: View {
                 Text("依本機設定額度計算，非校方確認餘額。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if let dl = model.context.externalDownload, let ul = model.context.externalUpload {
+                HStack(spacing: 12) {
+                    DashboardMetric(label: "下載已用", value: gib(dl), tint: DashboardStyle.download)
+                    DashboardMetric(label: "上傳已用", value: gib(ul), tint: DashboardStyle.upload)
+                }
+                Text("外部網路分類累計；實際配額未確認。").font(.caption).foregroundStyle(.secondary)
             } else {
                 Text("配額未確認")
                     .font(.title3.weight(.semibold))
@@ -197,7 +306,7 @@ struct QuickPanel: View {
                     .accessibilityLabel("即時流量速率 " + state.speedText)
             }
             if state.throughput.count >= 2 {
-                LiveThroughputChart(points: state.throughput)
+                LiveThroughputChart(points: state.throughput, rateUnit: model.context.rateUnit)
             } else {
                 Text("即時趨勢：等待連續採樣")
                     .font(.caption).foregroundStyle(.secondary)
@@ -285,6 +394,8 @@ struct QuickPanel: View {
 /// Both directions share one vertical scale. No extrapolation or synthetic zeroes.
 struct LiveThroughputChart: View {
     let points: [ThroughputPoint]
+    var rateUnit = RateDisplayUnit.binaryBytes
+    var chartHeight: CGFloat = 72
     private var peak: Double {
         points.map { max($0.downloadBytesPerSecond, $0.uploadBytesPerSecond) }.max() ?? 0
     }
@@ -309,7 +420,7 @@ struct LiveThroughputChart: View {
             HStack {
                 Text("目前網卡 · 即時趨勢").font(.caption.weight(.medium))
                 Spacer()
-                Text(String(format: "峰值 %.2f MiB/s", observedPeak / 1_048_576))
+                Text("峰值 " + rateUnit.format(observedPeak))
                     .font(.caption2).foregroundStyle(.secondary)
                     .monospacedDigit()
             }
@@ -331,7 +442,7 @@ struct LiveThroughputChart: View {
                         .stroke(QuickPanelStyle.upload, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round, dash: [4, 3]))
                 }
             }
-            .frame(height: 72)
+            .frame(height: chartHeight)
             .padding(.vertical, 2)
             .accessibilityHidden(true)
             HStack {
@@ -435,5 +546,100 @@ struct MenuBarDashboard: Equatable {
         }
         image.isTemplate = false
         return image
+    }
+}
+
+
+/// Desktop overview is distinct from the compact menu-bar panel.
+struct DashboardOverview: View {
+    @ObservedObject var model: QuickPanelModel
+    let refresh: () -> Void
+    let toggleFocus: () -> Void
+    let toggleAlerts: () -> Void
+
+    private var state: QuickPanelState { model.state }
+    private var context: DashboardContext { model.context }
+    private func gib(_ bytes: UInt64) -> String {
+        String(format: "%.2f GiB", Double(bytes) / 1_073_741_824)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DashboardStyle.spacing) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("總覽").font(.system(size: 24, weight: .semibold))
+                        Text("本機網路觀測 · 非校方計費資料").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(action: refresh) { Label("重新整理", systemImage: "arrow.clockwise") }
+                }
+                DashboardCard(title: "目前網路") {
+                    Label(state.networkName, systemImage: "network").font(.title3.weight(.medium))
+                    if let interface = context.interfaceName {
+                        Text("目前介面 " + interface).font(.caption.monospaced())
+                    }
+                    Text(state.diagnostic).font(.caption).foregroundStyle(.secondary)
+                    Text(context.latency).font(.caption).foregroundStyle(.secondary)
+                }
+                if let down = state.download, let up = state.upload {
+                    HStack(alignment: .top, spacing: 16) {
+                        quota("下載剩餘", down, DashboardStyle.download)
+                        quota("上傳剩餘", up, DashboardStyle.upload)
+                    }
+                    Text("依本機設定額度計算，非校方確認餘額。").font(.caption).foregroundStyle(.secondary)
+                } else if let down = context.externalDownload, let up = context.externalUpload {
+                    DashboardCard(title: "今日外部網路用量") {
+                        HStack {
+                            DashboardMetric(label: "下載已用", value: gib(down), tint: DashboardStyle.download)
+                            DashboardMetric(label: "上傳已用", value: gib(up), tint: DashboardStyle.upload)
+                        }
+                        Text("外部分類累計；實際配額未確認。").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    DashboardCard(title: "今日流量") {
+                        Text("配額或分類用量未確認").font(.title3.weight(.medium))
+                        Text("未確認不代表零流量或不限量。").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                DashboardCard(title: "即時網路活動") {
+                    if let point = state.throughput.last, state.speedText != "未量測" {
+                        HStack {
+                            DashboardMetric(label: "下載速率", value: context.rateUnit.format(point.downloadBytesPerSecond), tint: DashboardStyle.download)
+                            DashboardMetric(label: "上傳速率", value: context.rateUnit.format(point.uploadBytesPerSecond), tint: DashboardStyle.upload)
+                        }
+                    } else {
+                        Text(state.speedText).font(.title3.monospacedDigit())
+                    }
+                    if state.throughput.count >= 2 {
+                        LiveThroughputChart(points: state.throughput, rateUnit: context.rateUnit, chartHeight: 154)
+                    } else {
+                        Text("等待連續採樣，尚無可用趨勢").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                DashboardCard(title: "監控與提醒") {
+                    Toggle("重要工作模式（本次執行）", isOn: Binding(get: { state.focusEnabled }, set: { _ in toggleFocus() }))
+                    Text("暫停額外探測，保留流量監控。").font(.caption).foregroundStyle(.secondary)
+                    Toggle("本機用量提醒", isOn: Binding(get: { state.alertsEnabled }, set: { _ in toggleAlerts() }))
+                    Divider()
+                    Text(state.forecast).font(.subheadline)
+                    Text(state.provider).font(.caption).foregroundStyle(.secondary)
+                    Text("自動切換與程序控制尚未開放。").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(DashboardStyle.inset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func quota(_ title: String, _ budget: QuickPanelBudget, _ tint: Color) -> some View {
+        DashboardCard(title: title) {
+            DashboardMetric(label: "本機估計", value: gib(budget.remaining), tint: tint)
+            ProgressView(value: budget.fraction).tint(tint)
+                .accessibilityLabel(title + "用量比例")
+                .accessibilityValue(String(format: "%.0f%%", budget.fraction * 100))
+            Text("已用 " + gib(budget.used) + "／設定 " + gib(budget.limit))
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 }

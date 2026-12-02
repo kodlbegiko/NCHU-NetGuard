@@ -117,7 +117,7 @@ struct ManagementView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(centerPage?.title ?? "網路管理").font(.title2.weight(.semibold))
+                    Text(centerPage?.title ?? "網路管理").font(.system(size: 24, weight: .semibold))
                     Text("唯讀監控，不變更系統設定").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -135,14 +135,14 @@ struct ManagementView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if activeTab == 0 {
-                            Text(snapshot.connectionStatus).font(.subheadline)
-                            Text(snapshot.routeStatus).font(.caption)
-                            Text("LAN／Internet 個別流量：未確認").font(.caption)
-                            experimentalFlowPanel
-                            connectionSessionPanel
-                            Text("預設路由與位址存在不代表網際網路可達；雙協定使用同一份實體網卡帳本。").font(.caption2).foregroundStyle(.secondary)
-                            Text(snapshot.latencyStatus).font(.caption).foregroundStyle(.secondary)
-                            Text(snapshot.tunnelStatus).font(.caption).foregroundStyle(.secondary)
+                            DashboardCard(title: "連線概況") {
+                                Label(snapshot.connectionStatus, systemImage: "network").font(.subheadline.weight(.medium))
+                                LabeledContent("路由", value: snapshot.routeStatus)
+                                LabeledContent("延遲", value: snapshot.latencyStatus)
+                                LabeledContent("隧道", value: snapshot.tunnelStatus)
+                                Text("LAN／Internet 個別流量：未確認").font(.caption)
+                                Text("預設路由與位址存在不代表網際網路可達；雙協定使用同一份實體網卡帳本。").font(.caption).foregroundStyle(.secondary)
+                            }
                             Picker("查看網卡", selection: $selectedInterface) {
                                 Text("全部實體網卡").tag(nil as String?)
                                 if let selectedInterface, !snapshot.interfaces.contains(where: { $0.name == selectedInterface }) {
@@ -177,6 +177,8 @@ struct ManagementView: View {
                                 }
                                 Divider()
                             }
+                            DashboardCard(title: "進階連線觀測") { experimentalFlowPanel }
+                            DashboardCard(title: "連線預算") { connectionSessionPanel }
                             Text("自動切換與分流尚未開放。").font(.caption).foregroundStyle(.secondary)
                         } else if activeTab == 1 {
                             Toggle("本次執行允許背景程序監控", isOn: Binding(
@@ -212,13 +214,11 @@ struct ManagementView: View {
                                 } else if visibleProcesses(snapshot.processes).isEmpty {
                                     Text("沒有符合搜尋的程序").foregroundStyle(.secondary)
                                 }
-                                ForEach(visibleProcesses(snapshot.processes)) { item in
-                                    HStack {
-                                        Text(item.name).lineLimit(2)
-                                        Spacer()
-                                        Text(String(format: "%.2f MiB", Double(item.bytes) / 1_048_576)).monospacedDigit()
+                                let maximum = snapshot.processes.map(\.bytes).max() ?? 0
+                                DashboardCard(title: "程序快照排行") {
+                                    ForEach(visibleProcesses(snapshot.processes)) { item in
+                                        TrafficRankRow(name: item.name, total: item.bytes, download: nil, upload: nil, maximum: maximum)
                                     }
-                                    Divider()
                                 }
                             } else if activeProcessMode == 3 {
                                 agentUsagePanel(snapshot)
@@ -233,39 +233,35 @@ struct ManagementView: View {
                                 if report.rows.isEmpty { Text("尚無可歸屬的非零增量").foregroundStyle(.secondary) }
                                 let ordered = visibleProcesses(report.rows.map { ProcessSampleRow(name: $0.name, bytes: $0.total) })
                                 let indexed = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.name, $0) })
-                                ForEach(ordered) { item in
-                                    if let row = indexed[item.name] {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            HStack {
-                                                Text(row.name).lineLimit(2)
-                                                Spacer()
-                                                Text(String(format: "%.2f MiB", Double(row.total) / 1_048_576)).monospacedDigit()
-                                            }
-                                            Text(String(format: "下載 %.2f · 上傳 %.2f MiB", Double(row.received) / 1_048_576, Double(row.sent) / 1_048_576))
-                                                .font(.caption).foregroundStyle(.secondary)
+                                let maximum = report.rows.map(\.total).max() ?? 0
+                                DashboardCard(title: "本次觀測流量排行") {
+                                    ForEach(ordered) { item in
+                                        if let row = indexed[item.name] {
+                                            TrafficRankRow(name: row.name, total: row.total, download: row.received, upload: row.sent, maximum: maximum)
                                         }
-                                        Divider()
                                     }
                                 }
                             } else {
                                 Text("尚無工作階段資料").foregroundStyle(.secondary)
                             }
                         } else if activeTab == 2 {
-                            Text("連線品質").font(.headline)
-                            Text(snapshot.echoStatus).font(.caption)
-                            Text(snapshot.dnsStatus).font(.caption)
-                            Button("測試 DNS（example.com）", action: testDNS)
-                            Text("手動向 dig 預設解析器查詢 example.com；不代表所有網站或 macOS 系統解析器均正常。").font(.caption2).foregroundStyle(.secondary)
-                            Divider()
-                            trafficEventsPanel(snapshot.trafficEvents)
-                            Divider()
-                            ForEach(snapshot.findings, id: \.rawValue) { finding in
-                                Label(finding.summary, systemImage: "info.circle")
-                                    .fixedSize(horizontal: false, vertical: true)
+                            DashboardCard(title: "連線品質") {
+                                Text(snapshot.echoStatus).font(.subheadline)
+                                Text(snapshot.dnsStatus).font(.subheadline)
+                                Button("測試 DNS（example.com）", action: testDNS)
+                                Text("手動向 dig 預設解析器查詢 example.com；不代表所有網站或 macOS 系統解析器均正常。").font(.caption).foregroundStyle(.secondary)
                             }
-                            Divider()
-                            Text(snapshot.providerStatus).font(.caption).foregroundStyle(.secondary)
-                            Button("開啟校方榜單頁面", action: openProvider)
+                            DashboardCard(title: "診斷結果") {
+                                ForEach(snapshot.findings, id: \.rawValue) { finding in
+                                    Label(finding.summary, systemImage: "info.circle")
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            DashboardCard(title: "流量事件") { trafficEventsPanel(snapshot.trafficEvents) }
+                            DashboardCard(title: "校方觀測") {
+                                Text(snapshot.providerStatus).font(.caption).foregroundStyle(.secondary)
+                                Button("開啟校方榜單頁面", action: openProvider)
+                            }
                             Text("目前不執行網路設定復原或程序控制。").font(.caption).foregroundStyle(.secondary)
                         } else if let automation = model.automation {
                             AutomationView(state: automation, setAlerts: setAlerts, setFocus: setFocus, saveRules: saveObservationRules)
@@ -280,7 +276,7 @@ struct ManagementView: View {
                 Spacer()
             }
         }
-        .padding(20)
+        .padding(DashboardStyle.inset)
         .frame(minWidth: 460, minHeight: 400)
     }
 
@@ -376,18 +372,12 @@ struct ManagementView: View {
                     Text("沒有符合條件的已觀測增量；不代表 AI 工具未使用網路。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(rows) { item in
-                    if let row = indexed[item.name] {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(row.name)
-                                Spacer()
-                                Text(String(format: "%.2f MiB", Double(row.total) / 1_048_576)).monospacedDigit()
-                            }
-                            Text(String(format: "下載 %.2f · 上傳 %.2f MiB", Double(row.received) / 1_048_576, Double(row.sent) / 1_048_576))
-                                .font(.caption).foregroundStyle(.secondary)
+                let maximum = report.rows.map(\.total).max() ?? 0
+                DashboardCard(title: "AI 工具觀測排行") {
+                    ForEach(rows) { item in
+                        if let row = indexed[item.name] {
+                            TrafficRankRow(name: row.name, total: row.total, download: row.received, upload: row.sent, maximum: maximum)
                         }
-                        Divider()
                     }
                 }
             } else {
@@ -944,7 +934,7 @@ struct ManagementCenter: View {
                     .font(.caption2).foregroundStyle(.secondary)
                     .padding(12)
             }
-            .frame(width: 184)
+            .frame(width: 196)
             .background(.regularMaterial)
             Divider()
             Group {
@@ -962,6 +952,6 @@ struct ManagementCenter: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(minWidth: 680, minHeight: 460)
+        .frame(minWidth: 760, minHeight: 500)
     }
 }

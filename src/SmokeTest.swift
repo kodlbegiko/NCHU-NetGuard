@@ -103,8 +103,13 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
               !CenterPage.history.usesManagement, !CenterPage.settings.usesManagement,
               CenterPage.ai.usesManagement, CenterPage.network.usesManagement else { fail("center routing") }
         host(ManagementCenter(navigation: center, select: { center.page = $0 },
-            content: { _ in AnyView(fixtureManagement) }),
-            title: "Smoke · Management", width: 900, height: 620)
+            content: { page in
+                if page == .overview {
+                    return AnyView(DashboardOverview(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {}))
+                }
+                return AnyView(fixtureManagement)
+            }),
+            title: "Smoke · Management", width: 1000, height: 680)
 
         guard let row = try? HistoryDay(day: "2026-11-24", total: 15, download: 10, upload: 5) else {
             fail("history fixture")

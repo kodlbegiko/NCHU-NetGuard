@@ -36,15 +36,28 @@ struct NetGuardSettingsView: View {
 
     @State private var budgetScope = NetworkScope.external
     @State private var budgetGB = ""
+    @State private var category = 0
 
     var body: some View {
-        Form {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("設定").font(.system(size: 24, weight: .semibold))
+                .padding(.horizontal, 24).padding(.top, 24)
+            Picker("設定分類", selection: $category) {
+                Text("一般").tag(0)
+                Text("外觀").tag(1)
+                Text("流量預算").tag(2)
+                Text("資料與安全").tag(3)
+            }.pickerStyle(.segmented).padding(.horizontal, 24)
+            Form {
+            if category == 0 {
             Section("日常使用") {
                 Toggle("本機用量提醒", isOn: Binding(get: { model.alertsEnabled }, set: setAlerts))
                 Toggle("重要工作模式（本次執行）", isOn: Binding(get: { model.focusEnabled }, set: setFocus))
                 Text("重要工作模式暫停額外探測，保留本機監控，不會修改網路或停止其他程式。")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            }
+            if category == 1 {
             Section("外觀") {
                 Toggle("原生快速面板（本次執行預覽）", isOn: Binding(get: { model.nativePreview }, set: setNativePreview))
                 Picker("選單列顯示", selection: Binding(get: { model.displayMode }, set: setDisplayMode)) {
@@ -59,6 +72,8 @@ struct NetGuardSettingsView: View {
                     Text("kbps、Mbps").tag(RateDisplayUnit.decimalBits)
                 }
             }
+            }
+            if category == 2 {
             Section("個人每日流量預算") {
                 if let budget = model.personalBudget {
                     Text("已設定：\(scopeLabel(budget.scope)) · \(budget.decimalGigabytes) GB／日")
@@ -85,6 +100,8 @@ struct NetGuardSettingsView: View {
                 Text("GB = 10⁹ bytes；僅供本機分類總量參考，每日台北時間換日。不是單一熱點或 eSIM 的帳單餘額，不修改校方配額、警報或路由。")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            }
+            if category == 3 {
             Section("資料與安全") {
                 LabeledContent("本機儲存", value: model.persistenceStatus)
                 HStack {
@@ -108,7 +125,9 @@ struct NetGuardSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
+            }
+            .formStyle(.grouped)
+        }
         .frame(minWidth: 460, minHeight: 390)
     }
 

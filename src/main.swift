@@ -1285,6 +1285,17 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         let fresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
         let speed = activeSpeedMeasured && fresh && workflowPowerGuard.allowsSampling
             ? "↓ " + formatSpeed(currentDownSpeed) + "   ↑ " + formatSpeed(currentUpSpeed) : "未量測"
+        let externalAvailable = isConnected && workflowPowerGuard.allowsSampling &&
+            scope == .external && !isQuotaRestricted && hasLocalScopeEvidence(.external)
+        let pingFresh = lastPingUptime.map { now >= $0 && now - $0 <= 60 } ?? false
+        let context = DashboardContext(
+            externalDownload: externalAvailable ? UInt64(exactly: extTodayInBytes) : nil,
+            externalUpload: externalAvailable ? UInt64(exactly: extTodayOutBytes) : nil,
+            interfaceName: isConnected && workflowPowerGuard.allowsSampling && !activeInterface.isEmpty ? activeInterface : nil,
+            latency: isConnected && pingFresh && pingLatencyMs >= 0 && workflowPowerGuard.allowsOptionalProbes
+                ? String(format: "最近量測延遲 %.1f ms", pingLatencyMs) : "延遲未量測或已過期",
+            rateUnit: rateDisplayUnit)
+        if quickPanelModel.context != context { quickPanelModel.context = context }
         let state = QuickPanelState(networkName: scope == .unknown ? "網路歸屬未確認" : networkTypeName,
             connectionKnown: isConnected && workflowPowerGuard.allowsSampling,
             scope: compatible && hasLocalScopeEvidence(scope) ? scope : .unknown,
@@ -1629,12 +1640,12 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
                     guard let self else { return AnyView(EmptyView()) }
                     return self.centerContent(page)
                 }))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 620),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered, defer: false)
             window.title = "NetGuard · 管理中心"
             window.contentViewController = content
-            window.minSize = NSSize(width: 680, height: 460)
+            window.minSize = NSSize(width: 760, height: 500)
             window.isReleasedWhenClosed = false
             window.center()
             controller = NSWindowController(window: window)
@@ -1649,14 +1660,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     private func centerContent(_ page: CenterPage) -> AnyView {
         switch page {
         case .overview:
-            return AnyView(QuickPanel(model: quickPanelModel,
+            return AnyView(DashboardOverview(model: quickPanelModel,
                 refresh: { [weak self] in self?.manualRefresh(); self?.updateQuickPanel() },
                 toggleFocus: { [weak self] in self?.toggleFocusMode(); self?.updateQuickPanel() },
-                toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.updateQuickPanel() },
-                openHistory: { [weak self] in self?.openHistoryAnalytics() },
-                openSettings: { [weak self] in self?.openNativeSettings() },
-                openManagement: { [weak self] in self?.openManagementCenter() },
-                openAdvanced: { [weak self] in self?.switchPanel(native: false) }, embedded: true))
+                toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.updateQuickPanel() }))
         case .settings: return AnyView(makeSettingsView())
         case .history: return AnyView(EmptyView()) // rendered from explicit snapshot
         default: return AnyView(makeManagementView(page))
