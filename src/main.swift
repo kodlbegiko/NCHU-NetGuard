@@ -1928,7 +1928,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                     guard let self else { return AnyView(EmptyView()) }
                     return self.centerContent(page)
                 }))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 650),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered, defer: false)
             window.title = "NetGuard · 管理中心"

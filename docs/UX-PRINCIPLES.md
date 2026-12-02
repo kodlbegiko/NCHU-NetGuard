@@ -60,3 +60,10 @@ Use macOS native menu bar and SwiftUI/AppKit where feasible; support light/dark 
 | UX-08 | No user-facing claim beyond verified capability; advanced functionality remains accessible without cluttering the default panel |
 
 Measurements require evidence, device, OS, task script and results. Any exception needs an ADR. Keep this spec independent of paid services, paid testing tools, external telemetry and publication.
+
+
+## Studio workspace follow-up (UI branch)
+
+The main window retains the five top-level destinations and eight existing pages. The overview uses a 1000 × 650 pt default content window; normal-size overview must show network identity, distinct directional amounts, scope/quality caveats, aggregate usage, latest latency, live activity and quick controls without whole-page scrolling. Compact or short windows may scroll rather than clip. History keeps its summary/filter/chart above the daily-record scroll region at normal heights; process selection uses a compact list and inspector (sheet on narrow widths); network profiles use list/detail selection. No changes to accounting boundaries, permission requirements, stored data or automatic actions are authorized by this layout change.
+
+Acceptance: inspect actual content at 1000 × 650, 760 × 500, 520 × 360 and 1200 × 800 in both appearances, including long network names, missing/stale observations, quota and external scopes, and keyboard/VoiceOver navigation. Verify every existing action remains reachable. Layout-policy and fixture smoke checks are not a substitute for real-window visual acceptance or normal-mode performance regression.

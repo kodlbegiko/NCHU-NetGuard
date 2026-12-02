@@ -58,15 +58,15 @@ struct NetGuardSettingsView: View {
     @State private var category = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("設定").font(.system(size: 24, weight: .semibold))
-                .padding(.horizontal, 24).padding(.top, 24)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("設定").font(.system(size: 20, weight: .semibold))
+                .padding(.horizontal, 16).padding(.top, 12)
             Picker("設定分類", selection: $category) {
                 Text("一般").tag(0)
                 Text("外觀").tag(1)
                 Text("流量預算").tag(2)
                 Text("資料與安全").tag(3)
-            }.pickerStyle(.segmented).padding(.horizontal, 24)
+            }.pickerStyle(.segmented).padding(.horizontal, 16)
             Form {
                 if category == 0 {
                     Section("日常使用") {

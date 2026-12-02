@@ -139,6 +139,12 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}, centerPage: .network, profiles: fixtureProfiles)
         let center = CenterNavigation()
         center.page = .overview
+        guard !StudioLayout.overviewNeedsScroll(width: 1000, height: 600),
+              !StudioLayout.overviewNeedsScroll(width: 760, height: 490),
+              StudioLayout.overviewNeedsScroll(width: 520, height: 600),
+              StudioLayout.overviewNeedsScroll(width: 1000, height: 360),
+              !StudioLayout.showsInspector(width: 760),
+              StudioLayout.showsInspector(width: 1200) else { fail("studio layout policy") }
         let grouped = CenterSection.allCases.flatMap(\.pages)
         guard CenterSection.allCases.count == 5, grouped.count == 8,
               Set(grouped) == Set(CenterPage.allCases),
@@ -157,7 +163,7 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
                 }
                 return AnyView(fixtureManagement)
             }),
-            title: "Smoke · Management", width: 1000, height: 680)
+            title: "Smoke · Management", width: 1000, height: 650)
 
         guard let row = try? HistoryDay(day: "2026-11-24", total: 15, download: 10, upload: 5) else {
             fail("history fixture")

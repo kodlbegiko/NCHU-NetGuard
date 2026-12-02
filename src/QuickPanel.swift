@@ -362,11 +362,11 @@ struct DashboardCard<Content: View>: View {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             content()
         }
-        .padding(16)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
         .overlay {
-            RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
     }
@@ -400,7 +400,8 @@ struct TrafficRankRow: View {
     var logarithmic = false
     var snapshot = false
 
-    private func amount(_ bytes: UInt64) -> String {
+    private func amount(_ bytes: UInt64) -> String { Self.formattedAmount(bytes) }
+    static func formattedAmount(_ bytes: UInt64) -> String {
         let value = Double(bytes)
         for (unit, divisor) in [("GiB", 1_073_741_824.0), ("MiB", 1_048_576.0), ("KiB", 1024.0)] {
             if value >= divisor { return String(format: "%.2f %@", value / divisor, unit) }
@@ -412,7 +413,8 @@ struct TrafficRankRow: View {
         logarithmic ? min(1, log1p(Double(total)) / log1p(scale)) : min(1, Double(total) / scale)
     }
     // These are hints based on the observed process name, not signed identity.
-    private var identityHint: (symbol: String, explanation: String) {
+    private var identityHint: (symbol: String, explanation: String) { Self.identityHint(for: name) }
+    static func identityHint(for name: String) -> (symbol: String, explanation: String) {
         let n = name.lowercased()
         switch n {
         case "mdnsresponder": return ("network", "名稱提示：DNS／Bonjour 系統服務")
@@ -983,6 +985,15 @@ struct MenuBarDashboard: Equatable {
 /// Desktop overview is distinct from the compact menu-bar panel.
 /// Control Center-inspired overview; does not change the quick panel or
 /// network/accounting models. Layout breakpoints concern presentation only.
+/// Presentation-only layout policy. The window has a fixed navigation bar;
+/// the geometry here measures its remaining content, not the screen.
+enum StudioLayout {
+    static func overviewNeedsScroll(width: CGFloat, height: CGFloat) -> Bool {
+        width < 760 || height < 490
+    }
+    static func showsInspector(width: CGFloat) -> Bool { width >= 900 }
+}
+
 struct DashboardOverview: View {
     @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     @ObservedObject var model: QuickPanelModel
@@ -994,239 +1005,209 @@ struct DashboardOverview: View {
 
     private var state: QuickPanelState { model.state }
     private var context: DashboardContext { model.context }
-    private func gib(_ bytes: UInt64) -> String {
-        String(format: "%.2f GiB", Double(bytes) / 1_073_741_824)
+    private func amount(_ bytes: Double) -> String {
+        for (unit, divisor) in [("GiB", 1_073_741_824.0), ("MiB", 1_048_576.0), ("KiB", 1024.0)] {
+            if bytes >= divisor { return String(format: "%.2f %@", bytes / divisor, unit) }
+        }
+        return String(format: "%.0f B", bytes)
+    }
+    private var latency: String {
+        context.latency.replacingOccurrences(of: "最近量測延遲 ", with: "")
+    }
+    private var scopeDescription: String {
+        if state.download != nil && state.upload != nil { return "本機設定額度估計，非校方確認餘額。" }
+        if context.externalDownload != nil && context.externalUpload != nil { return "今日外部網路分類累計；實際配額未確認。" }
+        if context.aggregateUsage != nil { return "今日全部網路已觀測合計，含未分類；非目前單一網路用量。" }
+        return "配額或分類用量未確認；未確認不代表零流量或不限量。"
     }
 
     var body: some View {
         GeometryReader { geometry in
-            let wide = geometry.size.width >= 800
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    networkHeader
-                    capacitySection(wide: geometry.size.width >= 620)
-                    if wide {
-                        HStack(alignment: .top, spacing: 14) {
-                            activityCard
-                                .frame(maxWidth: .infinity)
-                                .layoutPriority(1)
-                            controlCard.frame(width: 244)
-                        }
-                    } else {
-                        activityCard
+            if StudioLayout.overviewNeedsScroll(width: geometry.size.width, height: geometry.size.height) {
+                ScrollView { workspace(wide: false, graphHeight: 150).padding(16) }
+            } else {
+                workspace(wide: true, graphHeight: max(100, min(320, geometry.size.height - 355)))
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+    }
+
+    private func workspace(wide: Bool, graphHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            networkHeader
+            metrics(wide: wide)
+            Text(scopeDescription)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("studio.scope")
+            if wide {
+                HStack(alignment: .top, spacing: 12) {
+                    activityCard(graphHeight: graphHeight).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    VStack(alignment: .leading, spacing: 12) {
+                        connectionCard
                         controlCard
-                    }
-                    DisclosureGroup("觀測與配額說明", isExpanded: $showDetails) {
+                    }.frame(width: 240)
+                }.frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                activityCard(graphHeight: graphHeight)
+                connectionCard
+                controlCard
+            }
+            HStack {
+                Label("唯讀本機觀測", systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("觀測與配額說明") { showDetails = true }
+                    .buttonStyle(.borderless)
+                    .popover(isPresented: $showDetails) {
                         VStack(alignment: .leading, spacing: 8) {
+                            Text("觀測與配額說明").font(.headline)
+                            Text(scopeDescription)
                             Text(state.forecast)
                             Text(state.provider)
                             Text("自動切換與程序控制尚未開放。")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 8)
+                            Button("關閉") { showDetails = false }
+                        }.font(.subheadline).padding(16).frame(width: 320)
                     }
-                    .padding(.horizontal, 4)
-                }
-                .padding(geometry.size.width < 620 ? 16 : 24)
-                .frame(maxWidth: 1120)
-                .frame(maxWidth: .infinity, alignment: .top)
             }
         }
     }
 
     private var networkHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14) { networkIdentity; networkActions }
-                VStack(alignment: .leading, spacing: 12) { networkIdentity; networkActions }
-            }
-            Divider()
-            Text(state.diagnostic)
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(context.latency).font(.caption).foregroundStyle(.secondary)
-        }
-        .modifier(ControlCenterSurface())
-    }
-
-    private var networkIdentity: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: context.ssid != nil ? "wifi" : "network")
-                .font(.system(size: 23, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 48, height: 48)
-                .background(Color.accentColor.opacity(0.10), in: Circle())
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(context.networkLabel ?? state.networkName)
-                    .font(.title2.weight(.semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                if let ssid = context.ssid, ssid != context.networkLabel {
-                    Text(ssid).font(.subheadline).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if context.networkLabel != nil {
-                    Text(state.networkName).font(.caption).foregroundStyle(.secondary)
-                }
-                if let interface = context.interfaceName {
-                    Text("介面 " + interface).font(.caption.monospaced()).foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var networkActions: some View {
-        HStack(spacing: 8) {
-            if let openNetwork {
-                Button("網路詳情", action: openNetwork)
-                    .buttonStyle(.bordered)
-            }
-            Button(action: refresh) {
-                Image(systemName: "arrow.clockwise")
-                    .frame(minWidth: 18)
-            }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("重新整理")
-            .help("重新整理網路觀測")
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    @ViewBuilder private func capacitySection(wide: Bool) -> some View {
-        if let down = state.download, let up = state.upload {
-            VStack(alignment: .leading, spacing: 8) {
-                capacityPair(wide: wide, download: down.remaining, upload: up.remaining,
-                             downLabel: "下載剩餘", upLabel: "上傳剩餘", downBudget: down, upBudget: up)
-                Text("本機設定額度估計，非校方確認餘額。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        } else if let down = context.externalDownload, let up = context.externalUpload {
-            VStack(alignment: .leading, spacing: 8) {
-                capacityPair(wide: wide, download: down, upload: up,
-                             downLabel: "今日下載", upLabel: "今日上傳")
-                Text("今日外部網路分類累計；實際配額未確認。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        } else if let usage = context.aggregateUsage {
-            VStack(alignment: .leading, spacing: 8) {
-                capacityPair(wide: wide, download: usage.received, upload: usage.sent,
-                             downLabel: "今日下載合計", upLabel: "今日上傳合計")
-                Text("今日全部網路已觀測合計，含未分類；非目前單一網路用量。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("今日流量").font(.headline)
-                Text("配額或分類用量未確認").font(.title3.weight(.medium))
-                Text("未確認不代表零流量或不限量。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .modifier(ControlCenterSurface())
-        }
-    }
-
-    private func capacityPair(wide: Bool, download: UInt64, upload: UInt64,
-                              downLabel: String, upLabel: String,
-                              downBudget: QuickPanelBudget? = nil, upBudget: QuickPanelBudget? = nil) -> some View {
-        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 14))
-                          : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-        return layout {
-            capacityTile(downLabel, bytes: download, budget: downBudget, upload: false)
-            capacityTile(upLabel, bytes: upload, budget: upBudget, upload: true)
-        }
-    }
-
-    private func capacityTile(_ title: String, bytes: UInt64,
-                              budget: QuickPanelBudget?, upload: Bool) -> some View {
-        let tint = upload ? palette.upload : palette.download
-        return HStack(alignment: .center, spacing: 14) {
-            ZStack {
-                Circle().strokeBorder(Color.secondary.opacity(0.14), lineWidth: 4)
-                if let budget {
-                    Circle().trim(from: 0, to: CGFloat(budget.fraction))
-                        .stroke(tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .padding(2)
-                }
-                Image(systemName: upload ? "arrow.up" : "arrow.down")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Image(systemName: context.ssid != nil ? "wifi" : "network")
                     .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(tint)
-            }
-            .frame(width: 58, height: 58)
-            .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(.subheadline).foregroundStyle(.secondary)
-                Text(gib(bytes)).font(.system(size: 30, weight: .semibold, design: .rounded))
-                    .monospacedDigit().minimumScaleFactor(0.65).lineLimit(1)
-                if let budget {
-                    Text("已用 " + gib(budget.used) + "／設定 " + gib(budget.limit))
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(String(format: "已用 %.0f%%", budget.fraction * 100))
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("本機已觀測用量").font(.caption).foregroundStyle(.secondary)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 36, height: 36)
+                    .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    let name = context.networkLabel ?? state.networkName
+                    Text(name).font(.title3.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .help(name)
+                    let summary = [context.ssid == context.networkLabel ? nil : context.ssid,
+                                   context.networkLabel != nil ? state.networkName : nil,
+                                   context.interfaceName].compactMap { $0 }.joined(separator: " · ")
+                    if !summary.isEmpty {
+                        Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(summary)
+                    }
                 }
+                Spacer(minLength: 4)
+                if let openNetwork { Button("網路詳情", action: openNetwork) }
+                Button(action: refresh) { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("重新整理").help("重新整理網路觀測")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .modifier(ControlCenterSurface())
-        .accessibilityElement(children: .combine)
+            Text(state.diagnostic).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }.accessibilityIdentifier("studio.network")
     }
 
-    private var activityCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("網路活動").font(.headline).accessibilityAddTraits(.isHeader)
-            if let point = state.throughput.last, state.speedText != "未量測" {
-                HStack(alignment: .top, spacing: 12) {
-                    DashboardMetric(label: "↓ 下載速率", value: context.rateUnit.format(point.downloadBytesPerSecond), tint: palette.download)
-                    DashboardMetric(label: "↑ 上傳速率", value: context.rateUnit.format(point.uploadBytesPerSecond), tint: palette.upload)
-                }
+    @ViewBuilder private func metrics(wide: Bool) -> some View {
+        if let down = state.download, let up = state.upload {
+            metricGrid(wide: wide, downloadLabel: "下載剩餘", uploadLabel: "上傳剩餘",
+                       down: down.remaining, up: up.remaining,
+                       total: Double(down.used) + Double(up.used), totalLabel: "今日已用合計",
+                       downBudget: down, upBudget: up)
+        } else if let down = context.externalDownload, let up = context.externalUpload {
+            metricGrid(wide: wide, downloadLabel: "今日下載", uploadLabel: "今日上傳",
+                       down: down, up: up, total: Double(down) + Double(up), totalLabel: "外部分類合計")
+        } else if let usage = context.aggregateUsage {
+            metricGrid(wide: wide, downloadLabel: "今日下載合計", uploadLabel: "今日上傳合計",
+                       down: usage.received, up: usage.sent, total: Double(usage.received) + Double(usage.sent),
+                       totalLabel: "全部網路合計")
+        } else {
+            metricGrid(wide: wide, downloadLabel: "下載用量", uploadLabel: "上傳用量",
+                       down: nil, up: nil, total: nil, totalLabel: "合計")
+        }
+    }
+
+    private func metricGrid(wide: Bool, downloadLabel: String, uploadLabel: String,
+                            down: UInt64?, up: UInt64?, total: Double?, totalLabel: String,
+                            downBudget: QuickPanelBudget? = nil, upBudget: QuickPanelBudget? = nil) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10), count: wide ? 4 : 2),
+                  alignment: .leading, spacing: 10) {
+            metric(downloadLabel, value: down.map { amount(Double($0)) } ?? "未確認", tint: palette.download, budget: downBudget)
+            metric(uploadLabel, value: up.map { amount(Double($0)) } ?? "未確認", tint: palette.upload, budget: upBudget)
+            metric(totalLabel, value: total.map(amount) ?? "未確認")
+            metric("最近延遲", value: latency)
+        }.accessibilityIdentifier("studio.metrics")
+    }
+
+    private func metric(_ title: String, value: String, tint: Color = .primary,
+                        budget: QuickPanelBudget? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 25, weight: .semibold, design: .rounded))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65).foregroundStyle(tint)
+                .help(value)
+            if let budget {
+                ProgressView(value: budget.fraction).tint(tint)
+                    .accessibilityLabel(title + "已用比例")
+                Text("已用 " + amount(Double(budget.used)) + "／" + amount(Double(budget.limit)))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             } else {
-                Text(state.speedText).font(.title3.monospacedDigit())
+                Text(title == "最近延遲" ? "最近有效觀測" : "本機觀測")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
+        }.frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+            .modifier(ControlCenterSurface())
+            .accessibilityElement(children: .combine)
+    }
+
+    private func activityCard(graphHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("即時網路活動").font(.headline).accessibilityAddTraits(.isHeader)
+            if let point = state.throughput.last, state.speedText != "未量測" {
+                HStack(spacing: 16) {
+                    Label(context.rateUnit.format(point.downloadBytesPerSecond), systemImage: "arrow.down")
+                        .foregroundStyle(palette.download).accessibilityLabel("下載速率 " + context.rateUnit.format(point.downloadBytesPerSecond))
+                    Label(context.rateUnit.format(point.uploadBytesPerSecond), systemImage: "arrow.up")
+                        .foregroundStyle(palette.upload).accessibilityLabel("上傳速率 " + context.rateUnit.format(point.uploadBytesPerSecond))
+                }.font(.title3.monospacedDigit())
+            } else { Text(state.speedText).font(.subheadline.monospacedDigit()) }
             if state.throughput.count >= 2 {
                 ControlCenterTrend(points: state.throughput, rateUnit: context.rateUnit,
-                                   upload: palette.upload, download: palette.download)
+                    upload: palette.upload, download: palette.download, graphHeight: graphHeight)
             } else {
-                Text("等待連續採樣，尚無可用趨勢")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(minHeight: 100, alignment: .center)
+                Text("等待連續採樣，尚無可用趨勢").font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: graphHeight)
             }
-        }
-        .modifier(ControlCenterSurface())
+        }.modifier(ControlCenterSurface()).accessibilityIdentifier("studio.activity")
+    }
+
+    private var connectionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("連線資訊").font(.headline)
+            LabeledContent("介面", value: context.interfaceName ?? "未確認")
+            LabeledContent("分類", value: state.networkName)
+            Text(context.latency).font(.caption).foregroundStyle(.secondary)
+            if let openNetwork { Button("查看路由與診斷", action: openNetwork).buttonStyle(.borderless) }
+        }.font(.subheadline).modifier(ControlCenterSurface())
+            .accessibilityIdentifier("studio.connection")
     }
 
     private var controlCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("快速控制").font(.headline).accessibilityAddTraits(.isHeader)
-            Toggle(isOn: Binding(get: { state.focusEnabled }, set: { _ in toggleFocus() })) {
-                Label("重要工作模式", systemImage: "moon")
-                    .fixedSize(horizontal: false, vertical: true)
-            }.toggleStyle(.switch)
-            Text("本次執行有效；暫停額外探測，保留流量監控。")
-                .font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("快速控制").font(.headline)
+            Toggle("重要工作模式", isOn: Binding(get: { state.focusEnabled }, set: { _ in toggleFocus() }))
+                .toggleStyle(.switch)
+            Text("暫停額外探測，保留流量監控。").font(.caption).foregroundStyle(.secondary)
             Divider()
-            Toggle(isOn: Binding(get: { state.alertsEnabled }, set: { _ in toggleAlerts() })) {
-                Label("本機用量提醒", systemImage: "bell")
-                    .fixedSize(horizontal: false, vertical: true)
-            }.toggleStyle(.switch)
-        }
-        .modifier(ControlCenterSurface())
+            Toggle("本機用量提醒", isOn: Binding(get: { state.alertsEnabled }, set: { _ in toggleAlerts() }))
+                .toggleStyle(.switch)
+        }.modifier(ControlCenterSurface()).accessibilityIdentifier("studio.controls")
     }
 }
 
 private struct ControlCenterSurface: ViewModifier {
     func body(content: Content) -> some View {
-        content.padding(16)
+        content.padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
             .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
     }
@@ -1239,6 +1220,7 @@ private struct ControlCenterTrend: View {
     let rateUnit: RateDisplayUnit
     let upload: Color
     let download: Color
+    var graphHeight: CGFloat = 132
 
     var body: some View {
         let peak = points.map { max($0.uploadBytesPerSecond, $0.downloadBytesPerSecond) }.max() ?? 0
@@ -1269,7 +1251,7 @@ private struct ControlCenterTrend: View {
                     context.fill(Path(CGRect(x: x, y: mid + 1, width: width, height: dh)), with: .color(download))
                 }
             }
-            .frame(height: 132)
+            .frame(height: graphHeight)
             .accessibilityHidden(true)
             HStack {
                 Text(String(format: "%.0f 秒前", span))

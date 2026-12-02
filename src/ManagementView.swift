@@ -36,6 +36,8 @@ final class ManagementModel: ObservableObject {
 struct ManagementView: View {
     @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     @State private var snapshotLogScale = true
+    @State private var networkWorkspacePage = 0
+    @State private var showProgramHistory = false
     @ObservedObject var model: ManagementModel
     let refresh: () -> Void
     let openProvider: () -> Void
@@ -117,10 +119,10 @@ struct ManagementView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(centerPage?.title ?? "網路管理").font(.system(size: 24, weight: .semibold))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(centerPage?.title ?? "網路管理").font(.system(size: 20, weight: .semibold))
                     Text("唯讀監控，不變更系統設定").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -135,12 +137,23 @@ struct ManagementView: View {
                 }.pickerStyle(.segmented)
             }
             if let snapshot = model.snapshot {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if activeTab == 0 {
-                            if let profiles {
-                                DashboardCard(title: "我的網路") { NetworkProfileEditor(model: profiles, showSaved: true) }
-                            }
+                if activeTab == 0 {
+                    Picker("網路工作區", selection: $networkWorkspacePage) {
+                        Text("我的網路").tag(0)
+                        Text("連線資訊").tag(1)
+                        Text("進階工具").tag(2)
+                    }.pickerStyle(.segmented)
+                    if networkWorkspacePage == 0 {
+                        if let profiles {
+                            StudioNetworkProfiles(model: profiles)
+                        } else {
+                            Text("尚無網路設定檔資料").foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                if networkWorkspacePage == 1 {
                             DashboardCard(title: "連線概況") {
                                 Label(snapshot.connectionStatus, systemImage: "network").font(.subheadline.weight(.medium))
                                 LabeledContent("路由", value: snapshot.routeStatus)
@@ -183,85 +196,20 @@ struct ManagementView: View {
                                 }
                                 Divider()
                             }
-                            DashboardCard(title: "進階連線觀測") { experimentalFlowPanel }
-                            DashboardCard(title: "連線預算") { connectionSessionPanel }
-                            Text("自動切換與分流尚未開放。").font(.caption).foregroundStyle(.secondary)
-                        } else if activeTab == 1 {
-                            Toggle("本次執行允許背景程序監控", isOn: Binding(
-                                get: { snapshot.processBackgroundEnabled }, set: setProcessBackground))
-                            Text(snapshot.processObservationStatus).font(.caption)
-                            Text("預設關閉；背景監控會增加本機探測成本。是否儲存歷史需另外同意。")
-                                .font(.caption2).foregroundStyle(.secondary)
-                            if centerPage != .ai {
-                                Picker("統計類型", selection: $processMode) {
-                                    Text("目前快照").tag(0)
-                                    Text("本次觀測用量").tag(1)
-                                    Text("本機歷史").tag(2)
-                                    if centerPage == nil { Text("AI 工具").tag(3) }
-                                }.pickerStyle(.segmented)
-                            }
-                            if activeProcessMode == 0 {
-                                Text(snapshot.processStatus).font(.caption).foregroundStyle(.secondary)
-                            } else if activeProcessMode == 1 {
-                                Text("僅累計獲准觀測期間可辨識的程序增量，不是完整今日用量。").font(.caption).foregroundStyle(.secondary)
-                            }
-                            if activeProcessMode == 0 || activeProcessMode == 1 {
-                                TextField(activeProcessMode == 0 ? "搜尋目前前 20 個程序" : "搜尋已觀測程序", text: $processQuery)
-                                    .textFieldStyle(.roundedBorder)
-                                Picker("排序", selection: $processOrder) {
-                                    Text("流量由大到小").tag(0)
-                                    Text("流量由小到大").tag(1)
-                                    Text("名稱").tag(2)
-                                }.pickerStyle(.segmented)
-                            }
-                            if activeProcessMode == 0 {
-                                if snapshot.processes.isEmpty {
-                                    Text("沒有可顯示的近期程序採樣").foregroundStyle(.secondary)
-                                } else if visibleProcesses(snapshot.processes).isEmpty {
-                                    Text("沒有符合搜尋的程序").foregroundStyle(.secondary)
+                                } else {
+                                    DashboardCard(title: "進階連線觀測") { experimentalFlowPanel }
+                                    DashboardCard(title: "連線預算") { connectionSessionPanel }
+                                    Text("自動切換與分流尚未開放。").font(.caption).foregroundStyle(.secondary)
                                 }
-                                let maximum = snapshot.processes.map(\.bytes).max() ?? 0
-                                DashboardCard(title: "程序快照排行") {
-                                    Text("程序累計快照，非今日用量；方向未分類。以下圖示與分類只是名稱提示，並非已驗證的 App 身分。")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    Picker("長條比例", selection: $snapshotLogScale) {
-                                        Text("對數（比較大小差異）").tag(true)
-                                        Text("線性（原始比例）").tag(false)
-                                    }.pickerStyle(.segmented)
-                                    if snapshotLogScale {
-                                        Text("長度依 log(1 + bytes) 正規化；數字仍顯示實際容量。").font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                    ForEach(visibleProcesses(snapshot.processes)) { item in
-                                        TrafficRankRow(name: item.name, total: item.bytes, download: nil, upload: nil, maximum: maximum,
-                                            logarithmic: snapshotLogScale, snapshot: true)
-                                        Divider()
-                                    }
-                                }
-                            } else if activeProcessMode == 3 {
-                                agentUsagePanel(snapshot)
-                                agentHistoryPanel
-                            } else if activeProcessMode == 2 {
-                                processHistoryPanel
-                            } else if let report = snapshot.sessionUsage {
-                                Text("有效配對採樣區間：\(report.measuredIntervals)").font(.caption)
-                                Text(String(format: "至少一個程序成功配對的區間合計 %.0f 秒；非所有程序的完整覆蓋", report.matchedIntervalSeconds)).font(.caption2).foregroundStyle(.secondary)
-                                if snapshot.focusEnabled { Text("重要工作模式：累計暫停").font(.caption) }
-                                if report.capacityReached { Text("已達紀錄上限，部分增量未計入").font(.caption) }
-                                if report.rows.isEmpty { Text("尚無可歸屬的非零增量").foregroundStyle(.secondary) }
-                                let ordered = visibleProcesses(report.rows.map { ProcessSampleRow(name: $0.name, bytes: $0.total) })
-                                let indexed = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.name, $0) })
-                                let maximum = report.rows.map(\.total).max() ?? 0
-                                DashboardCard(title: "本次觀測流量排行") {
-                                    ForEach(ordered) { item in
-                                        if let row = indexed[item.name] {
-                                            TrafficRankRow(name: row.name, total: row.total, download: row.received, upload: row.sent, maximum: maximum)
-                                        }
-                                    }
-                                }
-                            } else {
-                                Text("尚無工作階段資料").foregroundStyle(.secondary)
-                            }
-                        } else if activeTab == 2 {
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                } else if activeTab == 1 {
+                    programWorkspace(snapshot)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if activeTab == 2 {
                             DashboardCard(title: "連線品質") {
                                 Text(snapshot.echoStatus).font(.subheadline)
                                 Text(snapshot.dnsStatus).font(.subheadline)
@@ -286,15 +234,95 @@ struct ManagementView: View {
                             Text("正在讀取自動化狀態").foregroundStyle(.secondary)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             } else {
                 Text("正在讀取本機資料").foregroundStyle(.secondary)
                 Spacer()
             }
         }
-        .padding(DashboardStyle.inset)
+        .padding(16)
         .frame(minWidth: 0, minHeight: 0)
+    }
+
+    private func programWorkspace(_ snapshot: ManagementSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("本次執行允許背景程序監控", isOn: Binding(
+                get: { snapshot.processBackgroundEnabled }, set: setProcessBackground))
+            Text(snapshot.processObservationStatus).font(.caption)
+            Text("預設關閉；背景監控增加本機探測成本，儲存歷史須另外同意。")
+                .font(.caption2).foregroundStyle(.secondary)
+            if centerPage != .ai {
+                Picker("統計類型", selection: $processMode) {
+                    Text("目前快照").tag(0)
+                    Text("本次觀測用量").tag(1)
+                    Text("本機歷史").tag(2)
+                    if centerPage == nil { Text("AI 工具").tag(3) }
+                }.pickerStyle(.segmented)
+            }
+            if activeProcessMode != 2 {
+                HStack {
+                    TextField("搜尋程序", text: $processQuery).textFieldStyle(.roundedBorder)
+                    Picker("排序", selection: $processOrder) {
+                        Text("流量由大到小").tag(0)
+                        Text("流量由小到大").tag(1)
+                        Text("名稱").tag(2)
+                    }.labelsHidden().frame(maxWidth: 160)
+                }
+            }
+            if activeProcessMode == 0 {
+                Text(snapshot.processStatus).font(.caption).foregroundStyle(.secondary)
+                Text("程序累計快照，非今日用量；方向未分類。圖示為名稱提示，非驗證身分。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("詳細資訊長條比例", selection: $snapshotLogScale) {
+                    Text("對數").tag(true)
+                    Text("線性").tag(false)
+                }.pickerStyle(.segmented)
+                StudioProcessTable(rows: visibleProcesses(snapshot.processes).map {
+                    StudioProcessEntry(name: $0.name, total: $0.bytes)
+                }, maximum: snapshot.processes.map(\.bytes).max() ?? 0, snapshot: true, logarithmic: snapshotLogScale)
+            } else if activeProcessMode == 1 {
+                Text("僅累計獲准觀測期間可辨識的程序增量，不是完整今日用量。").font(.caption).foregroundStyle(.secondary)
+                if let report = snapshot.sessionUsage {
+                    Text("有效配對區間：\(report.measuredIntervals) · " +
+                        String(format: "至少一個程序配對 %.0f 秒；非完整覆蓋", report.matchedIntervalSeconds))
+                        .font(.caption)
+                    if snapshot.focusEnabled { Text("重要工作模式：累計暫停").font(.caption) }
+                    if report.capacityReached { Text("已達紀錄上限，部分增量未計入").font(.caption) }
+                    let ordered = visibleProcesses(report.rows.map { ProcessSampleRow(name: $0.name, bytes: $0.total) })
+                    let indexed = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.name, $0) })
+                    StudioProcessTable(rows: ordered.compactMap { item in
+                        indexed[item.name].map { StudioProcessEntry(name: $0.name, total: $0.total, download: $0.received, upload: $0.sent) }
+                    }, maximum: report.rows.map(\.total).max() ?? 0)
+                } else { Text("尚無工作階段資料").foregroundStyle(.secondary); Spacer() }
+            } else if activeProcessMode == 3 {
+                Text("依程序階層及執行檔名稱辨識可能的 AI 工作負載；非簽章驗證，與程序用量重疊，不應相加。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if snapshot.focusEnabled { Text("重要工作模式：暫停額外觀測").font(.caption) }
+                Button("AI 歷史與保存設定…") { showProgramHistory = true }
+                    .sheet(isPresented: $showProgramHistory) {
+                        VStack {
+                            HStack { Text("AI 歷史與保存設定").font(.headline); Spacer(); Button("完成") { showProgramHistory = false } }
+                            ScrollView { agentHistoryPanel }
+                        }.padding(16).frame(minWidth: 440, idealWidth: 560, minHeight: 300, idealHeight: 460)
+                    }
+                if let report = snapshot.agentUsage {
+                    Text("有效配對區間：\(report.measuredIntervals) · " + String(format: "AI 程序配對 %.0f 秒", report.matchedIntervalSeconds)).font(.caption)
+                    if report.capacityReached { Text("部分增量未計入").font(.caption) }
+                    let ordered = visibleProcesses(report.rows.map { ProcessSampleRow(name: $0.name, bytes: $0.total) })
+                    let indexed = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.name, $0) })
+                    StudioProcessTable(rows: ordered.compactMap { item in
+                        indexed[item.name].map { StudioProcessEntry(name: $0.name, total: $0.total, download: $0.received, upload: $0.sent) }
+                    }, maximum: report.rows.map(\.total).max() ?? 0)
+                    Text("不保存 AI 歸屬、階層或路徑；不含脫離階層的服務、遠端工作或未觀測流量。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else { Text("尚無觀測資料").foregroundStyle(.secondary); Spacer() }
+            } else {
+                ScrollView { processHistoryPanel }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var processHistoryPanel: some View {
@@ -982,7 +1010,7 @@ struct ManagementCenter: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.vertical, 7)
                 .background(.bar)
                 if section.pages.count > 1 {
                     HStack {
@@ -999,7 +1027,7 @@ struct ManagementCenter: View {
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 5)
                     .background(.bar)
                 }
                 Divider()
@@ -1028,5 +1056,230 @@ struct ManagementCenter: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+
+// Compact, selectable rows. All values are existing observation values; the
+// inspector never infers a directional split or a signed application identity.
+struct StudioProcessEntry: Identifiable {
+    var id: String { name }
+    let name: String
+    let total: UInt64
+    var download: UInt64? = nil
+    var upload: UInt64? = nil
+}
+
+struct StudioProcessTable: View {
+    @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
+    let rows: [StudioProcessEntry]
+    let maximum: UInt64
+    var snapshot = false
+    var logarithmic = false
+    @State private var selected: String?
+    @State private var showInspector = false
+
+    private var selectedRow: StudioProcessEntry? { rows.first(where: { $0.id == selected }) }
+    private func value(_ amount: UInt64?) -> String { amount.map(TrafficRankRow.formattedAmount) ?? "—" }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let wide = StudioLayout.showsInspector(width: geometry.size.width)
+            HStack(spacing: 10) {
+                VStack(spacing: 0) {
+                    header(directional: !snapshot && geometry.size.width >= 620 && (!wide || geometry.size.width >= 1040))
+                    Divider()
+                    if rows.isEmpty {
+                        Text("尚無符合條件的觀測資料").font(.caption).foregroundStyle(.secondary).padding(14)
+                    }
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(rows) { row in
+                                Button {
+                                    selected = row.id
+                                    if !wide { showInspector = true }
+                                } label: {
+                                    rowView(row, directional: !snapshot && geometry.size.width >= 620 && (!wide || geometry.size.width >= 1040))
+                                        .padding(.horizontal, 8).padding(.vertical, 7)
+                                        .background(selected == row.id ? Color.accentColor.opacity(0.11) : Color.clear)
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                    .accessibilityValue(selected == row.id ? "已選取" : "")
+                                Divider()
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
+                if wide {
+                    Divider()
+                    ScrollView { inspector }.frame(width: 236)
+                }
+            }
+            .sheet(isPresented: $showInspector) {
+                VStack(alignment: .leading) {
+                    HStack { Text("程序詳細資訊").font(.headline); Spacer(); Button("完成") { showInspector = false } }
+                    ScrollView { inspector }
+                }.padding(16).frame(minWidth: 360, idealWidth: 440, minHeight: 240, idealHeight: 340)
+            }
+        }.frame(minHeight: 80)
+    }
+
+    private func header(directional: Bool) -> some View {
+        HStack {
+            Text("程序").frame(maxWidth: .infinity, alignment: .leading)
+            if directional {
+                Text("下載").frame(width: 96, alignment: .trailing)
+                Text("上傳").frame(width: 96, alignment: .trailing)
+            }
+            Text("合計").frame(width: 104, alignment: .trailing)
+        }.font(.caption).foregroundStyle(.secondary).padding(8)
+    }
+
+    private func rowView(_ row: StudioProcessEntry, directional: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: TrafficRankRow.identityHint(for: row.name).symbol)
+                .frame(width: 22).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(row.name).lineLimit(1).truncationMode(.middle).help(row.name)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if directional {
+                Text(value(row.download)).foregroundStyle(palette.download).frame(width: 96, alignment: .trailing)
+                Text(value(row.upload)).foregroundStyle(palette.upload).frame(width: 96, alignment: .trailing)
+            }
+            Text(value(row.total)).frame(width: 104, alignment: .trailing)
+        }.font(.subheadline.monospacedDigit())
+    }
+
+    private var inspector: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("詳細資訊").font(.headline)
+            if let row = selectedRow {
+                TrafficRankRow(name: row.name, total: row.total, download: row.download, upload: row.upload,
+                               maximum: maximum, logarithmic: logarithmic, snapshot: snapshot)
+                Text(snapshot ? "累計快照；方向未分類，不代表今日用量。" : "本次已觀測增量；不代表完整今日用量。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if snapshot && logarithmic {
+                    Text("長條依 log(1 + bytes) 正規化，數值不變。").font(.caption2).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("選擇一個程序以查看用途及流量。").font(.caption).foregroundStyle(.secondary)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+    }
+}
+
+/// A separate network workspace keeps the existing current-connection
+/// editor intact, while selecting saved metadata only edits that profile.
+struct StudioNetworkProfiles: View {
+    @ObservedObject var model: NetworkProfilesModel
+    @State private var selectedID: String? = nil
+    @State private var original: SavedNetworkProfile?
+    @State private var name = ""
+    @State private var category = NetworkScope.unknown
+    @State private var issue: String?
+    @State private var confirmForget = false
+
+    private func scopeLabel(_ scope: NetworkScope) -> String {
+        switch scope {
+        case .dorm: return "宿網（本機估計）"
+        case .campusWifi: return "校園 Wi-Fi（本機估計）"
+        case .external: return "外部網路"
+        case .unknown: return "自動辨識／不指定"
+        }
+    }
+
+    private func select(_ profile: SavedNetworkProfile?) {
+        selectedID = profile?.id
+        original = profile
+        name = profile?.alias ?? ""
+        category = profile?.category ?? .unknown
+        issue = nil
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            if geometry.size.width >= 700 {
+                HStack(alignment: .top, spacing: 12) {
+                    list.frame(width: min(300, geometry.size.width * 0.34))
+                    Divider()
+                    ScrollView { detail }.frame(maxWidth: .infinity)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    list.frame(height: min(165, max(84, geometry.size.height * 0.35)))
+                    Divider()
+                    ScrollView { detail }
+                }
+            }
+        }
+        .confirmationDialog("忘記此網路設定檔？", isPresented: $confirmForget) {
+            Button("忘記", role: .destructive) {
+                guard let original, model.saved.contains(original) else { issue = "設定檔已變更，請重新選擇。"; return }
+                if model.forget(original.id) { select(nil) } else { issue = "無法移除設定檔。" }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { Text("只移除名稱及分類提示，不刪除流量紀錄。") }
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("網路清單").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    Button { select(nil) } label: {
+                        entry(title: model.alias ?? model.ssid ?? "目前連線",
+                              detail: "目前連線 · " + scopeLabel(model.scope), selected: selectedID == nil)
+                    }.buttonStyle(.plain)
+                    ForEach(model.saved) { profile in
+                        Button { select(profile) } label: {
+                            entry(title: profile.alias, detail: profile.ssid + " · " + scopeLabel(profile.category),
+                                  selected: selectedID == profile.id)
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+        }.frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func entry(title: String, detail: String, selected: Bool) -> some View {
+        HStack {
+            Image(systemName: "wifi").foregroundStyle(.secondary).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).lineLimit(1).truncationMode(.middle).help(title)
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }.padding(8).background(selected ? Color.accentColor.opacity(0.12) : Color.clear,
+                                 in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle()).accessibilityValue(selected ? "已選取" : "")
+    }
+
+    private var detail: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let original {
+                Text("網路設定檔").font(.headline)
+                LabeledContent("Wi-Fi 名稱", value: original.ssid)
+                TextField("自訂名稱", text: $name).textFieldStyle(.roundedBorder)
+                Picker("分類提示", selection: $category) {
+                    ForEach(NetworkScope.allCases, id: \.self) { Text(scopeLabel($0)).tag($0) }
+                }
+                HStack {
+                    Button("忘記", role: .destructive) { confirmForget = true }
+                    Spacer()
+                    Button("取消") { select(original) }
+                    Button("完成") {
+                        if model.editSaved(original, name, category) {
+                            select(model.saved.first(where: { $0.id == original.id }))
+                        } else { issue = "設定檔已變更或無法儲存，請重新選擇。" }
+                    }.disabled(!SavedNetworkProfile.validName(name.trimmingCharacters(in: .whitespacesAndNewlines)))
+                }
+                Text("只修改名稱與分類提示，不自動套用本次連線分類。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("目前連線").font(.headline)
+                NetworkProfileEditor(model: model)
+            }
+            if let issue { Text(issue).font(.caption).foregroundStyle(.secondary) }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
     }
 }
