@@ -895,12 +895,18 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
 
     }
 
+    private var lastObservedPathKey: String?
+
     private func startPathObservation() {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] _ in
+        monitor.pathUpdateHandler = { [weak self] path in
+            let ifaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.joined(separator: ",")
+            let pathKey = "\(path.status)|\(ifaces)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.wiredEthernet))|\(path.usesInterfaceType(.cellular))"
             DispatchQueue.main.async {
                 guard let self else { return }
+                if self.lastObservedPathKey == pathKey { return }
+                self.lastObservedPathKey = pathKey
                 self.routeEventToken = UUID()
                 self.interfaceMetadataCache.invalidate()
                 self.clearManualScope()
