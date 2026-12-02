@@ -2,6 +2,7 @@
 import NetGuardCore
 #endif
 import SwiftUI
+import AppKit
 import Foundation
 
 final class QuickPanelModel: ObservableObject {
@@ -344,5 +345,92 @@ struct LiveThroughputChart: View {
             .font(.caption2).foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+
+/// Native menu-bar presentation. Input is the existing bounded, fresh window;
+/// bins contain observed peaks only. Empty bins are not zero measurements.
+struct MenuBarDashboard: Equatable {
+    let upload: String
+    let download: String
+    let description: String
+    let points: [ThroughputPoint]
+    let warning: Bool
+
+    private static let binCount = 16
+
+    var bins: [(upload: Double?, download: Double?)] {
+        var result = Array(repeating: (upload: Optional<Double>.none, download: Optional<Double>.none),
+                           count: Self.binCount)
+        guard points.count >= 2, let end = points.last?.uptime else { return result }
+        for point in points {
+            let age = end - point.uptime
+            guard age.isFinite, age >= 0, age <= 60,
+                  point.uploadBytesPerSecond.isFinite, point.downloadBytesPerSecond.isFinite,
+                  point.uploadBytesPerSecond >= 0, point.downloadBytesPerSecond >= 0 else { continue }
+            let index = max(0, min(Self.binCount - 1, Self.binCount - 1 - Int(age / 60 * Double(Self.binCount))))
+            result[index].upload = max(result[index].upload ?? 0, point.uploadBytesPerSecond)
+            result[index].download = max(result[index].download ?? 0, point.downloadBytesPerSecond)
+        }
+        return result
+    }
+
+    var accessibilityDescription: String {
+        description + "；" + upload + "；" + download +
+            (points.count >= 2 ? "；最近最多 60 秒實測速率趨勢，上方上傳、下方下載" : "；即時趨勢未量測")
+    }
+
+    func image(appearance: NSAppearance) -> NSImage {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        let top = (warning ? "! " : "") + upload
+        let bottom = download
+        let fontAttributes: [NSAttributedString.Key: Any] = [.font: font]
+        let textWidth = max((top as NSString).size(withAttributes: fontAttributes).width,
+                            (bottom as NSString).size(withAttributes: fontAttributes).width)
+        let size = NSSize(width: max(126, 48 + ceil(textWidth) + 3), height: 22)
+        let samples = bins
+        let maximum = samples.reduce(0.0) { max($0, max($1.upload ?? 0, $1.download ?? 0)) }
+        let scale = max(1, maximum)
+        let image = NSImage(size: size, flipped: false) { _ in
+            appearance.performAsCurrentDrawingAppearance {
+                NSColor.labelColor.withAlphaComponent(0.30).setFill()
+                NSBezierPath.fill(NSRect(x: 1, y: 10.75, width: 43, height: 0.5))
+                if samples.allSatisfy({ $0.upload == nil && $0.download == nil }) {
+                    let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
+                    ("—" as NSString).draw(at: NSPoint(x: 17, y: 5), withAttributes: attrs)
+                } else {
+                    for (index, bin) in samples.enumerated() {
+                        let x = 1 + CGFloat(index) * 2.7
+                        if let rate = bin.upload {
+                            let height = CGFloat(rate / scale) * 9
+                            NSColor.systemPurple.setFill()
+                            if rate == 0 {
+                                NSBezierPath.fill(NSRect(x: x, y: 11.5, width: 2, height: 0.5))
+                            } else {
+                                NSBezierPath.fill(NSRect(x: x, y: 11.5, width: 2, height: height))
+                            }
+                        }
+                        if let rate = bin.download {
+                            let height = CGFloat(rate / scale) * 9
+                            NSColor.systemBlue.setFill()
+                            if rate == 0 {
+                                NSBezierPath.fill(NSRect(x: x, y: 10, width: 2, height: 0.5))
+                            } else {
+                                NSBezierPath.fill(NSRect(x: x, y: 10.5 - height, width: 2, height: height))
+                            }
+                        }
+                    }
+                }
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: font, .foregroundColor: NSColor.labelColor
+                ]
+                (top as NSString).draw(at: NSPoint(x: 48, y: 11), withAttributes: attributes)
+                (bottom as NSString).draw(at: NSPoint(x: 48, y: 0), withAttributes: attributes)
+            }
+            return true
+        }
+        image.isTemplate = false
+        return image
     }
 }

@@ -311,7 +311,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     var statusItem: NSStatusItem!
     var popover: NSPopover!
     var webView: WKWebView!
-    var nativePanelEnabled = false
+    var nativePanelEnabled = true
     let quickPanelModel = QuickPanelModel()
     var historyWindowController: NSWindowController?
     var settingsWindowController: NSWindowController?
@@ -555,6 +555,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         guard let observation = providerObservation else { return "校方資料尚未確認" }
         return observation.displayStatus(for: getTodayString(), now: Date())
     }
+    private var lastMenuBarDashboard: MenuBarDashboard?
+    private var lastMenuBarAppearance: NSAppearance.Name?
     var displayMode: Int = 0
     var rateDisplayUnit = RateDisplayUnit.binaryBytes
     var personalBudget: PersonalDailyBudget?
@@ -3035,7 +3037,32 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
     func updateStatusBar() {
         guard let button = statusItem.button else { return }
         func setTitle(_ title: String) {
+            if button.image != nil { button.image = nil }
+            button.imagePosition = .noImage
             if button.title != title { button.title = title }
+            if button.toolTip != title { button.toolTip = title }
+            button.setAccessibilityLabel(title)
+            lastMenuBarDashboard = nil
+            lastMenuBarAppearance = nil
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let rateFresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
+        let measured = isConnected && activeSpeedMeasured && rateFresh && !clockHeld && workflowPowerGuard.allowsSampling
+        let points = measured && displayMode == 0 ? throughputWindow.recent(at: now) : []
+        let rateText = measured ? "↓ " + formatSpeed(currentDownSpeed) + " ↑ " + formatSpeed(currentUpSpeed) : "即時網速未量測"
+        func showDashboard(upload: String, download: String, description: String, warning: Bool = false) {
+            let presentation = MenuBarDashboard(upload: upload, download: download,
+                description: description, points: points, warning: warning)
+            let appearance = button.effectiveAppearance
+            if lastMenuBarDashboard != presentation || lastMenuBarAppearance != appearance.name || button.image == nil {
+                button.title = ""
+                button.imagePosition = .imageOnly
+                button.image = presentation.image(appearance: appearance)
+                button.toolTip = presentation.accessibilityDescription
+                button.setAccessibilityLabel(presentation.accessibilityDescription)
+                lastMenuBarDashboard = presentation
+                lastMenuBarAppearance = appearance.name
+            }
         }
         
         if clockHeld {
@@ -3053,7 +3080,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         }
         if isQuotaRestricted {
             guard localQuotaAssessment() != nil else {
-                setTitle("配額未確認")
+                if displayMode == 0 {
+                    showDashboard(upload: "↑ 剩 —", download: "↓ 剩 —", description: "本機配額未確認")
+                } else { setTitle("配額未確認") }
                 return
             }
             let (totalUsed, dlUsed, ulUsed) = getEffectiveUsedBytes()
@@ -3083,11 +3112,17 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             
             switch displayMode {
             case 0:
-                setTitle(String(format: "%@ %.2f GiB", statusIcon, displayGB))
+                let warning = maxUsagePct >= 75.0 || bottleneckRemGB <= warningThreshold
+                let highRisk = maxUsagePct >= 90.0 || bottleneckRemGB <= dangerThreshold
+                showDashboard(upload: String(format: "↑ 剩 %.2f GiB", remUlGB),
+                    download: String(format: "↓ 剩 %.2f GiB", remDlGB),
+                    description: highRisk ? "本機估計：高用量，非校方確認餘額" :
+                        (warning ? "本機估計：接近額度，非校方確認餘額" : "本機估計剩餘，非校方確認餘額"),
+                    warning: warning)
             case 1:
                 setTitle(String(format: "%@ 剩 %.2f GiB", statusIcon, displayGB))
             case 2:
-                setTitle(String(format: "%@ ↓%@ ↑%@", statusIcon, formatSpeed(currentDownSpeed), formatSpeed(currentUpSpeed)))
+                setTitle(rateText)
             case 3:
                 setTitle(String(format: "%@ %.2f GiB", dotIcon, displayGB))
             case 4:
@@ -3097,8 +3132,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             }
         } else {
             // 非宿網 / 外部網路模式 (無配額限制，暢連無負擔)
-            guard hasLocalScopeEvidence(.external) else {
-                setTitle("流量未確認")
+            guard hasLocalScopeEvidence(.external),
+                  displayMode != 0 || sampledScopes[activeInterface] == .external else {
+                if displayMode == 0 {
+                    showDashboard(upload: "↑ —", download: "↓ —", description: "網路歸屬或本機用量未確認")
+                } else { setTitle("流量未確認") }
                 return
             }
             let extTotalBytes = extTodayInBytes + extTodayOutBytes
@@ -3107,11 +3145,13 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
             
             switch displayMode {
             case 0:
-                setTitle(String(format: "%@ %@", statusIcon, extTotalStr))
+                showDashboard(upload: "↑ 用 " + formatBytes(extTodayOutBytes),
+                    download: "↓ 用 " + formatBytes(extTodayInBytes),
+                    description: "今日外部網路分類累計，本機觀測；實際配額未確認")
             case 1:
                 setTitle(String(format: "%@ 已用 %@", statusIcon, extTotalStr))
             case 2:
-                setTitle(String(format: "%@ ↓%@ ↑%@", statusIcon, formatSpeed(currentDownSpeed), formatSpeed(currentUpSpeed)))
+                setTitle(rateText)
             case 3:
                 setTitle(String(format: "🟢 %@", extTotalStr))
             case 4:
@@ -3309,7 +3349,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate 
         menu.addItem(panicItem)
         
         let modeMenu = NSMenu()
-        let m0 = NSMenuItem(title: "精簡容量 (預設，固定寬度無跳動)", action: #selector(setMode0), keyEquivalent: "")
+        let m0 = NSMenuItem(title: "雙向流量圖＋容量（預設）", action: #selector(setMode0), keyEquivalent: "")
         m0.target = self; m0.state = (displayMode == 0) ? .on : .off
         modeMenu.addItem(m0)
         

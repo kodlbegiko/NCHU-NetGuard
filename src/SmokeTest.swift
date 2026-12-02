@@ -44,6 +44,30 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         button.title = "NetGuard Smoke"
         status = item
 
+        // Fixture-only menu-bar rendering. No production delegate or counters.
+        var chartWindow = ThroughputWindow()
+        chartWindow.ingest(identity: "fixture", uptime: 1, download: 128, upload: 32)
+        chartWindow.ingest(identity: "fixture", uptime: 2, download: 0, upload: 0)
+        let measuredDashboard = MenuBarDashboard(upload: "↑ 剩 3.58 GiB", download: "↓ 剩 5.82 GiB",
+            description: "Fixture", points: chartWindow.recent(at: 2), warning: false)
+        let unknownDashboard = MenuBarDashboard(upload: "↑ —", download: "↓ —",
+            description: "Fixture unknown", points: [], warning: false)
+        let zeroBins = measuredDashboard.bins
+        guard zeroBins.count == 16, zeroBins.contains(where: { $0.download == nil }),
+              zeroBins.contains(where: { $0.download == 128 && $0.upload == 32 }),
+              unknownDashboard.bins.allSatisfy({ $0.upload == nil && $0.download == nil }) else {
+            fail("menu-bar observation bins")
+        }
+        for name: NSAppearance.Name in [.aqua, .darkAqua] {
+            guard let appearance = NSAppearance(named: name) else { fail("menu-bar appearance") }
+            for dashboard in [measuredDashboard, unknownDashboard] {
+                let image = dashboard.image(appearance: appearance)
+                guard image.size.height == 22, image.size.width >= 126,
+                      image.tiffRepresentation != nil else { fail("menu-bar rendering") }
+            }
+        }
+        button.image = measuredDashboard.image(appearance: button.effectiveAppearance)
+
         let quick = QuickPanelModel()
         host(QuickPanel(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
             openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}),
