@@ -310,7 +310,7 @@ private final class QAHealthReporter {
 }
 
 // MARK: - 主應用程式
-class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, CLLocationManagerDelegate {
+class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, CLLocationManagerDelegate, CWEventDelegate {
     let networkProfiles = NetworkProfilesModel()
     private var wifiLocationManager: CLLocationManager?
     private let wifiNameQueue = DispatchQueue(label: "NetGuard.wifi-name", qos: .utility)
@@ -324,6 +324,30 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private var profileCandidate: ManualScopeSelection?
     private var profileReadInterface: String?
     private var profileRestoreInvalid = false
+    private let profileLedgerDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/NCHU-NetGuard/profile-traffic", isDirectory: true)
+    private var profileLedger: ProfileTrafficLedger?
+    private var profileAttribution = ProfileTrafficAttribution()
+    private var observesWiFiChanges = false
+
+    private struct WiFiAssociation: Equatable {
+        let ssid: String?
+        let id: String?
+
+        init(interface: String) {
+            let wifi = CWWiFiClient.shared().interface(withName: interface)
+            let name = wifi?.ssid().flatMap { SavedNetworkProfile.validName($0) ? $0 : nil }
+            ssid = name
+            if let name, let bssid = wifi?.bssid()?.lowercased(),
+               bssid.range(of: "^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", options: .regularExpression) != nil,
+               bssid != "00:00:00:00:00:00", bssid != "ff:ff:ff:ff:ff:ff" {
+                id = SHA256.hash(data: Data((name + "\u{0}" + bssid).utf8))
+                    .map { String(format: "%02x", $0) }.joined()
+            } else {
+                id = nil
+            }
+        }
+    }
 
     private func configureNetworkProfiles() {
         let defaults = UserDefaults.standard
@@ -340,7 +364,16 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         networkProfiles.editSaved = { [weak self] profile, name, scope in
             self?.editSavedNetworkProfile(profile, name: name, scope: scope) ?? false
         }
+        networkProfiles.linkAssociation = { [weak self] token, profileID in
+            self?.linkNetworkAssociation(token: token, profileID: profileID) ?? false
+        }
         networkProfiles.forget = { [weak self] id in self?.forgetNetworkProfile(id) ?? false }
+        networkProfiles.saveBudget = { [weak self] id, budget in self?.saveProfileBudget(id, budget: budget) ?? false }
+        networkProfiles.readHistory = { [weak self] id, month in
+            guard let self else { return nil }
+            return try ProfileTrafficLedger(directory: self.profileLedgerDirectory, month: month).reading(profileID: id)
+        }
+        openProfileLedger()
         if networkProfiles.enabled {
             let manager = CLLocationManager()
             wifiLocationManager = manager
@@ -350,6 +383,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     }
 
     private func invalidateNetworkProfileContext() {
+        profileAttribution.reset()
         wifiReadToken = UUID()
         wifiReadBusy = false
         wifiReadUptime = nil
@@ -376,6 +410,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         else {
             wifiLocationManager?.delegate = nil
             wifiLocationManager = nil
+            stopWiFiChangeObservation()
             networkProfiles.message = "Wi-Fi 名稱辨識已關閉；可手動命名本次連線"
         }
         syncNetworkProfileContext()
@@ -393,7 +428,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         guard let manager = wifiLocationManager else { return }
         switch manager.authorizationStatus {
         case .notDetermined: manager.requestWhenInUseAuthorization()
-        case .authorizedAlways: refreshWiFiName(force: true)
+        case .authorizedAlways:
+            startWiFiChangeObservation()
+            refreshWiFiName(force: true)
         default: networkProfiles.message = "請在系統設定 → 隱私權與安全性 → 定位服務授權 NetGuard"
         }
     }
@@ -402,8 +439,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         guard networkProfiles.enabled else { return }
         switch manager.authorizationStatus {
         case .authorizedAlways:
+            startWiFiChangeObservation()
             refreshWiFiName(force: true)
         default:
+            stopWiFiChangeObservation()
             invalidateNetworkProfileContext()
             networkProfiles.message = "Wi-Fi 名稱尚未授權；流量監控不受影響"
             syncNetworkProfileContext()
@@ -411,11 +450,60 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
     }
 
+    private func startWiFiChangeObservation() {
+        guard !observesWiFiChanges else { return }
+        let wifi = CWWiFiClient.shared()
+        wifi.delegate = self
+        do {
+            try wifi.startMonitoringEvent(with: .bssidDidChange)
+            try wifi.startMonitoringEvent(with: .linkDidChange)
+            observesWiFiChanges = true
+        } catch {
+            stopWiFiChangeObservation()
+        }
+    }
+
+    private func stopWiFiChangeObservation() {
+        let wifi = CWWiFiClient.shared()
+        guard wifi.delegate === self else { return }
+        try? wifi.stopMonitoringAllEvents()
+        wifi.delegate = nil
+        observesWiFiChanges = false
+    }
+
+    func bssidDidChangeForWiFiInterface(withName name: String) {
+        wifiAssociationDidChange(interface: name)
+    }
+
+    func linkDidChangeForWiFiInterface(withName name: String) {
+        wifiAssociationDidChange(interface: name)
+    }
+
+    private func wifiAssociationDidChange(interface: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.networkProfiles.enabled, interface == self.activeInterface else { return }
+            self.invalidateNetworkProfileContext()
+        }
+    }
+
+    private func applyWiFiAssociation(_ association: WiFiAssociation?, interface: String) {
+        if networkProfiles.ssid != association?.ssid || wifiEvidenceID != association?.id {
+            profileSession = nil
+            profileSessionAlias = nil
+            profileSessionFingerprint = nil
+            networkProfiles.contextID = UUID()
+        }
+        if networkProfiles.ssid != association?.ssid { networkProfiles.ssid = association?.ssid }
+        wifiEvidenceID = association?.id
+        profileReadInterface = interface
+    }
+
     private func refreshWiFiName(force: Bool = false) {
         guard networkProfiles.enabled, isConnected, workflowPowerGuard.allowsOptionalProbes,
               let manager = wifiLocationManager,
               manager.authorizationStatus == .authorizedAlways,
-              !wifiReadBusy, let candidate = manualScopeCandidate() else { return }
+              !wifiReadBusy, let candidate = manualScopeCandidate(),
+              networkProfiles.saved.isEmpty || !observedWiFiInterface else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if !force, let last = wifiReadUptime, now >= last, now - last < 15 { return }
         let interface = activeInterface
@@ -425,32 +513,14 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         wifiReadUptime = now
         wifiReadBusy = true
         wifiNameQueue.async { [weak self] in
-            let wifi = CWWiFiClient.shared().interface(withName: interface)
-            let ssid = wifi?.ssid().flatMap { SavedNetworkProfile.validName($0) ? $0 : nil }
-            let bssid = wifi?.bssid()?.lowercased()
-            // Exact association only; BSSID may be withheld by macOS. Never
-            // store raw BSSID, scan neighboring networks or infer a quota.
-            let digest: String?
-            if let ssid, let bssid,
-               bssid.range(of: "^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", options: .regularExpression) != nil,
-               bssid != "00:00:00:00:00:00", bssid != "ff:ff:ff:ff:ff:ff" {
-                digest = SHA256.hash(data: Data((ssid + "\u{0}" + bssid).utf8)).map { String(format: "%02x", $0) }.joined()
-            } else { digest = nil }
+            let association = WiFiAssociation(interface: interface)
             DispatchQueue.main.async {
                 guard let self, self.wifiReadToken == token else { return }
                 self.wifiReadBusy = false
                 guard self.networkProfiles.enabled, self.routeEventToken == route,
                       self.activeInterface == interface,
                       let current = self.manualScopeCandidate(), identity.matches(current) else { return }
-                if self.networkProfiles.ssid != ssid || self.wifiEvidenceID != digest {
-                    self.profileSession = nil
-                    self.profileSessionAlias = nil
-                    self.profileSessionFingerprint = nil
-                    self.networkProfiles.contextID = UUID()
-                }
-                self.networkProfiles.ssid = ssid
-                self.wifiEvidenceID = digest
-                self.profileReadInterface = interface
+                self.applyWiFiAssociation(association, interface: interface)
                 self.syncNetworkProfileContext()
                 self.updateStatusBar()
                 self.updateQuickPanel()
@@ -470,14 +540,14 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             invalidateNetworkProfileContext()
         }
         let scope = sampledScopes[activeInterface] ?? .unknown
-        let matched = profileReadInterface == activeInterface
+        let matched = canReadProfileAssociation && profileReadInterface == activeInterface
             ? SavedNetworkProfile.matching(networkProfiles.saved, id: wifiEvidenceID, ssid: networkProfiles.ssid) : nil
         let sessionAlias = candidate.flatMap { sample in
             profileSession?.matches(sample) == true && profileSessionFingerprint == wifiEvidenceID ? profileSessionAlias : nil
         }
         let alias = sessionAlias ?? matched?.alias
         let canEdit = candidate != nil
-        let canRemember = canEdit && networkProfiles.enabled && wifiEvidenceID != nil &&
+        let canRemember = canEdit && canReadProfileAssociation && wifiEvidenceID != nil &&
             networkProfiles.ssid != nil && profileReadInterface == activeInterface && !profileRestoreInvalid
         if networkProfiles.alias != alias { networkProfiles.alias = alias }
         if networkProfiles.scope != scope { networkProfiles.scope = scope }
@@ -489,8 +559,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         if profileRestoreInvalid { message = "已保存設定檔無法驗證；本次命名仍可用" }
         else if !canEdit { message = "等待有效連線採樣" }
         else if !networkProfiles.enabled { message = "Wi-Fi 名稱辨識關閉；可手動命名" }
-        else if let matched { message = "已辨識設定檔；建議分類： " + matched.category.rawValue + "（須自行確認）" }
+        else if matched != nil {
+            message = networkProfiles.ledgerUnavailable ? "已辨識設定檔；帳本無法更新" : "已辨識設定檔；流量將記入此網路帳本"
+        }
         else if networkProfiles.ssid != nil && !canRemember { message = "已讀取 Wi-Fi 名稱；基地台證據不足，僅本次命名" }
+        else if !networkProfiles.linkableProfiles.isEmpty { message = "Wi-Fi 名稱相同，基地台識別不同" }
         else if canRemember { message = "新 Wi-Fi，可儲存名稱與分類提示" }
         else { message = "Wi-Fi 名稱不可用；可手動命名，流量監控不受影響" }
         if networkProfiles.message != message { networkProfiles.message = message }
@@ -516,9 +589,13 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         if remember {
             guard networkProfiles.canRemember, let id = wifiEvidenceID, let ssid = networkProfiles.ssid else { return false }
             // A name-only edit must not overwrite a previously saved classification hint.
-            let savedScope = applyScope ? scope : networkProfiles.saved.first(where: { $0.id == id })?.category ?? scope
-            guard let profile = SavedNetworkProfile(id: id, ssid: ssid, alias: name, category: savedScope) else { return false }
-            var rows = networkProfiles.saved.filter { $0.id != id }
+            let prior = SavedNetworkProfile.matching(networkProfiles.saved, id: id, ssid: ssid)
+            let profileID = prior?.id ?? id
+            let savedScope = applyScope ? scope : prior?.category ?? scope
+            guard let profile = SavedNetworkProfile(id: profileID, ssid: ssid, alias: name, category: savedScope,
+                                                    monthlyBudgetGB: prior?.monthlyBudgetGB,
+                                                    additionalAssociationIDs: prior?.additionalAssociationIDs) else { return false }
+            var rows = networkProfiles.saved.filter { $0.id != profileID }
             guard rows.count < 100 else { return false }
             rows.append(profile)
             guard persistNetworkProfiles(rows) else { return false }
@@ -528,6 +605,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         profileSessionFingerprint = wifiEvidenceID
         if applyScope { setManualScope(scope == .unknown ? nil : scope) }
         syncNetworkProfileContext()
+        publishProfileUsage(id: networkProfiles.matchedProfileID)
         networkProfiles.contextID = UUID()
         updateStatusBar()
         updateQuickPanel()
@@ -535,14 +613,17 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     }
 
     private func editSavedNetworkProfile(_ original: SavedNetworkProfile, name: String, scope: NetworkScope) -> Bool {
-        guard let index = networkProfiles.saved.firstIndex(where: { $0.id == original.id }),
-              networkProfiles.saved[index] == original,
-              let replacement = SavedNetworkProfile(id: original.id, ssid: original.ssid,
-                  alias: name.trimmingCharacters(in: .whitespacesAndNewlines), category: scope) else { return false }
+        guard let index = networkProfiles.saved.firstIndex(where: { $0.id == original.id }) else { return false }
+        let current = networkProfiles.saved[index]
+        guard current.ssid == original.ssid, current.alias == original.alias, current.category == original.category,
+              let replacement = SavedNetworkProfile(id: current.id, ssid: current.ssid,
+                  alias: name.trimmingCharacters(in: .whitespacesAndNewlines), category: scope,
+                  monthlyBudgetGB: current.monthlyBudgetGB,
+                  additionalAssociationIDs: current.additionalAssociationIDs) else { return false }
         var rows = networkProfiles.saved
         rows[index] = replacement
         guard persistNetworkProfiles(rows) else { return false }
-        if wifiEvidenceID == original.id {
+        if networkProfiles.matchedProfileID == original.id {
             // Show the edited saved name, without changing the current accounting scope.
             profileSession = nil
             profileSessionAlias = nil
@@ -558,7 +639,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private func forgetNetworkProfile(_ id: String) -> Bool {
         guard networkProfiles.saved.contains(where: { $0.id == id }),
               persistNetworkProfiles(networkProfiles.saved.filter { $0.id != id }) else { return false }
-        if wifiEvidenceID == id {
+        if networkProfiles.matchedProfileID == id {
+            profileAttribution.reset()
             profileSession = nil
             profileSessionAlias = nil
             profileSessionFingerprint = nil
@@ -568,6 +650,110 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         updateStatusBar()
         updateQuickPanel()
         return true
+    }
+
+    private func linkNetworkAssociation(token: UUID, profileID: String) -> Bool {
+        guard token == networkProfiles.contextID, networkProfiles.canRemember,
+              let candidate = manualScopeCandidate(), profileCandidate?.matches(candidate) == true,
+              let live = profileAssociationAtSample(), let id = live.id, let ssid = live.ssid,
+              id == wifiEvidenceID, let displayedSSID = networkProfiles.ssid,
+              ssid.utf8.elementsEqual(displayedSSID.utf8),
+              let rows = SavedNetworkProfile.linking(networkProfiles.saved, associationID: id, ssid: ssid, to: profileID),
+              persistNetworkProfiles(rows) else { return false }
+        profileAttribution.reset()
+        profileSession = nil
+        profileSessionAlias = nil
+        profileSessionFingerprint = nil
+        syncNetworkProfileContext()
+        networkProfiles.contextID = UUID()
+        updateStatusBar()
+        updateQuickPanel()
+        return true
+    }
+
+    private func saveProfileBudget(_ id: String, budget: UInt64?) -> Bool {
+        guard let index = networkProfiles.saved.firstIndex(where: { $0.id == id }) else { return false }
+        let prior = networkProfiles.saved[index]
+        guard let replacement = SavedNetworkProfile(id: prior.id, ssid: prior.ssid, alias: prior.alias,
+                                                      category: prior.category, monthlyBudgetGB: budget,
+                                                      additionalAssociationIDs: prior.additionalAssociationIDs) else {
+            return false
+        }
+        var rows = networkProfiles.saved
+        rows[index] = replacement
+        return persistNetworkProfiles(rows)
+    }
+
+    private var canReadProfileAssociation: Bool {
+        networkProfiles.enabled && isConnected && wifiLocationManager?.authorizationStatus == .authorizedAlways
+    }
+
+    private func profileAssociationAtSample() -> WiFiAssociation? {
+        guard canReadProfileAssociation, !networkProfiles.saved.isEmpty,
+              observedWiFiInterface else { return nil }
+        return WiFiAssociation(interface: activeInterface)
+    }
+
+    private var observedWiFiInterface: Bool {
+        // CoreWLAN only vends an interface for Wi-Fi. The previous physical
+        // sample also establishes whether this is the currently observed link.
+        manualScopeCandidate()?.identity.hasPrefix((kSCNetworkInterfaceTypeIEEE80211 as String) + "|") == true
+    }
+
+    private func recordProfileTraffic(before: WiFiAssociation?, samples: [ScopedInterfaceSample],
+                                      deltas: [String: ScopedTrafficDelta]) {
+        let after = before == nil ? nil : profileAssociationAtSample()
+        let association = before == after ? after : nil
+        if before != nil {
+            if wifiReadBusy {
+                wifiReadToken = UUID()
+                wifiReadBusy = false
+            }
+            applyWiFiAssociation(association, interface: activeInterface)
+        }
+        let profile = SavedNetworkProfile.matching(networkProfiles.saved, id: association?.id, ssid: association?.ssid)
+        let sample = samples.first { $0.counters.interfaceID == activeInterface }
+        let delta = profileAttribution.ingest(profileID: profile?.id, associationID: association?.id,
+                                              sample: sample, delta: deltas[activeInterface])
+        guard let profile, let delta, profileLedger != nil else { return }
+        do {
+            try profileLedger?.add(profileID: profile.id, day: currentDateString, received: delta.received, sent: delta.sent)
+            publishProfileUsage(id: profile.id)
+        } catch {
+            blockProfileLedger()
+        }
+    }
+
+    private func publishProfileUsage(id: String?) {
+        guard let id, let reading = profileLedger?.reading(profileID: id),
+              networkProfiles.usage[id] != reading else { return }
+        networkProfiles.usage[id] = reading
+    }
+
+    private func openProfileLedger() {
+        let month = String(currentDateString.prefix(7))
+        guard networkProfiles.ledgerMonth != month else { return }
+        flushProfileLedger()
+        profileAttribution.reset()
+        networkProfiles.ledgerMonth = month
+        networkProfiles.usage = [:]
+        networkProfiles.ledgerUnavailable = false
+        do {
+            profileLedger = try ProfileTrafficLedger(directory: profileLedgerDirectory, month: month)
+            for profile in networkProfiles.saved { publishProfileUsage(id: profile.id) }
+        } catch {
+            blockProfileLedger()
+        }
+    }
+
+    private func flushProfileLedger() {
+        do { try profileLedger?.flush() }
+        catch { blockProfileLedger() }
+    }
+
+    private func blockProfileLedger() {
+        profileLedger = nil
+        networkProfiles.ledgerUnavailable = true
     }
 
     var statusItem: NSStatusItem!
@@ -1042,6 +1228,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         breakProcessContinuity()
         sampleGapCount = min(sampleGapCount + 1, Int(DailyTrafficLedger.maximumTotal))
         savePersistedState()
+        flushProfileLedger()
         scopedAccumulator.reset()
         predictionEngine.reset()
         lastSampleUptime = nil
@@ -1897,6 +2084,12 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 self.managementModel.flowStatus = reading.totals == nil ? "未取得可匹配的有效流量證據" : "一次性觀測完成（非完整網路用量）"
             }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag else { return true }
+        openNativeManagement()
+        return false
     }
 
     @objc func openNativeManagement() { openCenter(.network) }
@@ -2873,6 +3066,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     }
 
     func initHardwareCounters() {
+        profileAttribution.reset()
         interfaceMetadataCache.invalidate()
         predictionEngine.reset()
         predictionScope = .unknown
@@ -3165,11 +3359,14 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         // Local day rollover is not a provider-confirmed quota reset.
         // Legacy midnight scheduling remains inactive in observation-only mode.
         
+        openProfileLedger()
+        let association = profileAssociationAtSample()
         let samples = readScopedInterfaces()
         sampledScopes = InterfaceScopeProjection.scopes(samples)
         let uptime = ProcessInfo.processInfo.systemUptime
         let elapsed = lastSampleUptime.map { max(uptime - $0, 0.001) } ?? 1
         let deltas = scopedAccumulator.ingest(samples, day: currentDateString, uptime: uptime)
+        recordProfileTraffic(before: association, samples: samples, deltas: deltas)
         connectionSession.ingest(samples: samples, deltas: deltas, currentInterface: activeInterface, connectionKnown: isConnected)
         lastConnectionSamples = samples
         lastSampleUptime = uptime
@@ -3226,6 +3423,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
         if lastPeriodicSaveUptime.map({ uptime < $0 || uptime - $0 >= 10 }) ?? true {
             lastPeriodicSaveUptime = uptime
+            flushProfileLedger()
             if !persistenceBlocked { savePersistedState() }
         }
         
@@ -3823,6 +4021,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     @objc func openIPMS() {
         sendSystemNotification(title: "官方申請網址未確認", body: "舊版 HTTP 位址未驗證；請由學校計中官方網站尋找申請入口。", isCritical: false)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopWiFiChangeObservation()
+        flushProfileLedger()
     }
 
     @objc func quitApp() {

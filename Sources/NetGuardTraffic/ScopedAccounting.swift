@@ -250,12 +250,22 @@ public struct NonQuotaUsageDisplay: Equatable, Sendable {
 
 
 /// User-chosen display metadata, not provider identity, authentication or
-/// accounting authority. A saved match is only a suggestion.
+/// provider billing authority. The stable profile ID keys local usage.
 public struct SavedNetworkProfile: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let ssid: String
     public let alias: String
     public let category: NetworkScope
+    public let monthlyBudgetGB: UInt64?
+    public let additionalAssociationIDs: [String]?
+
+    public static func validID(_ id: String) -> Bool {
+        id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    public static func validBudget(_ gigabytes: UInt64) -> Bool {
+        (1...10_000).contains(gigabytes)
+    }
 
     public static func validName(_ value: String) -> Bool {
         !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -263,27 +273,52 @@ public struct SavedNetworkProfile: Codable, Equatable, Identifiable, Sendable {
         !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
     }
 
-    public init?(id: String, ssid: String, alias: String, category: NetworkScope) {
-        guard id.utf8.count == 64, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              Self.validName(ssid), Self.validName(alias) else { return nil }
+    public init?(id: String, ssid: String, alias: String, category: NetworkScope,
+                 monthlyBudgetGB: UInt64? = nil, additionalAssociationIDs: [String]? = nil) {
+        let associations = additionalAssociationIDs ?? []
+        guard Self.validID(id), Self.validName(ssid), Self.validName(alias),
+              monthlyBudgetGB.map(Self.validBudget) ?? true, associations.count <= 16,
+              Set(associations).count == associations.count, !associations.contains(id),
+              associations.allSatisfy(Self.validID) else { return nil }
         self.id = id
         self.ssid = ssid
         self.alias = alias
         self.category = category
+        self.monthlyBudgetGB = monthlyBudgetGB
+        self.additionalAssociationIDs = associations.isEmpty ? nil : associations
     }
+
+    private var associationIDs: [String] { [id] + (additionalAssociationIDs ?? []) }
 
     public static func restore(_ data: Data) -> [Self]? {
         guard data.count <= 131_072,
               let rows = try? JSONDecoder().decode([Self].self, from: data), rows.count <= 100,
-              Set(rows.map(\.id)).count == rows.count,
-              rows.allSatisfy({ Self(id: $0.id, ssid: $0.ssid, alias: $0.alias, category: $0.category) != nil })
+              rows.allSatisfy({ Self(id: $0.id, ssid: $0.ssid, alias: $0.alias, category: $0.category,
+                                   monthlyBudgetGB: $0.monthlyBudgetGB,
+                                   additionalAssociationIDs: $0.additionalAssociationIDs) != nil })
         else { return nil }
-        return rows
+        let associations = rows.flatMap(\.associationIDs)
+        return Set(associations).count == associations.count ? rows : nil
     }
 
     public static func matching(_ rows: [Self], id: String?, ssid: String?) -> Self? {
         guard let id, let ssid else { return nil }
-        let matches = rows.filter { $0.id == id && $0.ssid == ssid }
+        let matches = rows.filter { $0.associationIDs.contains(id) && $0.ssid.utf8.elementsEqual(ssid.utf8) }
         return matches.count == 1 ? matches[0] : nil
+    }
+
+    public static func linking(_ rows: [Self], associationID: String, ssid: String,
+                               to profileID: String) -> [Self]? {
+        guard !rows.contains(where: { $0.associationIDs.contains(associationID) }),
+              let index = rows.firstIndex(where: { $0.id == profileID }),
+              rows[index].ssid.utf8.elementsEqual(ssid.utf8) else { return nil }
+        let profile = rows[index]
+        guard let linked = Self(id: profile.id, ssid: profile.ssid, alias: profile.alias, category: profile.category,
+                                monthlyBudgetGB: profile.monthlyBudgetGB,
+                                additionalAssociationIDs: (profile.additionalAssociationIDs ?? []) + [associationID])
+        else { return nil }
+        var updated = rows
+        updated[index] = linked
+        return updated
     }
 }

@@ -44,6 +44,8 @@ python3 scripts/acceptance/soak_test.py --pid 12345
 
 ## 人工驗收
 
+宿舍 Wi-Fi、手機熱點與個別預算的實測結果見 [Network Profiles 2.0 實機驗收紀錄](NETWORK-PROFILES-DEVICE-EVIDENCE.md)。
+
 可直接建立及記錄私有實機驗收工作階段，不必手動計算雜湊或編輯 JSON。先於乾淨 macOS checkout 執行：
 
 ```bash
