@@ -56,9 +56,10 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
               BarComponent.decode("") == [.graph, .capacity],
               BarComponent.decode("invalid") == [.graph, .capacity] else { fail("bar preferences") }
         let customDashboard = MenuBarDashboard(upload: "↑ Left 3.58 GiB", download: "↓ Left 5.82 GiB",
-            description: "Local estimate", points: [], warning: false, components: [.icon, .speed, .status],
-            speedUpload: "↑ —", speedDownload: "↓ —", statusText: "?", english: true, palette: .ocean)
+            description: "Local estimate", points: [], warning: false, components: [.icon, .speed, .status, .network],
+            speedUpload: "↑ —", speedDownload: "↓ —", statusText: "?", english: true, palette: .ocean, networkName: "Fixture Wi-Fi")
         guard !customDashboard.accessibilityDescription.contains("Left"),
+              customDashboard.accessibilityDescription.contains("Fixture Wi-Fi"),
               customDashboard.accessibilityDescription.contains("↑ —") else { fail("bar component labels") }
         let zeroBins = measuredDashboard.bins
         guard zeroBins.count == 16, zeroBins.contains(where: { $0.download == nil }),
@@ -76,6 +77,10 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         }
         button.image = measuredDashboard.image(appearance: button.effectiveAppearance)
 
+        let fixtureProfiles = NetworkProfilesModel()
+        fixtureProfiles.ssid = "Fixture Wi-Fi"
+        fixtureProfiles.canEdit = true
+        fixtureProfiles.canRemember = true
         let quick = QuickPanelModel()
         quick.state = QuickPanelState(networkName: "Fixture campus", connectionKnown: true, scope: .dorm,
             received: 1024, sent: 512, receiveLimit: 7 * 1_073_741_824, sendLimit: 4 * 1_073_741_824,
@@ -83,7 +88,7 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             focusEnabled: false, alertsEnabled: false, throughput: chartWindow.recent(at: 2))
         quick.context = DashboardContext(interfaceName: "en0")
         host(QuickPanel(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
-            openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}),
+            openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}, profiles: fixtureProfiles),
             title: "Smoke · Quick panel", width: 380, height: 570)
 
         let settings = NetGuardSettingsModel()
@@ -109,7 +114,7 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             configureTrafficEvents: { _ in }, setEventNotifications: { _ in }, saveEventArchive: {}, loadEventArchive: {},
             clearEventArchive: {}, clearTrafficEvents: {}, startConnectionSession: { _, _ in },
             stopConnectionSession: {}, saveConnectionArchive: {}, loadConnectionArchive: {},
-            deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}, centerPage: .network)
+            deleteConnectionArchive: { _ in }, setHistoryRetention: { _ in }, deleteHistory: {}, centerPage: .network, profiles: fixtureProfiles)
         let center = CenterNavigation()
         center.page = .overview
         guard CenterPage.allCases.count == 8, !CenterPage.overview.usesManagement,

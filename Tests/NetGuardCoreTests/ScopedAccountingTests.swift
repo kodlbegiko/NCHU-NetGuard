@@ -88,6 +88,22 @@ final class ScopedAccountingTests: XCTestCase {
         XCTAssertEqual(externalZero?.totals, DailyScopeTotals())
     }
 
+    func testSavedNetworkProfilesRequireExactEvidenceAndValidateRestore() throws {
+        let id = String(repeating: "a", count: 64)
+        let other = String(repeating: "b", count: 64)
+        let profile = try XCTUnwrap(SavedNetworkProfile(id: id, ssid: "Guest", alias: "Library", category: .external))
+        XCTAssertEqual(SavedNetworkProfile.matching([profile], id: id, ssid: "Guest"), profile)
+        XCTAssertNil(SavedNetworkProfile.matching([profile], id: other, ssid: "Guest"))
+        XCTAssertNil(SavedNetworkProfile.matching([profile], id: id, ssid: "Other"))
+        XCTAssertNil(SavedNetworkProfile.matching([profile], id: nil, ssid: "Guest"))
+        XCTAssertNil(SavedNetworkProfile.matching([profile, profile], id: id, ssid: "Guest"))
+        XCTAssertEqual(SavedNetworkProfile.restore(try JSONEncoder().encode([profile])), [profile])
+        XCTAssertNil(SavedNetworkProfile.restore(try JSONEncoder().encode([profile, profile])))
+        XCTAssertNil(SavedNetworkProfile(id: "invalid", ssid: "Guest", alias: "Library", category: .external))
+        XCTAssertNil(SavedNetworkProfile(id: id, ssid: "Guest", alias: "\n", category: .external))
+        XCTAssertNil(SavedNetworkProfile(id: id, ssid: "Guest", alias: String(repeating: "x", count: 129), category: .external))
+    }
+
     func testDuplicateScopeProjectionNeverTraps() {
         XCTAssertEqual(InterfaceScopeProjection.scopes([s("en0", 10, .dorm), s("en0", 20, .external), s("en1", 30, .campusWifi)]),
                        ["en0": .unknown, "en1": .campusWifi])

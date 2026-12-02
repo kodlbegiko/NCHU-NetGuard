@@ -6,7 +6,7 @@ import AppKit
 import Foundation
 
 enum BarComponent: String, CaseIterable, Identifiable {
-    case graph, capacity, speed, status, icon
+    case graph, capacity, speed, status, icon, network
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -15,6 +15,7 @@ enum BarComponent: String, CaseIterable, Identifiable {
         case .speed: return "雙向網速 / Speed"
         case .status: return "觀測狀態 / Status"
         case .icon: return "品牌圖示 / Icon"
+        case .network: return "網路名稱 / Network name"
         }
     }
     static func decode(_ raw: String) -> [Self] {
@@ -70,11 +71,123 @@ struct DashboardContext: Equatable {
     var latency: String = "未量測"
     var rateUnit = RateDisplayUnit.binaryBytes
     var aggregateUsage: DailyScopeTotals? = nil
+    var networkLabel: String? = nil
+    var ssid: String? = nil
 }
 
 final class QuickPanelModel: ObservableObject {
     @Published var state = QuickPanelState.initial
     @Published var context = DashboardContext()
+}
+
+/// Presentation-only model; actions are supplied by the host. No view reads
+/// CoreWLAN, requests permissions or changes classification on its own.
+final class NetworkProfilesModel: ObservableObject {
+    @Published var enabled = false
+    @Published var ssid: String?
+    @Published var alias: String?
+    @Published var scope: NetworkScope = .unknown
+    @Published var suggested: NetworkScope?
+    @Published var canEdit = false
+    @Published var canRemember = false
+    @Published var contextID = UUID()
+    @Published var message = "尚未啟用 Wi-Fi 名稱辨識"
+    @Published var saved: [SavedNetworkProfile] = []
+    var setEnabled: (Bool) -> Void = { _ in }
+    var requestPermission: () -> Void = {}
+    var save: (UUID, String, NetworkScope, Bool) -> Void = { _, _, _, _ in }
+    var forget: (String) -> Void = { _ in }
+}
+
+struct NetworkProfileEditor: View {
+    @ObservedObject var model: NetworkProfilesModel
+    var showSaved = false
+    @State private var name = ""
+    @State private var category = NetworkScope.unknown
+    @State private var remember = false
+    @State private var editingContext: UUID?
+    @State private var pendingDelete: SavedNetworkProfile?
+
+    private func label(_ scope: NetworkScope) -> String {
+        switch scope {
+        case .dorm: return "宿網（本機估計）"
+        case .campusWifi: return "校園 Wi-Fi（本機估計）"
+        case .external: return "外部網路"
+        case .unknown: return "不指定分類"
+        }
+    }
+    private func resetDraft() {
+        name = model.alias ?? model.ssid ?? ""
+        category = model.suggested ?? model.scope
+        remember = false
+        editingContext = model.contextID
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if let ssid = model.ssid {
+                Label(ssid, systemImage: "wifi").font(.subheadline.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let alias = model.alias { LabeledContent("自訂名稱", value: alias) }
+            LabeledContent("目前分類", value: label(model.scope))
+            Toggle("辨識 Wi-Fi 名稱", isOn: Binding(get: { model.enabled }, set: model.setEnabled))
+            if model.enabled && model.ssid == nil {
+                Button("允許／重新讀取 Wi-Fi 名稱", action: model.requestPermission)
+                Text("macOS 可能要求定位服務授權；不讀取 GPS 座標。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text(model.message).font(.caption).foregroundStyle(.secondary)
+            if model.canEdit {
+                TextField("自訂網路名稱", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                Picker("本次連線分類", selection: $category) {
+                    ForEach(NetworkScope.allCases, id: \.self) { Text(label($0)).tag($0) }
+                }
+                if model.canRemember {
+                    Toggle("記住名稱及分類提示", isOn: $remember)
+                    Text("重新連線時僅以相同 Wi-Fi 證據顯示名稱與分類建議，不自動套用校園配額。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                Button("儲存本次網路設定") {
+                    if let editingContext { model.save(editingContext, name, category, remember && model.canRemember) }
+                }
+                .disabled(editingContext != model.contextID || !SavedNetworkProfile.validName(name.trimmingCharacters(in: .whitespacesAndNewlines)))
+                Text("不改變 macOS 網路設定，也不追溯重分配流量。").font(.caption2).foregroundStyle(.secondary)
+            }
+            if showSaved {
+                Divider()
+                Text("已記住的網路").font(.subheadline.weight(.semibold))
+                if model.saved.isEmpty {
+                    Text("尚無設定檔").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(model.saved) { profile in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(profile.alias)
+                            Text(profile.ssid + " · " + label(profile.category))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button { pendingDelete = profile } label: { Image(systemName: "trash") }
+                            .accessibilityLabel("忘記 " + profile.alias)
+                    }
+                }
+            }
+        }
+        .onAppear(perform: resetDraft)
+        .onChange(of: model.contextID) { _ in resetDraft() }
+        .confirmationDialog("忘記此網路設定檔？", isPresented: Binding(
+            get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })) {
+                Button("忘記", role: .destructive) {
+                    if let pendingDelete { model.forget(pendingDelete.id) }
+                    pendingDelete = nil
+                }
+                Button("取消", role: .cancel) { pendingDelete = nil }
+            } message: {
+                Text("只移除名稱及分類提示，不刪除流量紀錄。")
+            }
+    }
 }
 
 // Shared visual language for desktop views. No animation, extra probes,
@@ -242,6 +355,8 @@ struct QuickPanel: View {
     let openManagement: () -> Void
     let openAdvanced: () -> Void
     var embedded = false
+    var profiles: NetworkProfilesModel? = nil
+    @State private var showProfiles = false
     @State private var showDetails = false
 
     private var state: QuickPanelState { model.state }
@@ -267,6 +382,11 @@ struct QuickPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: QuickPanelStyle.spacing) {
                     header
+                    if let profiles {
+                        DisclosureGroup("網路名稱與分類", isExpanded: $showProfiles) {
+                            NetworkProfileEditor(model: profiles).padding(.top, 8)
+                        }.modifier(PanelSurface())
+                    }
                     quotaCard
                     trafficCard
                     focusCard
@@ -297,7 +417,7 @@ struct QuickPanel: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("NetGuard").font(.headline)
-                    Text(state.networkName)
+                    Text(model.context.networkLabel ?? state.networkName)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -581,6 +701,7 @@ struct MenuBarDashboard: Equatable {
     var statusText = "?"
     var english = false
     var palette = DashboardPalette.classic
+    var networkName: String? = nil
 
     private static let binCount = 16
 
@@ -605,6 +726,7 @@ struct MenuBarDashboard: Equatable {
         if components.contains(.capacity) { parts += [upload, download] }
         if components.contains(.speed) { parts += [speedUpload, speedDownload] }
         if components.contains(.status) { parts.append(statusText) }
+        if components.contains(.network) { parts.append(networkName ?? (english ? "Network unknown" : "網路未命名")) }
         if components.contains(.graph) {
             parts.append(points.count >= 2
                 ? (english ? "Measured trend, up to 60 seconds; upload above, download below" : "最近最多 60 秒實測速率趨勢，上方上傳、下方下載")
@@ -617,6 +739,8 @@ struct MenuBarDashboard: Equatable {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         let fontAttributes: [NSAttributedString.Key: Any] = [.font: font]
         let top = (warning ? "! " : "") + upload
+        let fullName = networkName ?? (english ? "Unknown" : "未命名")
+        let compactName = fullName.count > 14 ? String(fullName.prefix(13)) + "…" : fullName
         func pairWidth(_ a: String, _ b: String) -> CGFloat {
             max((a as NSString).size(withAttributes: fontAttributes).width,
                 (b as NSString).size(withAttributes: fontAttributes).width)
@@ -628,6 +752,7 @@ struct MenuBarDashboard: Equatable {
             case .speed: return max(65, ceil(pairWidth(speedUpload, speedDownload)) + 4)
             case .status: return max(18, ceil(pairWidth(statusText, "")) + 4)
             case .icon: return 20
+            case .network: return max(24, ceil(pairWidth(compactName, "")) + 4)
             }
         }
         let size = NSSize(width: max(18, components.reduce(CGFloat(0)) { $0 + width($1) + 3 }), height: 22)
@@ -668,6 +793,8 @@ struct MenuBarDashboard: Equatable {
                         (speedDownload as NSString).draw(at: NSPoint(x: origin, y: 0), withAttributes: attributes)
                     case .status:
                         (statusText as NSString).draw(at: NSPoint(x: origin, y: 5), withAttributes: attributes)
+                    case .network:
+                        (compactName as NSString).draw(at: NSPoint(x: origin, y: 5), withAttributes: attributes)
                     case .icon:
                         NSColor.labelColor.setStroke()
                         let shield = NSBezierPath()
@@ -726,7 +853,9 @@ struct DashboardOverview: View {
                     Button(action: refresh) { Label("重新整理", systemImage: "arrow.clockwise") }
                 }
                 DashboardCard(title: "目前網路") {
-                    Label(state.networkName, systemImage: "network").font(.title3.weight(.medium))
+                    Label(context.networkLabel ?? state.networkName, systemImage: "network").font(.title3.weight(.medium))
+                    if let ssid = context.ssid { LabeledContent("Wi-Fi SSID", value: ssid) }
+                    Text(state.networkName).font(.caption).foregroundStyle(.secondary)
                     if let interface = context.interfaceName {
                         Text("目前介面 " + interface).font(.caption.monospaced())
                     }

@@ -64,6 +64,7 @@ struct ManagementView: View {
     let setHistoryRetention: (Int) -> Void
     let deleteHistory: () -> Void
     var centerPage: CenterPage? = nil
+    var profiles: NetworkProfilesModel? = nil
     @State private var tab = 0
     @State private var showAgentHistory = false
     @State private var confirmDeleteAgentHistory = false
@@ -137,6 +138,9 @@ struct ManagementView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if activeTab == 0 {
+                            if let profiles {
+                                DashboardCard(title: "我的網路") { NetworkProfileEditor(model: profiles, showSaved: true) }
+                            }
                             DashboardCard(title: "連線概況") {
                                 Label(snapshot.connectionStatus, systemImage: "network").font(.subheadline.weight(.medium))
                                 LabeledContent("路由", value: snapshot.routeStatus)
