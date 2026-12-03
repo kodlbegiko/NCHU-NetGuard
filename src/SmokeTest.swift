@@ -34,10 +34,57 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         timing[title] = ["construction_ms": (ProcessInfo.processInfo.systemUptime - started) * 1000]
     }
 
+    /// Interactive fixture for checking the first-run flow in a real window.
+    /// The model and ledger stay in memory.
+    private func hostOnboarding() {
+        let profiles = NetworkProfilesModel()
+        let profileID = String(repeating: "a", count: 64)
+        let ssid = "Fixture Wi-Fi"
+        let day = "2026-12-03"
+        profiles.setEnabled = { [weak profiles] enabled in
+            profiles?.enabled = enabled
+            profiles?.ssid = enabled ? ssid : nil
+            profiles?.canRemember = enabled
+            profiles?.contextID = UUID()
+        }
+        profiles.save = { [weak profiles] token, name, scope, remember, _ in
+            guard let profiles, token == profiles.contextID, remember,
+                  let profile = SavedNetworkProfile(id: profileID, ssid: ssid, alias: name, category: scope)
+            else { return false }
+            profiles.saved = [profile]
+            profiles.matchedProfileID = profileID
+            profiles.contextID = UUID()
+            return true
+        }
+        host(NetworkOnboardingView(profiles: profiles, saveCurrentBudget: { token, id, limit in
+            guard token == profiles.contextID, id == profileID, let prior = profiles.saved.first,
+                  let updated = SavedNetworkProfile(id: id, ssid: prior.ssid, alias: prior.alias,
+                                                    category: prior.category, monthlyBudgetGB: limit)
+            else { return false }
+            profiles.saved = [updated]
+            // Give the UI a run-loop turn to render the awaiting-use state first.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                let unusedDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                if var ledger = try? ProfileTrafficLedger(directory: unusedDirectory, month: "2026-12") {
+                    try? ledger.add(profileID: id, day: day, received: 200_000_000, sent: 50_000_000)
+                    profiles.usage[id] = ledger.reading(profileID: id)
+                }
+            }
+            return true
+        }, finish: { NSApp.terminate(nil) }), title: "NetGuard · 首次使用引導", width: 480, height: 430)
+        windows.last?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard Bundle.main.url(forResource: "popover", withExtension: "html") != nil,
               Bundle.main.url(forResource: "traffic_monitor", withExtension: "py") != nil
         else { fail("bundle resources") }
+
+        if CommandLine.arguments.dropFirst().contains("--netguard-onboarding-fixture") {
+            hostOnboarding()
+            return
+        }
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         guard let button = item.button else { fail("status item") }

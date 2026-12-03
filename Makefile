@@ -6,7 +6,7 @@ all: build
 
 build:
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
-	swiftc -package-name NetGuardCore -O src/main.swift src/QuickPanel.swift src/HistoryAnalyticsView.swift src/SettingsView.swift src/ManagementView.swift src/AutomationView.swift src/SmokeTest.swift src/HostProbeCheck.swift Sources/NetGuardCore/*.swift Sources/NetGuardObservation/*.swift Sources/NetGuardWorkflow/*.swift Sources/NetGuardRecovery/*.swift Sources/NetGuardProvider/*.swift Sources/NetGuardTraffic/*.swift Sources/NetGuardData/*.swift -lsqlite3 -o "$(APP)/Contents/MacOS/NCHUTraffic"
+	swiftc -package-name NetGuardCore -O src/main.swift src/QuickPanel.swift src/OnboardingView.swift src/HistoryAnalyticsView.swift src/SettingsView.swift src/ManagementView.swift src/AutomationView.swift src/SmokeTest.swift src/HostProbeCheck.swift Sources/NetGuardCore/*.swift Sources/NetGuardObservation/*.swift Sources/NetGuardWorkflow/*.swift Sources/NetGuardRecovery/*.swift Sources/NetGuardProvider/*.swift Sources/NetGuardTraffic/*.swift Sources/NetGuardData/*.swift -lsqlite3 -o "$(APP)/Contents/MacOS/NCHUTraffic"
 	cp src/Info.plist "$(APP)/Contents/"
 	cp src/Resources/popover.html scripts/traffic_monitor.py "$(APP)/Contents/Resources/"
 
