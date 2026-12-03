@@ -84,6 +84,7 @@ final class QuickPanelModel: ObservableObject {
 /// CoreWLAN, requests permissions or changes classification on its own.
 final class NetworkProfilesModel: ObservableObject {
     @Published var enabled = false
+    @Published var wifiPermissionBlocked = false
     @Published var ssid: String?
     @Published var alias: String?
     @Published var scope: NetworkScope = .unknown

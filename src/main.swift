@@ -310,8 +310,10 @@ private final class QAHealthReporter {
 }
 
 // MARK: - 主應用程式
-class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, CLLocationManagerDelegate, CWEventDelegate {
+class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, CLLocationManagerDelegate, CWEventDelegate, NSWindowDelegate {
     let networkProfiles = NetworkProfilesModel()
+    private let onboardingPreference = "NetGuard.networkOnboardingDismissed"
+    private var onboardingWindow: NSWindowController?
     private var wifiLocationManager: CLLocationManager?
     private let wifiNameQueue = DispatchQueue(label: "NetGuard.wifi-name", qos: .utility)
     private var wifiReadToken = UUID()
@@ -408,6 +410,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         invalidateNetworkProfileContext()
         if enabled { requestWiFiNamePermission() }
         else {
+            networkProfiles.wifiPermissionBlocked = false
             wifiLocationManager?.delegate = nil
             wifiLocationManager = nil
             stopWiFiChangeObservation()
@@ -426,6 +429,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             manager.delegate = self
         }
         guard let manager = wifiLocationManager else { return }
+        syncWiFiPermissionState(manager)
         switch manager.authorizationStatus {
         case .notDetermined: manager.requestWhenInUseAuthorization()
         case .authorizedAlways:
@@ -435,8 +439,14 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
     }
 
+    private func syncWiFiPermissionState(_ manager: CLLocationManager) {
+        let blocked = manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted
+        if networkProfiles.wifiPermissionBlocked != blocked { networkProfiles.wifiPermissionBlocked = blocked }
+    }
+
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         guard networkProfiles.enabled else { return }
+        syncWiFiPermissionState(manager)
         switch manager.authorizationStatus {
         case .authorizedAlways:
             startWiFiChangeObservation()
@@ -587,7 +597,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             return false
         }
         if remember {
-            guard networkProfiles.canRemember, let id = wifiEvidenceID, let ssid = networkProfiles.ssid else { return false }
+            guard networkProfiles.canRemember,
+                  let live = liveProfileAssociation(), let id = live.id, let ssid = live.ssid,
+                  id == wifiEvidenceID, let displayedSSID = networkProfiles.ssid,
+                  ssid.utf8.elementsEqual(displayedSSID.utf8) else { return false }
             // A name-only edit must not overwrite a previously saved classification hint.
             let prior = SavedNetworkProfile.matching(networkProfiles.saved, id: id, ssid: ssid)
             let profileID = prior?.id ?? id
@@ -688,10 +701,22 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         networkProfiles.enabled && isConnected && wifiLocationManager?.authorizationStatus == .authorizedAlways
     }
 
-    private func profileAssociationAtSample() -> WiFiAssociation? {
-        guard canReadProfileAssociation, !networkProfiles.saved.isEmpty,
-              observedWiFiInterface else { return nil }
+    private func liveProfileAssociation() -> WiFiAssociation? {
+        guard canReadProfileAssociation, observedWiFiInterface else { return nil }
         return WiFiAssociation(interface: activeInterface)
+    }
+
+    private func profileAssociationAtSample() -> WiFiAssociation? {
+        guard !networkProfiles.saved.isEmpty else { return nil }
+        return liveProfileAssociation()
+    }
+
+    private func saveOnboardingBudget(token: UUID, profileID: String, budget: UInt64) -> Bool {
+        guard token == networkProfiles.contextID, networkProfiles.matchedProfileID == profileID,
+              let live = liveProfileAssociation(),
+              SavedNetworkProfile.matching(networkProfiles.saved, id: live.id, ssid: live.ssid)?.id == profileID
+        else { return false }
+        return saveProfileBudget(profileID, budget: budget)
     }
 
     private var observedWiFiInterface: Bool {
@@ -1299,6 +1324,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         currentDateString = getTodayString()
         loadDisplayPreferences()
         configureNetworkProfiles()
+        let showOnboardingOnLaunch = shouldShowOnboarding()
         if let data = UserDefaults.standard.data(forKey: "NetGuard.eventRules"),
            let rules = TrafficEventRules.validatedDecode(data) {
             trafficEventDetector.configure(rules)
@@ -1355,8 +1381,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             autoreleasepool { self?.checkIpBlocklist() }
         }
         blacklistCheckTimer?.tolerance = 10
-        
 
+        if showOnboardingOnLaunch { openNetworkOnboarding() }
     }
 
     private var lastObservedPathKey: String?
@@ -2086,6 +2112,49 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
     }
 
+    private func shouldShowOnboarding() -> Bool {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: onboardingPreference) == nil {
+            let alreadyUsed = FileManager.default.fileExists(atPath: stateFilePath) ||
+                defaults.object(forKey: "NetGuard.networkProfiles") != nil
+            defaults.set(alreadyUsed, forKey: onboardingPreference)
+        }
+        return !defaults.bool(forKey: onboardingPreference)
+    }
+
+    @objc func openNetworkOnboarding() {
+        popover?.performClose(nil)
+        if onboardingWindow == nil {
+            let content = NSHostingController(rootView: NetworkOnboardingView(profiles: networkProfiles,
+                saveCurrentBudget: { [weak self] token, id, budget in
+                    self?.saveOnboardingBudget(token: token, profileID: id, budget: budget) ?? false
+                },
+                finish: { [weak self] in self?.onboardingWindow?.window?.performClose(nil) }))
+            let initialSize = NSSize(width: 480, height: 430)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
+                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.title = "NetGuard · 首次使用引導"
+            window.contentViewController = content
+            window.contentMinSize = NSSize(width: 360, height: 300)
+            window.setContentSize(initialSize)
+            content.view.frame = NSRect(origin: .zero, size: initialSize)
+            window.appearance = dashboardAppearance.native
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.center()
+            onboardingWindow = NSWindowController(window: window)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        onboardingWindow?.showWindow(nil)
+        onboardingWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === onboardingWindow?.window else { return }
+        UserDefaults.standard.set(true, forKey: onboardingPreference)
+        onboardingWindow = nil
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !flag else { return true }
         openNativeManagement()
@@ -2370,6 +2439,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private func applyUIPreferences() {
         loadUIPreferences()
         managementWindowController?.window?.appearance = dashboardAppearance.native
+        onboardingWindow?.window?.appearance = dashboardAppearance.native
         popover?.appearance = dashboardAppearance.native
         popover?.contentViewController?.view.appearance = dashboardAppearance.native
         updateStatusBar()
@@ -3810,6 +3880,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
         menu.addItem(item("開啟管理中心", #selector(openManagementCenter), symbol: "square.grid.2x2"))
         menu.addItem(item("設定…", #selector(openNativeSettings), symbol: "gearshape", key: ","))
+        menu.addItem(item("首次使用引導", #selector(openNetworkOnboarding), symbol: "questionmark.circle"))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(item("重要工作模式", #selector(toggleFocusMode), checked: workflowPowerGuard.focusEnabled))
         menu.addItem(item("流量用量提醒", #selector(handleToggleAlert), checked: isAlertEnabled))
@@ -4050,7 +4121,8 @@ if CommandLine.arguments.dropFirst().contains("--netguard-host-check") {
 }
 let app = NSApplication.shared
 // Fixture mode bypasses the production delegate entirely.
-let delegate: NSApplicationDelegate = CommandLine.arguments.dropFirst().contains("--netguard-smoke")
+let fixtureArguments = ["--netguard-smoke", "--netguard-onboarding-fixture"]
+let delegate: NSApplicationDelegate = CommandLine.arguments.dropFirst().contains(where: fixtureArguments.contains)
     ? NetGuardSmokeDelegate() : RealtimeTrafficApp()
 app.delegate = delegate
 withExtendedLifetime(delegate) { app.run() }
