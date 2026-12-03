@@ -44,6 +44,8 @@ python3 scripts/acceptance/soak_test.py --pid 12345
 
 ## 人工驗收
 
+用量視覺化、雙介面分類與隔離通知驗收見 [宿網與校園用量實機紀錄](CAMPUS-USAGE-DEVICE-EVIDENCE.md)。
+
 宿舍 Wi-Fi、手機熱點與個別預算的實測結果見 [Network Profiles 2.0 實機驗收紀錄](NETWORK-PROFILES-DEVICE-EVIDENCE.md)。
 首次開啟、定位授權與視窗尺寸的實機結果見 [首次使用引導實機驗收](FIRST-RUN-ONBOARDING-DEVICE-EVIDENCE.md)。
 

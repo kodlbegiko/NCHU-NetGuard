@@ -762,7 +762,7 @@
 
       <div style="display: flex; align-items: baseline; gap: 6px; margin: 4px 0 6px 0;">
         <span style="font-size: 34px; font-weight: 800; letter-spacing: -0.8px; color: var(--text-main); font-variant-numeric: tabular-nums;" id="rem-total">10.00</span>
-        <span style="font-size: 13px; color: var(--text-muted); font-weight: 500;" id="total-quota-limit">/ 10.00 GiB</span>
+        <span style="font-size: 13px; color: var(--text-muted); font-weight: 500;" id="total-quota-limit">/ 10.00 GB</span>
       </div>
 
       <div class="progress-track">
@@ -792,7 +792,7 @@
           <span style="font-size: 9.5px; padding: 1px 5px; border-radius: 4px; background: var(--bubble-bg); color: var(--text-muted); white-space: nowrap;" id="sub-total-quota-limit">限 15G</span>
         </div>
         <div style="font-size: 18px; font-weight: 700; margin: 4px 0 2px 0; color: var(--text-main); font-variant-numeric: tabular-nums;" id="sub-rem-total">
-          15.00 <span style="font-size: 11px; font-weight: 500; color: var(--text-muted);">GiB 剩</span>
+          15.00 <span style="font-size: 11px; font-weight: 500; color: var(--text-muted);">GB 剩</span>
         </div>
         <div class="progress-track" style="height: 5px; margin: 4px 0;">
           <div class="progress-bar" id="sub-total-progress" style="width: 0.0%; background: linear-gradient(90deg, #10b981, #06b6d4);"></div>
@@ -806,7 +806,7 @@
           <span style="font-size: 9.5px; padding: 1px 5px; border-radius: 4px; background: var(--bubble-bg); color: var(--text-muted); white-space: nowrap;" id="ul-quota-limit">限 5G</span>
         </div>
         <div style="font-size: 18px; font-weight: 700; margin: 4px 0 2px 0; color: var(--text-main); font-variant-numeric: tabular-nums;" id="rem-ul">
-          5.00 <span style="font-size: 11px; font-weight: 500; color: var(--text-muted);">GiB 剩</span>
+          5.00 <span style="font-size: 11px; font-weight: 500; color: var(--text-muted);">GB 剩</span>
         </div>
         <div class="progress-track" style="height: 5px; margin: 4px 0;">
           <div class="progress-bar" id="ul-progress" style="width: 0.0%; background: linear-gradient(90deg, #6366f1, #38bdf8);"></div>
@@ -1112,7 +1112,7 @@
       if (data.remDlStr) document.getElementById('rem-total').innerText = data.remDlStr;
       if (data.quotaDlGB) {
         var totalLim = document.getElementById('total-quota-limit');
-        if (totalLim) totalLim.innerText = '/ ' + data.quotaDlGB + '.00 GiB';
+        if (totalLim) totalLim.innerText = '/ ' + data.quotaDlGB + '.00 GB';
       }
       if (data.dlPctStr) {
         document.getElementById('usage-pct').innerText = '已載 ' + data.dlPctStr;
@@ -1124,13 +1124,13 @@
       // Subcard 1: Total Quota (下 + 上)
       if (data.quotaTotalGB) {
         var subTotalLim = document.getElementById('sub-total-quota-limit');
-        if (subTotalLim) subTotalLim.innerText = '限 ' + data.quotaTotalGB + ' GiB';
+        if (subTotalLim) subTotalLim.innerText = '限 ' + data.quotaTotalGB + ' GB';
         var qTip = document.getElementById('history-quota-tip');
         if (qTip) qTip.textContent = '跨範圍歷史，不代表配額';
       }
       if (data.remTotalStr) {
         var subRemTotal = document.getElementById('sub-rem-total');
-        if (subRemTotal) subRemTotal.textContent = data.remTotalStr + ' GiB 剩';
+        if (subRemTotal) subRemTotal.textContent = data.remTotalStr + ' GB 剩';
       }
       if (data.usagePctStr) {
         var subTotalProg = document.getElementById('sub-total-progress');
@@ -1144,9 +1144,9 @@
       // Subcard 2: Upload Quota
       if (data.quotaUlGB) {
         var ulLim = document.getElementById('ul-quota-limit');
-        if (ulLim) ulLim.innerText = '限 ' + data.quotaUlGB + ' GiB';
+        if (ulLim) ulLim.innerText = '限 ' + data.quotaUlGB + ' GB';
       }
-      if (data.remUlStr) document.getElementById('rem-ul').textContent = data.remUlStr + ' GiB 剩';
+      if (data.remUlStr) document.getElementById('rem-ul').textContent = data.remUlStr + ' GB 剩';
       if (data.ulPctStr) document.getElementById('ul-progress').style.width = data.ulPctStr;
       if (data.usedUlStr) document.getElementById('used-ul-text').innerText = '已傳 ' + data.usedUlStr;
 

@@ -34,6 +34,10 @@ struct NetGuardSettingsView: View {
     let inspectBundle: () -> Void
     let recoverBundle: () -> Void
     var applyAppearance: () -> Void = {}
+    var campusNotice: CampusUsageNoticeModel? = nil
+    var setDailyCampusNotice: (Bool) -> Void = { _ in }
+    var sendCampusNotice: () -> Void = {}
+    var authorizeCampusThresholds: () -> Void = {}
     @AppStorage("NetGuard.barComponents") private var barComponents = "graph,capacity"
     @AppStorage("NetGuard.barEnglish") private var barEnglish = false
     @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
@@ -69,6 +73,11 @@ struct NetGuardSettingsView: View {
             }.pickerStyle(.segmented).padding(.horizontal, 16)
             Form {
                 if category == 0 {
+                    if let campusNotice {
+                        CampusUsageNoticeSettings(model: campusNotice, setDaily: setDailyCampusNotice,
+                                                  send: sendCampusNotice,
+                                                  authorizeThresholds: authorizeCampusThresholds)
+                    }
                     Section("日常使用") {
                         Toggle("本機用量提醒", isOn: Binding(get: { model.alertsEnabled }, set: setAlerts))
                         Toggle("重要工作模式（本次執行）", isOn: Binding(get: { model.focusEnabled }, set: setFocus))
@@ -192,4 +201,26 @@ struct NetGuardSettingsView: View {
         }
     }
 
+}
+
+
+private struct CampusUsageNoticeSettings: View {
+    @ObservedObject var model: CampusUsageNoticeModel
+    let setDaily: (Bool) -> Void
+    let send: () -> Void
+    let authorizeThresholds: () -> Void
+
+    var body: some View {
+        Section("宿網與校園用量通知") {
+            Button("允許門檻通知", action: authorizeThresholds).disabled(model.busy)
+            Text("開啟本機用量提醒後，下載與上傳各達校方參考門檻的 70%、85%、95% 時提醒。")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle("每天晚上 9 點通知", isOn: Binding(get: { model.dailyEnabled }, set: setDaily))
+                .disabled(model.busy)
+            Text("台北時間晚上 9 點後，NetGuard 執行中且已有宿網或校園 Wi-Fi 觀測時，每天發送一次。")
+                .font(.caption).foregroundStyle(.secondary)
+            Button("立即發送今日用量", action: send).disabled(model.busy)
+            if !model.status.isEmpty { Text(model.status).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
 }
