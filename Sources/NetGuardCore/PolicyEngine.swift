@@ -11,6 +11,33 @@ public struct LocalQuotaAssessment: Equatable, Sendable {
     public let usageRatio: Double
 }
 
+/// Published daily reference limits, applied only to locally classified bytes.
+public struct CampusReferenceQuota: Equatable, Sendable {
+    public static let bytesPerGB: UInt64 = 1_000_000_000
+
+    public let download: UInt64
+    public let upload: UInt64
+    public var total: UInt64 { download + upload }
+
+    public init?(scope: NetworkScope) {
+        switch scope {
+        case .dorm: (download, upload) = (7 * Self.bytesPerGB, 4 * Self.bytesPerGB)
+        case .campusWifi: (download, upload) = (10 * Self.bytesPerGB, 5 * Self.bytesPerGB)
+        case .external, .unknown: return nil
+        }
+    }
+
+    public func thresholdTiers(for totals: DailyScopeTotals) -> (download: LocalQuotaTier, upload: LocalQuotaTier) {
+        (LocalQuotaPolicy.tier(for: Double(totals.received) / Double(download)),
+         LocalQuotaPolicy.tier(for: Double(totals.sent) / Double(upload)))
+    }
+
+    public func assessment(for totals: DailyScopeTotals) -> LocalQuotaAssessment? {
+        LocalQuotaPolicy.assess(received: totals.received, sent: totals.sent,
+                                receiveLimit: download, sendLimit: upload, totalLimit: total)
+    }
+}
+
 /// Informational only. Legacy configured limits are not asserted as verified
 /// campus policy; callers must label every result as a local estimate.
 public enum LocalQuotaPolicy {
@@ -23,9 +50,11 @@ public enum LocalQuotaPolicy {
             (.total, (Double(received) + Double(sent)) / Double(totalLimit))
         ]
         guard let maximum = values.max(by: { $0.1 < $1.1 }) else { return nil }
-        let tier: LocalQuotaTier = maximum.1 >= 0.95 ? .critical :
-            maximum.1 >= 0.85 ? .high : maximum.1 >= 0.70 ? .warning : .normal
-        return LocalQuotaAssessment(tier: tier, limitingBudget: maximum.0, usageRatio: maximum.1)
+        return LocalQuotaAssessment(tier: tier(for: maximum.1), limitingBudget: maximum.0, usageRatio: maximum.1)
+    }
+
+    public static func tier(for ratio: Double) -> LocalQuotaTier {
+        ratio >= 0.95 ? .critical : ratio >= 0.85 ? .high : ratio >= 0.70 ? .warning : .normal
     }
 }
 

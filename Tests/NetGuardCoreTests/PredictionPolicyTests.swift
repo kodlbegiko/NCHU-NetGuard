@@ -2,6 +2,39 @@ import XCTest
 @testable import NetGuardCore
 
 final class PredictionPolicyTests: XCTestCase {
+    func testCampusReferenceQuotasAndDirectionalAlertsUseOnlyClassifiedTraffic() throws {
+        let dorm = try XCTUnwrap(CampusReferenceQuota(scope: .dorm))
+        let campus = try XCTUnwrap(CampusReferenceQuota(scope: .campusWifi))
+        XCTAssertEqual(dorm.download, 7_000_000_000)
+        XCTAssertEqual(dorm.upload, 4_000_000_000)
+        XCTAssertEqual(campus.download, 10_000_000_000)
+        XCTAssertEqual(campus.upload, 5_000_000_000)
+        XCTAssertNil(CampusReferenceQuota(scope: .unknown))
+
+        var traffic = DailyTrafficLedger()
+        XCTAssertTrue(traffic.add(scope: .unknown, received: 9_000_000_000, sent: 6_000_000_000))
+        XCTAssertTrue(traffic.add(scope: .dorm, received: 4_900_000_000, sent: 2_799_999_999))
+        XCTAssertTrue(traffic.add(scope: .campusWifi, received: 6_999_999_999, sent: 4_250_000_000))
+        let dormTiers = dorm.thresholdTiers(for: traffic.totals(for: .dorm))
+        let campusTiers = campus.thresholdTiers(for: traffic.totals(for: .campusWifi))
+        XCTAssertEqual(dormTiers.download, .warning)
+        XCTAssertEqual(dormTiers.upload, .normal)
+        XCTAssertEqual(campusTiers.download, .normal)
+        XCTAssertEqual(campusTiers.upload, .high)
+
+        let day = "2026-12-04"
+        var download = QuotaAlertLedger()
+        var upload = QuotaAlertLedger()
+        XCTAssertTrue(download.shouldNotify(day: day, scope: .dorm, tier: dormTiers.download, enabled: true))
+        XCTAssertTrue(traffic.add(scope: .dorm, received: 0, sent: 1))
+        let next = dorm.thresholdTiers(for: traffic.totals(for: .dorm))
+        XCTAssertFalse(download.shouldNotify(day: day, scope: .dorm, tier: next.download, enabled: true))
+        XCTAssertTrue(upload.shouldNotify(day: day, scope: .dorm, tier: next.upload, enabled: true))
+        var restored = QuotaAlertLedger()
+        try restored.restore(day: day, tiers: upload.persistedTiers(day: day))
+        XCTAssertFalse(restored.shouldNotify(day: day, scope: .dorm, tier: next.upload, enabled: true))
+    }
+
     func testStableUploadCanBeLimitingBudget() throws {
         var engine = PredictionEngine()
         for _ in 0..<40 { engine.append(TrafficRateSample(seconds: 1, received: 1024, sent: 2048)) }

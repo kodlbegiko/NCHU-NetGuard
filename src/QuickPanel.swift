@@ -64,6 +64,54 @@ enum DashboardAppearance: String, CaseIterable {
     }
 }
 
+struct CampusDailyUsage: Equatable {
+    var dorm: DailyScopeTotals? = nil
+    var campusWiFi: DailyScopeTotals? = nil
+    var unclassified: DailyScopeTotals? = nil
+
+    var hasCampusSamples: Bool { dorm != nil || campusWiFi != nil }
+
+    static func directions(_ totals: DailyScopeTotals?) -> String {
+        guard let totals else { return "未量測" }
+        return "下載 " + amount(totals.received) + " · 上傳 " + amount(totals.sent)
+    }
+
+    static func amount(_ bytes: UInt64) -> String {
+        bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .decimal)
+    }
+
+    static func reference(_ bytes: UInt64) -> String {
+        "\(bytes / CampusReferenceQuota.bytesPerGB) GB"
+    }
+
+    static func quotaReading(used: UInt64?, limit: UInt64) -> String {
+        guard let used else { return "已用與估計剩餘尚未量測" }
+        return "已用 " + amount(used) + " · 估計剩 " + amount(used < limit ? limit - used : 0)
+    }
+
+    static func shouldSendDaily(day: String, lastSent: String?, now: Date) -> Bool {
+        guard !day.isEmpty, lastSent.map({ day > $0 }) ?? true,
+              let timeZone = TimeZone(identifier: "Asia/Taipei") else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar.component(.hour, from: now) >= 21
+    }
+
+    var notificationBody: String {
+        var lines = ["宿舍網路　" + Self.directions(dorm), "校園 Wi-Fi　" + Self.directions(campusWiFi)]
+        if let unclassified { lines.append("未分類　" + Self.directions(unclassified)) }
+        lines.append("台北時間今日 · 這台 Mac 的觀測")
+        return lines.joined(separator: "\n")
+    }
+}
+
+final class CampusUsageNoticeModel: ObservableObject {
+    @Published var dailyEnabled = false
+    @Published var busy = false
+    @Published var status = ""
+    @Published var connectionStatus = ""
+}
+
 struct DashboardContext: Equatable {
     var externalDownload: UInt64? = nil
     var externalUpload: UInt64? = nil
@@ -73,6 +121,8 @@ struct DashboardContext: Equatable {
     var aggregateUsage: DailyScopeTotals? = nil
     var networkLabel: String? = nil
     var ssid: String? = nil
+    var campusUsage = CampusDailyUsage()
+    var canClassifyCurrentNetwork = false
 }
 
 final class QuickPanelModel: ObservableObject {
@@ -546,6 +596,133 @@ private struct PanelSurface: ViewModifier {
     }
 }
 
+private struct CampusUsageCard: View {
+    let usage: CampusDailyUsage
+    let canClassify: Bool
+    @ObservedObject var notice: CampusUsageNoticeModel
+    let send: () -> Void
+    let classify: (NetworkScope) -> Void
+    var openDetails: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("今日宿網與校園用量").font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if let openDetails { Button("查看用量", action: openDetails).buttonStyle(.borderless) }
+                Button(action: send) { Image(systemName: "bell") }
+                    .accessibilityLabel("發送今日用量通知")
+                    .help("發送今日用量通知")
+                    .disabled(notice.busy)
+            }
+            quotaReading("宿舍網路", scope: .dorm, totals: usage.dorm)
+            Divider()
+            quotaReading("校園 Wi-Fi", scope: .campusWifi, totals: usage.campusWiFi)
+            if let unclassified = usage.unclassified {
+                reading("未分類", totals: unclassified)
+            }
+            Text("本機估計 · 校方參考門檻 · 未分類流量另列")
+                .font(.caption).foregroundStyle(.secondary)
+            if canClassify {
+                Menu("標記目前連線") {
+                    Button("宿舍網路") { classify(.dorm) }
+                    Button("校園 Wi-Fi") { classify(.campusWifi) }
+                }
+                Text("從標記後開始分類。").font(.caption).foregroundStyle(.secondary)
+            }
+            if !notice.status.isEmpty {
+                Text(notice.status).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func quotaReading(_ name: String, scope: NetworkScope, totals: DailyScopeTotals?) -> some View {
+        if let quota = CampusReferenceQuota(scope: scope) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(name).font(.caption.weight(.semibold))
+                direction("下載", used: totals?.received, limit: quota.download)
+                direction("上傳", used: totals?.sent, limit: quota.upload)
+            }
+        }
+    }
+
+    private func direction(_ name: String, used: UInt64?, limit: UInt64) -> some View {
+        let values = CampusDailyUsage.quotaReading(used: used, limit: limit)
+        let reference = CampusDailyUsage.reference(limit)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(name + " · 參考 " + reference).foregroundStyle(.secondary)
+                Spacer()
+                if let used {
+                    let fraction = Double(used) / Double(limit)
+                    Text(fraction.formatted(.percent.precision(.fractionLength(0))))
+                        .monospacedDigit()
+                }
+            }
+            if let used {
+                let fraction = Double(used) / Double(limit)
+                let tier = LocalQuotaPolicy.tier(for: fraction)
+                ProgressView(value: min(fraction, 1))
+                    .tint(tier == .critical ? .red : tier == .normal ? Color.accentColor : .orange)
+            }
+            Text(values).monospacedDigit()
+        }
+        .font(.caption)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name + "，參考門檻 " + reference)
+        .accessibilityValue(values)
+    }
+
+    private func reading(_ name: String, totals: DailyScopeTotals?) -> some View {
+        LabeledContent(name, value: CampusDailyUsage.directions(totals))
+            .font(.caption)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(name)
+            .accessibilityValue(CampusDailyUsage.directions(totals))
+    }
+}
+
+struct CampusUsageWindowView: View {
+    @ObservedObject var model: QuickPanelModel
+    @ObservedObject var notice: CampusUsageNoticeModel
+    let notify: () -> Void
+    let configure: () -> Void
+    let enableWiFiNames: () -> Void
+    let openSettings: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                CampusUsageCard(usage: model.context.campusUsage, canClassify: false,
+                                notice: notice, send: notify, classify: { _ in })
+                    .modifier(PanelSurface())
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("目前連線分類").font(.headline)
+                    Text("如果目前的有線是宿舍網路、Wi-Fi 是校園網路，可同時標記這兩條連線。")
+                        .foregroundStyle(.secondary)
+                    if !notice.connectionStatus.isEmpty {
+                        Text(notice.connectionStatus).font(.caption)
+                    }
+                    ViewThatFits {
+                        HStack { actions }
+                        VStack(alignment: .leading, spacing: 8) { actions }
+                    }
+                    Text("換網後可能需要重新標記。原有未分類流量會保留。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.modifier(PanelSurface())
+            }.padding(16)
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button("標記目前有線與 Wi-Fi", action: configure).buttonStyle(.borderedProminent)
+        Button("允許辨識 Wi-Fi", action: enableWiFiNames)
+        Button("通知設定", action: openSettings)
+    }
+}
+
 struct QuickPanel: View {
     @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     @ObservedObject var model: QuickPanelModel
@@ -558,6 +735,10 @@ struct QuickPanel: View {
     let openAdvanced: () -> Void
     var embedded = false
     var profiles: NetworkProfilesModel? = nil
+    var campusNotice: CampusUsageNoticeModel? = nil
+    var notifyCampusUsage: () -> Void = {}
+    var classifyCampusUsage: (NetworkScope) -> Void = { _ in }
+    var openCampusUsage: (() -> Void)? = nil
     @State private var showDetails = false
 
     private var state: QuickPanelState { model.state }
@@ -586,7 +767,14 @@ struct QuickPanel: View {
                     if let profiles {
                         NetworkProfileEditor(model: profiles).modifier(PanelSurface())
                     }
-                    quotaCard
+                    if let campusNotice {
+                        CampusUsageCard(usage: model.context.campusUsage,
+                                        canClassify: model.context.canClassifyCurrentNetwork,
+                                        notice: campusNotice, send: notifyCampusUsage, classify: classifyCampusUsage,
+                                        openDetails: openCampusUsage)
+                            .modifier(PanelSurface())
+                    }
+                    if campusNotice == nil || state.download == nil { quotaCard }
                     trafficCard
                     focusCard
                     details
@@ -1052,6 +1240,7 @@ struct DashboardOverview: View {
     let toggleFocus: () -> Void
     let toggleAlerts: () -> Void
     var openNetwork: (() -> Void)? = nil
+    var openCampusUsage: (() -> Void)? = nil
     // Only the fixture supplies this callback. Production never measures section
     // frames or publishes an additional geometry stream.
     var onLayout: ((CGSize, [String: CGRect]) -> Void)? = nil
@@ -1130,6 +1319,7 @@ struct DashboardOverview: View {
                 Label("唯讀本機觀測", systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
+                if let openCampusUsage { Button("今日網路用量", action: openCampusUsage) }
                 Button("觀測與配額說明") { showDetails = true }
                     .buttonStyle(.borderless)
                     .popover(isPresented: $showDetails) {

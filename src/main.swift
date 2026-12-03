@@ -310,7 +310,7 @@ private final class QAHealthReporter {
 }
 
 // MARK: - 主應用程式
-class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, CLLocationManagerDelegate, CWEventDelegate, NSWindowDelegate {
+class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, CLLocationManagerDelegate, CWEventDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     let networkProfiles = NetworkProfilesModel()
     private let onboardingPreference = "NetGuard.networkOnboardingDismissed"
     private var onboardingWindow: NSWindowController?
@@ -413,6 +413,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             networkProfiles.wifiPermissionBlocked = false
             wifiLocationManager?.delegate = nil
             wifiLocationManager = nil
+            clearCampusWiFiSelection()
             stopWiFiChangeObservation()
             networkProfiles.message = "Wi-Fi 名稱辨識已關閉；可手動命名本次連線"
         }
@@ -491,8 +492,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     private func wifiAssociationDidChange(interface: String) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.networkProfiles.enabled, interface == self.activeInterface else { return }
-            self.invalidateNetworkProfileContext()
+            guard let self, self.networkProfiles.enabled else { return }
+            if self.campusWiFiInterface == interface {
+                self.clearCampusWiFiSelection()
+            }
+            if interface == self.activeInterface { self.invalidateNetworkProfileContext() }
         }
     }
 
@@ -804,6 +808,21 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private var accountingOverflow = false
     private var dailyScopeCoverage = DailyScopeCoverage()
     private var clockHeld = false
+    private let campusUsageNotice = CampusUsageNoticeModel()
+    private let campusDailyEnabledKey = "NetGuard.campusDailyUsageNotice"
+    private let campusDailyDayKey = "NetGuard.lastCampusDailyUsageNoticeDay"
+    private var campusDailyCheckAfter: TimeInterval = 0
+    private var campusDailyCheckPending = false
+
+    private func campusDailyUsage() -> CampusDailyUsage {
+        let unknown = trafficLedger.totals(for: .unknown)
+        let unknownObserved = !clockHeld && currentDateString == getTodayString() &&
+            !accountingOverflow && !persistenceBlocked && (unknown.received > 0 || unknown.sent > 0)
+        return CampusDailyUsage(
+            dorm: hasLocalScopeEvidence(.dorm) ? trafficLedger.totals(for: .dorm) : nil,
+            campusWiFi: hasLocalScopeEvidence(.campusWifi) ? trafficLedger.totals(for: .campusWifi) : nil,
+            unclassified: unknownObserved ? unknown : nil)
+    }
 
     private func nonQuotaUsageDisplay() -> NonQuotaUsageDisplay? {
         guard isConnected, workflowPowerGuard.allowsSampling, !isQuotaRestricted else { return nil }
@@ -836,6 +855,12 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     
     // 網路環境模式 (0: 自動偵測, 1: 強制興大有線宿網, 2: 強制興大校園Wi-Fi, 3: 強制外部網路/自由模式)
     private var manualScopeSelection: ManualScopeSelection?
+    private var campusWiredSelection: ManualScopeSelection?
+    private var campusWiFiSelection: ManualScopeSelection?
+    private var campusWiFiAssociationID: String?
+    private var campusWiFiInterface: String?
+    private var connectedCampusInterfaces = Set<String>()
+    private var campusUsageWindow: NSWindowController?
     var networkModeOverride: Int {
         switch manualScopeSelection?.scope {
         case .dorm: return 1
@@ -860,31 +885,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         return isDormNetwork || isCampusWifi
     }
     
-    // 動態配額計算 (根據當前連線網路自動套用官方上限)
-    var totalQuotaBytes: Double {
-        if isCampusWifi {
-            return 15.0 * 1024 * 1024 * 1024 // 興大校園 Wi-Fi 總額 15 GB
-        } else {
-            return 11.0 * 1024 * 1024 * 1024 // 興大有線宿網 總額 11 GB
-        }
+    private var activeReferenceQuota: CampusReferenceQuota? {
+        guard isConnected else { return nil }
+        return CampusReferenceQuota(scope: sampledScopes[activeInterface] ?? .unknown)
     }
-    
-    var dlQuotaBytes: Double {
-        if isCampusWifi {
-            return 10.0 * 1024 * 1024 * 1024 // 興大校園 Wi-Fi 下載 10 GB
-        } else {
-            return 7.0 * 1024 * 1024 * 1024 // 興大有線宿網 下載 7 GB
-        }
-    }
-    
-    var ulQuotaBytes: Double {
-        if isCampusWifi {
-            return 5.0 * 1024 * 1024 * 1024 // 興大校園 Wi-Fi 上傳 5 GB
-        } else {
-            return 4.0 * 1024 * 1024 * 1024 // 興大有線宿網 上傳 4 GB
-        }
-    }
-    
+
+    var totalQuotaBytes: Double { Double(activeReferenceQuota?.total ?? 0) }
+    var dlQuotaBytes: Double { Double(activeReferenceQuota?.download ?? 0) }
+    var ulQuotaBytes: Double { Double(activeReferenceQuota?.upload ?? 0) }
+
     var networkTypeName: String {
         if isCampusWifi {
             return "興大校園 Wi-Fi（本機判定）"
@@ -988,6 +997,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     var predictionScope: NetworkScope = .unknown
     var predictionIdentity = Set<String>()
     var quotaAlertLedger = QuotaAlertLedger()
+    private var downloadQuotaAlerts = QuotaAlertLedger()
+    private var uploadQuotaAlerts = QuotaAlertLedger()
+    private var campusThresholdCheckAfter: TimeInterval = 0
+    private var campusThresholdCheckPending = false
     private var observationRules: ObservationRuleSet? = ObservationRuleSet(rules: [])
     private var observationRuleBytes: Data?
     private var observationRuleStatus = "尚未讀取規則"
@@ -1234,6 +1247,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         invalidateNetworkProfileContext()
         interfaceMetadataCache.invalidate()
         clearManualScope()
+        campusWiredSelection = nil
+        clearCampusWiFiSelection()
         sampledScopes.removeAll()
         isConnected = false
         observationSchedule.reset()
@@ -1324,6 +1339,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         currentDateString = getTodayString()
         loadDisplayPreferences()
         configureNetworkProfiles()
+        campusUsageNotice.dailyEnabled = UserDefaults.standard.bool(forKey: campusDailyEnabledKey)
+        UNUserNotificationCenter.current().delegate = self
         let showOnboardingOnLaunch = shouldShowOnboarding()
         if let data = UserDefaults.standard.data(forKey: "NetGuard.eventRules"),
            let rules = TrafficEventRules.validatedDecode(data) {
@@ -1744,7 +1761,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 openSettings: { [weak self] in self?.openNativeSettings() },
                 openManagement: { [weak self] in self?.openManagementCenter() },
                 openAdvanced: { [weak self] in self?.switchPanel(native: false) },
-                profiles: networkProfiles
+                profiles: networkProfiles,
+                campusNotice: campusUsageNotice,
+                notifyCampusUsage: { [weak self] in self?.sendCampusUsageNow() },
+                classifyCampusUsage: { [weak self] scope in self?.setManualScope(scope) },
+                openCampusUsage: { [weak self] in self?.openCampusUsage() }
             ))
             return
         }
@@ -1795,7 +1816,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             rateUnit: rateDisplayUnit,
             aggregateUsage: nonQuota?.kind == .allObserved ? nonQuota?.totals : nil,
             networkLabel: networkProfiles.alias ?? networkProfiles.ssid,
-            ssid: networkProfiles.ssid)
+            ssid: networkProfiles.ssid,
+            campusUsage: campusDailyUsage(),
+            canClassifyCurrentNetwork: scope == .unknown && manualScopeCandidate() != nil)
         if quickPanelModel.context != context { quickPanelModel.context = context }
         let state = QuickPanelState(networkName: scope == .unknown ? "網路歸屬未確認" : networkTypeName,
             connectionKnown: isConnected && workflowPowerGuard.allowsSampling,
@@ -2161,6 +2184,38 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         return false
     }
 
+    @objc func openCampusUsage() {
+        popover?.performClose(nil)
+        if campusUsageWindow == nil {
+            let content = NSHostingController(rootView: CampusUsageWindowView(model: quickPanelModel,
+                notice: campusUsageNotice,
+                notify: { [weak self] in self?.sendCampusUsageNow() },
+                configure: { [weak self] in self?.classifyConnectedCampusLinks() },
+                enableWiFiNames: { [weak self] in
+                    guard let self else { return }
+                    if self.networkProfiles.enabled { self.requestWiFiNamePermission() }
+                    else { self.setWiFiNamesEnabled(true) }
+                },
+                openSettings: { [weak self] in self?.openNativeSettings() }))
+            let size = NSSize(width: 620, height: 490)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.title = "NetGuard · 今日網路用量"
+            window.contentViewController = content
+            window.contentMinSize = NSSize(width: 360, height: 340)
+            window.setContentSize(size)
+            content.view.frame = NSRect(origin: .zero, size: size)
+            window.isReleasedWhenClosed = false
+            window.appearance = dashboardAppearance.native
+            window.center()
+            campusUsageWindow = NSWindowController(window: window)
+        }
+        updateQuickPanel()
+        NSApp.activate(ignoringOtherApps: true)
+        campusUsageWindow?.showWindow(nil)
+        campusUsageWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
     @objc func openNativeManagement() { openCenter(.network) }
 
     @objc func openManagementCenter() { openCenter(.overview) }
@@ -2215,7 +2270,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 refresh: { [weak self] in self?.manualRefresh(); self?.updateQuickPanel() },
                 toggleFocus: { [weak self] in self?.toggleFocusMode(); self?.updateQuickPanel() },
                 toggleAlerts: { [weak self] in self?.handleToggleAlert(); self?.updateQuickPanel() },
-                openNetwork: { [weak self] in self?.selectCenterPage(.network) }))
+                openNetwork: { [weak self] in self?.selectCenterPage(.network) },
+                openCampusUsage: { [weak self] in self?.openCampusUsage() }))
         case .settings: return AnyView(makeSettingsView())
         case .history: return AnyView(EmptyView()) // rendered from explicit snapshot
         default: return AnyView(makeManagementView(page))
@@ -2440,6 +2496,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         loadUIPreferences()
         managementWindowController?.window?.appearance = dashboardAppearance.native
         onboardingWindow?.window?.appearance = dashboardAppearance.native
+        campusUsageWindow?.window?.appearance = dashboardAppearance.native
         popover?.appearance = dashboardAppearance.native
         popover?.contentViewController?.view.appearance = dashboardAppearance.native
         updateStatusBar()
@@ -2546,7 +2603,16 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             createBundle: { [weak self] in self?.createHistoryBundle() },
             inspectBundle: { [weak self] in self?.inspectHistoryBundle() },
             recoverBundle: { [weak self] in self?.recoverHistoryBundleCopy() },
-            applyAppearance: { [weak self] in self?.applyUIPreferences() }
+            applyAppearance: { [weak self] in self?.applyUIPreferences() },
+            campusNotice: campusUsageNotice,
+            setDailyCampusNotice: { [weak self] enabled in self?.setDailyCampusUsageNotice(enabled) },
+            sendCampusNotice: { [weak self] in self?.sendCampusUsageNow() },
+            authorizeCampusThresholds: { [weak self] in
+                self?.requestCampusNoticePermission { app in
+                    app.campusThresholdCheckAfter = 0
+                    app.campusUsageNotice.status = "已允許門檻通知。"
+                }
+            }
         )
     }
 
@@ -2584,13 +2650,13 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         let remDl = max(0, dlQuotaBytes - dlUsed)
         let remUl = max(0, ulQuotaBytes - ulUsed)
         
-        let remTotalGB = remTotal / (1024 * 1024 * 1024)
-        let remDlGB = remDl / (1024 * 1024 * 1024)
-        let remUlGB = remUl / (1024 * 1024 * 1024)
+        let remTotalGB = remTotal / Double(CampusReferenceQuota.bytesPerGB)
+        let remDlGB = remDl / Double(CampusReferenceQuota.bytesPerGB)
+        let remUlGB = remUl / Double(CampusReferenceQuota.bytesPerGB)
         
-        let usagePct = min(max((totalUsed / totalQuotaBytes) * 100.0, 0.0), 100.0)
-        let dlPct = min(max((dlUsed / dlQuotaBytes) * 100.0, 0.0), 100.0)
-        let ulPct = min(max((ulUsed / ulQuotaBytes) * 100.0, 0.0), 100.0)
+        let usagePct = totalQuotaBytes > 0 ? min(totalUsed / totalQuotaBytes * 100, 100) : 0
+        let dlPct = dlQuotaBytes > 0 ? min(dlUsed / dlQuotaBytes * 100, 100) : 0
+        let ulPct = ulQuotaBytes > 0 ? min(ulUsed / ulQuotaBytes * 100, 100) : 0
         
         var appsArray: [[String: String]] = []
         let appNow = ProcessInfo.processInfo.systemUptime
@@ -2708,9 +2774,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             )).first?.summary ?? "狀態未知",
             "observedInterfaces": sampledScopes.keys.sorted().joined(separator: ", "),
             "date": currentDateString,
-            "quotaTotalGB": String(format: "%.0f", totalQuotaBytes / (1024 * 1024 * 1024)),
-            "quotaDlGB": String(format: "%.0f", dlQuotaBytes / (1024 * 1024 * 1024)),
-            "quotaUlGB": String(format: "%.0f", ulQuotaBytes / (1024 * 1024 * 1024)),
+            "quotaTotalGB": String(format: "%.0f", totalQuotaBytes / Double(CampusReferenceQuota.bytesPerGB)),
+            "quotaDlGB": String(format: "%.0f", dlQuotaBytes / Double(CampusReferenceQuota.bytesPerGB)),
+            "quotaUlGB": String(format: "%.0f", ulQuotaBytes / Double(CampusReferenceQuota.bytesPerGB)),
             "remTotalStr": String(format: "%.2f", remTotalGB),
             "usagePctStr": String(format: "%.1f%%", usagePct),
             "usedTotalStr": formatBytes(totalUsed),
@@ -2833,12 +2899,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 if let coverage = restoredCoverage { dailyScopeCoverage = coverage }
                 if json["alert_ledger_valid"] as? Bool == false {
                     alertLedgerBlockedDay = today
-                } else if let raw = json["alert_ledger"] {
+                } else {
                     do {
-                        guard JSONSerialization.isValidJSONObject(raw) else { throw ContractError.invalidField("alertLedger") }
-                        let bytes = try JSONSerialization.data(withJSONObject: raw)
-                        let tiers = try JSONDecoder().decode([String: Int].self, from: bytes)
-                        try quotaAlertLedger.restore(day: today, tiers: tiers)
+                        try Self.restoreQuotaAlertLedger(&quotaAlertLedger, json["alert_ledger"], day: today)
+                        try Self.restoreQuotaAlertLedger(&downloadQuotaAlerts, json["alert_download_ledger"], day: today)
+                        try Self.restoreQuotaAlertLedger(&uploadQuotaAlerts, json["alert_upload_ledger"], day: today)
                     } catch { alertLedgerBlockedDay = today }
                 }
             } else {
@@ -2869,6 +2934,13 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
     }
 
+    private static func restoreQuotaAlertLedger(_ ledger: inout QuotaAlertLedger, _ raw: Any?, day: String) throws {
+        guard let raw else { return }
+        guard JSONSerialization.isValidJSONObject(raw) else { throw ContractError.invalidField("alertLedger") }
+        let bytes = try JSONSerialization.data(withJSONObject: raw)
+        try ledger.restore(day: day, tiers: JSONDecoder().decode([String: Int].self, from: bytes))
+    }
+
     @discardableResult
     func savePersistedState(allowFinalizingPriorDay: Bool = false) -> Bool {
         let today = getTodayString()
@@ -2896,6 +2968,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             "display_mode": displayMode,
             "alert_enabled": isAlertEnabled,
             "alert_ledger": quotaAlertLedger.persistedTiers(day: currentDateString),
+            "alert_download_ledger": downloadQuotaAlerts.persistedTiers(day: currentDateString),
+            "alert_upload_ledger": uploadQuotaAlerts.persistedTiers(day: currentDateString),
             "alert_ledger_valid": alertLedgerBlockedDay != currentDateString,
             "lid_guard_enabled": isLidGuardEnabled,
             "idle_guard_enabled": isIdleGuardEnabled,
@@ -3021,6 +3095,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         guard getifaddrs(&list) == 0, let first = list else {
             interfaceMetadataCache.invalidate()
             clearManualScope()
+            connectedCampusInterfaces = []
+            campusWiredSelection = nil
+            clearCampusWiFiSelection()
             return []
         }
         defer { freeifaddrs(list) }
@@ -3050,6 +3127,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         var addresses: [String: [String]] = [:]
         var linkNames = Set<String>()
         var ambiguousLinks = Set<String>()
+        var runningPhysicalLinks = Set<String>()
         var usableIPv6Names = Set<String>()
         var tunnels = Set<String>()
         var familyEvidence: [String: InterfaceAddressEvidence] = [:]
@@ -3090,10 +3168,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 }
             } else if address.pointee.sa_family == UInt8(AF_LINK) {
                 if !linkNames.insert(name).inserted { ambiguousLinks.insert(name) }
+                let upAndRunning = UInt32(IFF_UP | IFF_RUNNING)
+                if item.ifa_flags & upAndRunning == upAndRunning { runningPhysicalLinks.insert(name) }
             }
         }
         observedTunnelCandidates = tunnels.sorted()
         observedAddressEvidence = familyEvidence
+        connectedCampusInterfaces = runningPhysicalLinks.subtracting(ambiguousLinks)
+        let wifiIDBefore = campusWiFiInterface.flatMap { campusAssociationID(for: $0) }
+        var wifiLinkMatched = false
         let samples: [ScopedInterfaceSample] = linkNames.subtracting(ambiguousLinks).sorted().compactMap { name in
             guard let reading = InterfaceMIBReader.read(name), let kind = types[name],
                   inventory[name] == reading.index else { return nil }
@@ -3101,21 +3184,83 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             let identity = ips.isEmpty ? "" : kind + "|" + ips.joined(separator: ",")
             let candidate = ScopedInterfaceSample(counters: reading.counters, scope: .unknown,
                 identity: identity, counterGeneration: String(reading.index))
-            // A local selection applies only while this exact sampled identity remains.
-            let explicit = name == activeInterface && isConnected &&
-                manualScopeSelection?.matches(candidate) == true ? manualScopeSelection?.scope : nil
+            // The dual connection mapping is valid only while each confirmed link matches.
+            let isWiFi = kind == (kSCNetworkInterfaceTypeIEEE80211 as String)
+            let physical = runningPhysicalLinks.contains(name)
+            let explicit: NetworkScope?
+            if name == activeInterface, isConnected, manualScopeSelection?.matches(candidate) == true {
+                explicit = manualScopeSelection?.scope
+            } else if physical, !isWiFi, campusWiredSelection?.matches(candidate) == true {
+                explicit = .dorm
+            } else if physical, isWiFi, campusWiFiSelection?.matches(candidate) == true,
+                      let wifiIDBefore, wifiIDBefore == campusWiFiAssociationID,
+                      campusAssociationID(for: name) == wifiIDBefore {
+                wifiLinkMatched = true
+                explicit = .campusWifi
+            } else {
+                explicit = nil
+            }
             let scope = InterfaceScopeEvidence.resolve(ipv4: ips.filter { !$0.contains(":") },
                 hasUsableIPv6: usableIPv6Names.contains(name),
                 isWiFi: kind == (kSCNetworkInterfaceTypeIEEE80211 as String), explicit: explicit)
             return ScopedInterfaceSample(counters: reading.counters, scope: scope,
                 identity: identity, counterGeneration: String(reading.index))
         }
+        if let campusWiredSelection,
+           !samples.contains(where: { runningPhysicalLinks.contains($0.counters.interfaceID) && campusWiredSelection.matches($0) }) {
+            self.campusWiredSelection = nil
+        }
+        if campusWiFiSelection != nil && !wifiLinkMatched {
+            clearCampusWiFiSelection()
+        }
+        syncCampusConnectionStatus()
         if let selection = manualScopeSelection,
            !samples.contains(where: { $0.counters.interfaceID == activeInterface &&
                isConnected && selection.matches($0) && $0.scope == selection.scope }) {
             clearManualScope()
         }
         return samples
+    }
+
+    private func clearCampusWiFiSelection() {
+        campusWiFiSelection = nil
+        campusWiFiAssociationID = nil
+        campusWiFiInterface = nil
+    }
+
+    private func syncCampusConnectionStatus() {
+        let wired = campusWiredSelection == nil ? "有線未標記" : "有線已標記為宿舍"
+        let wifi = campusWiFiSelection == nil ? "Wi-Fi 未標記" : "Wi-Fi 已標記為校園"
+        let status = wired + " · " + wifi
+        if campusUsageNotice.connectionStatus != status { campusUsageNotice.connectionStatus = status }
+    }
+
+    private func campusAssociationID(for interface: String) -> String? {
+        guard networkProfiles.enabled, wifiLocationManager?.authorizationStatus == .authorizedAlways else { return nil }
+        return WiFiAssociation(interface: interface).id
+    }
+
+    private func classifyConnectedCampusLinks() {
+        let variants = readScopedInterfaces().filter {
+            connectedCampusInterfaces.contains($0.counters.interfaceID) &&
+                ManualScopeSelection(scope: .dorm, sample: $0) != nil &&
+                (observedAddressEvidence[$0.counters.interfaceID]?.hasIPv4 == true ||
+                 observedAddressEvidence[$0.counters.interfaceID]?.hasNonLinkLocalIPv6 == true)
+        }
+        let wired = variants.filter { $0.identity.hasPrefix((kSCNetworkInterfaceTypeEthernet as String) + "|") }
+        let wifi = variants.filter { $0.identity.hasPrefix((kSCNetworkInterfaceTypeIEEE80211 as String) + "|") }
+        let chosenWired = wired.first { $0.counters.interfaceID == activeInterface } ?? (wired.count == 1 ? wired.first : nil)
+        if let chosenWired {
+            campusWiredSelection = ManualScopeSelection(scope: .dorm, sample: chosenWired)
+        }
+        if wifi.count == 1, let selected = wifi.first, let id = campusAssociationID(for: selected.counters.interfaceID) {
+            campusWiFiSelection = ManualScopeSelection(scope: .campusWifi, sample: selected)
+            campusWiFiAssociationID = id
+            campusWiFiInterface = selected.counters.interfaceID
+        }
+        clearManualScope()
+        syncCampusConnectionStatus()
+        updateQuickPanel()
     }
 
     private static func readPhysicalInterfaceKinds() -> [String: String] {
@@ -3489,6 +3634,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             trafficEventDetector.ingest(identity: nil, uptime: uptime, date: Date(), download: nil, upload: nil)
         }
         scheduleObservations(at: uptime)
+        checkDailyCampusUsageNotice(at: uptime)
         updateForecast(samples: samples, deltas: deltas, elapsed: elapsed)
 
         if lastPeriodicSaveUptime.map({ uptime < $0 || uptime - $0 >= 10 }) ?? true {
@@ -3498,15 +3644,14 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
         
         // 興大網路環境 (宿網或校園 Wi-Fi) 下啟用流量預警推播與急停防護
-        if isAlertEnabled && isQuotaRestricted {
-            checkAndSendSmartAlerts()
-        }
+        checkAndSendSmartAlerts(at: uptime)
         
         syncNetworkProfileContext()
         refreshWiFiName()
         updateStatusBar()
         syncVisibleCenter()
-        
+        if campusUsageWindow?.window?.isVisible == true { updateQuickPanel() }
+
         if popover.isShown {
             pushDataToWebUI()
         }
@@ -3549,20 +3694,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     private func localQuotaAssessment() -> LocalQuotaAssessment? {
         let scope = sampledScopes[activeInterface] ?? .unknown
-        guard isConnected, isQuotaRestricted, hasLocalScopeEvidence(scope),
-              (scope == .dorm && isDormNetwork) || (scope == .campusWifi && isCampusWifi) else { return nil }
-        let (_, dl, ul) = getEffectiveUsedBytes()
-        guard let received = UInt64(exactly: dl), let sent = UInt64(exactly: ul) else { return nil }
-        return LocalQuotaPolicy.assess(received: received, sent: sent,
-            receiveLimit: UInt64(dlQuotaBytes), sendLimit: UInt64(ulQuotaBytes), totalLimit: UInt64(totalQuotaBytes))
-    }
-
-    private func budgetLabel(_ budget: LimitingBudget) -> String {
-        switch budget {
-        case .download: return "下載"
-        case .upload: return "上傳"
-        case .total: return "總量"
-        }
+        guard let quota = activeReferenceQuota, hasLocalScopeEvidence(scope) else { return nil }
+        return quota.assessment(for: trafficLedger.totals(for: scope))
     }
 
     func forecastPresentation() -> (message: String, level: String) {
@@ -3585,31 +3718,169 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                                                   hasUnattributedTraffic: unattributedInBytes > 0 || unattributedOutBytes > 0)
     }
 
-    func checkAndSendSmartAlerts() {
-        guard alertLedgerBlockedDay != currentDateString,
-              let assessment = localQuotaAssessment() else { return }
-        let scope = sampledScopes[activeInterface] ?? .unknown
-        guard quotaAlertLedger.shouldNotify(day: currentDateString, scope: scope,
-                 tier: assessment.tier, enabled: isAlertEnabled) else { return }
-        // Reserve the attempt before dispatch. A crash may omit delivery, but
-        // a successful state write prevents duplicate attempts after restart.
-        guard savePersistedState() else {
-            alertLedgerBlockedDay = currentDateString
-            return
+    private func pendingCampusThresholds() -> [(scope: NetworkScope, download: LocalQuotaTier, upload: LocalQuotaTier)] {
+        guard isAlertEnabled, alertLedgerBlockedDay != currentDateString else { return [] }
+        return [NetworkScope.dorm, .campusWifi].compactMap { scope in
+            guard hasLocalScopeEvidence(scope), let quota = CampusReferenceQuota(scope: scope) else { return nil }
+            let (download, upload) = quota.thresholdTiers(for: trafficLedger.totals(for: scope))
+            let newDownload = download > downloadQuotaAlerts.recordedTier(day: currentDateString, scope: scope) ? download : .normal
+            let newUpload = upload > uploadQuotaAlerts.recordedTier(day: currentDateString, scope: scope) ? upload : .normal
+            return newDownload == .normal && newUpload == .normal ? nil : (scope, newDownload, newUpload)
         }
-        sendSystemNotification(title: "NetGuard 本機用量提醒",
-            body: "本機估計\(budgetLabel(assessment.limitingBudget))已達 \(assessment.tier.rawValue == 3 ? "95" : assessment.tier.rawValue == 2 ? "85" : "70")% 設定額度。請核對實際配額，無自動斷網或停止程式。",
-            isCritical: true, quotaAlert: true)
+    }
+
+    private func checkAndSendSmartAlerts(at uptime: TimeInterval) {
+        guard isAlertEnabled, uptime >= campusThresholdCheckAfter,
+              !campusThresholdCheckPending, !pendingCampusThresholds().isEmpty else { return }
+        campusThresholdCheckAfter = uptime + 60
+        campusThresholdCheckPending = true
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.campusThresholdCheckPending = false
+                guard allowed else {
+                    self.campusUsageNotice.status = "請在設定中允許門檻通知。"
+                    return
+                }
+                self.deliverCampusThresholds()
+            }
+        }
+    }
+
+    private func deliverCampusThresholds() {
+        guard workflowPowerGuard.allowsSampling else { return }
+        for pending in pendingCampusThresholds() {
+            guard let quota = CampusReferenceQuota(scope: pending.scope) else { continue }
+            let day = currentDateString
+            let totals = trafficLedger.totals(for: pending.scope)
+            var lines: [String] = []
+            if downloadQuotaAlerts.shouldNotify(day: day, scope: pending.scope, tier: pending.download, enabled: true) {
+                lines.append(campusThresholdLine("下載", used: totals.received, limit: quota.download, tier: pending.download))
+            }
+            if uploadQuotaAlerts.shouldNotify(day: day, scope: pending.scope, tier: pending.upload, enabled: true) {
+                lines.append(campusThresholdLine("上傳", used: totals.sent, limit: quota.upload, tier: pending.upload))
+            }
+            guard !lines.isEmpty else { continue }
+            _ = quotaAlertLedger.shouldNotify(day: day, scope: pending.scope,
+                                             tier: max(pending.download, pending.upload), enabled: true)
+            guard savePersistedState() else {
+                alertLedgerBlockedDay = day
+                return
+            }
+            let content = UNMutableNotificationContent()
+            let name = pending.scope == .dorm ? "宿舍網路" : "校園 Wi-Fi"
+            content.title = "NetGuard · " + name + "用量提醒"
+            content.body = lines.joined(separator: "\n") + "\n本機估計 · 校方每日參考門檻"
+            let id = "netguard.campus-usage.threshold." + day + "." + pending.scope.rawValue + "." +
+                String(pending.download.rawValue) + "." + String(pending.upload.rawValue)
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
+                guard error != nil else { return }
+                DispatchQueue.main.async {
+                    self?.campusUsageNotice.status = "門檻通知未能送出，請檢查 macOS 通知設定。"
+                }
+            }
+        }
+    }
+
+    private func campusThresholdLine(_ direction: String, used: UInt64, limit: UInt64, tier: LocalQuotaTier) -> String {
+        let percent = tier == .critical ? 95 : tier == .high ? 85 : 70
+        return "\(direction)已達 \(percent)% · " + CampusDailyUsage.amount(used) + "／" + CampusDailyUsage.reference(limit)
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let campusNotice = notification.request.identifier.hasPrefix("netguard.campus-usage.")
+        completionHandler(campusNotice ? [.banner, .list] : [])
+    }
+
+    private func requestCampusNoticePermission(_ action: @escaping (RealtimeTrafficApp) -> Void) {
+        guard !campusUsageNotice.busy else { return }
+        campusUsageNotice.busy = true
+        campusUsageNotice.status = "確認 macOS 通知權限中"
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { [weak self] granted, error in
+            let allowed = granted && error == nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.campusUsageNotice.busy = false
+                guard allowed else {
+                    self.campusUsageNotice.status = "請在「系統設定 → 通知」允許 NetGuard。"
+                    return
+                }
+                self.campusUsageNotice.status = ""
+                action(self)
+            }
+        }
+    }
+
+    @objc private func sendCampusUsageNow() {
+        requestCampusNoticePermission { app in app.deliverCampusUsageNotice(daily: false) }
+    }
+
+    private func setDailyCampusUsageNotice(_ enabled: Bool) {
+        if enabled {
+            requestCampusNoticePermission { app in
+                app.campusUsageNotice.dailyEnabled = true
+                UserDefaults.standard.set(true, forKey: app.campusDailyEnabledKey)
+                app.campusDailyCheckAfter = 0
+            }
+        } else {
+            campusUsageNotice.dailyEnabled = false
+            campusUsageNotice.status = ""
+            UserDefaults.standard.set(false, forKey: campusDailyEnabledKey)
+        }
+    }
+
+    private func dailyCampusNoticeDue() -> Bool {
+        guard campusUsageNotice.dailyEnabled, !campusUsageNotice.busy,
+              workflowPowerGuard.allowsSampling, campusDailyUsage().hasCampusSamples else { return false }
+        let last = UserDefaults.standard.string(forKey: campusDailyDayKey)
+        return CampusDailyUsage.shouldSendDaily(day: currentDateString, lastSent: last, now: Date())
+    }
+
+    private func checkDailyCampusUsageNotice(at uptime: TimeInterval) {
+        guard !campusDailyCheckPending, uptime >= campusDailyCheckAfter, dailyCampusNoticeDue() else { return }
+        campusDailyCheckAfter = uptime + 300
+        campusDailyCheckPending = true
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.campusDailyCheckPending = false
+                guard self.dailyCampusNoticeDue() else { return }
+                guard allowed else {
+                    self.campusUsageNotice.status = "每日通知暫停。請在「系統設定 → 通知」允許 NetGuard。"
+                    return
+                }
+                self.deliverCampusUsageNotice(daily: true)
+            }
+        }
+    }
+
+    private func deliverCampusUsageNotice(daily: Bool) {
+        let content = UNMutableNotificationContent()
+        content.title = "NetGuard · 今日宿網與校園用量"
+        content.body = campusDailyUsage().notificationBody
+        let day = currentDateString
+        let id = daily ? "netguard.campus-usage." + day : "netguard.campus-usage.manual"
+        if daily { UserDefaults.standard.set(day, forKey: campusDailyDayKey) }
+        campusUsageNotice.busy = true
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
+            let failed = error != nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.campusUsageNotice.busy = false
+                self.campusUsageNotice.status = failed ? "通知未能送出，請檢查 macOS 通知設定。" : "已交給 macOS 通知中心。"
+            }
+        }
     }
 
     // Fixed AppleScript program; external titles/messages are argv data, not code.
-    func sendSystemNotification(title: String, body: String, isCritical: Bool = false, quotaAlert: Bool = false) {
+    func sendSystemNotification(title: String, body: String, isCritical: Bool = false) {
         guard isCritical else { return }
-        if !quotaAlert {
-            let now = Date().timeIntervalSince1970
-            guard (now - lastCriticalNotificationTime) > 14400.0 else { return }
-            lastCriticalNotificationTime = now
-        }
+        let now = Date().timeIntervalSince1970
+        guard (now - lastCriticalNotificationTime) > 14400.0 else { return }
+        lastCriticalNotificationTime = now
         DispatchQueue.global(qos: .utility).async {
             _ = ProbeRunner.runApproved("/usr/bin/osascript", ["-e", "on run argv", "-e",
                 "display notification (item 2 of argv) with title (item 1 of argv)",
@@ -3881,6 +4152,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         menu.addItem(item("開啟管理中心", #selector(openManagementCenter), symbol: "square.grid.2x2"))
         menu.addItem(item("設定…", #selector(openNativeSettings), symbol: "gearshape", key: ","))
         menu.addItem(item("首次使用引導", #selector(openNetworkOnboarding), symbol: "questionmark.circle"))
+        menu.addItem(item("查看今日網路用量", #selector(openCampusUsage), symbol: "chart.bar"))
+        menu.addItem(item("發送今日宿網與校園用量", #selector(sendCampusUsageNow), symbol: "bell"))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(item("重要工作模式", #selector(toggleFocusMode), checked: workflowPowerGuard.focusEnabled))
         menu.addItem(item("流量用量提醒", #selector(handleToggleAlert), checked: isAlertEnabled))

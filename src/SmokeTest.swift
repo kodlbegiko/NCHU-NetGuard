@@ -124,6 +124,22 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         }
         button.image = measuredDashboard.image(appearance: button.effectiveAppearance)
 
+        let usageFixture = CampusDailyUsage(dorm: DailyScopeTotals(), unclassified: DailyScopeTotals(received: 100))
+        let usageText = usageFixture.notificationBody
+        let localEvening = ISO8601DateFormatter().date(from: "2026-12-03T13:00:00Z")
+        guard usageFixture.hasCampusSamples,
+              usageText.contains("宿舍網路　下載 0 B · 上傳 0 B"),
+              usageText.contains("校園 Wi-Fi　未量測"),
+              usageText.contains("未分類　"),
+              CampusDailyUsage.quotaReading(used: nil, limit: 7_000_000_000) == "已用與估計剩餘尚未量測",
+              CampusDailyUsage.quotaReading(used: 8_000_000_000, limit: 7_000_000_000).hasSuffix("估計剩 0 B"),
+              let localEvening,
+              CampusDailyUsage.shouldSendDaily(day: "2026-12-03", lastSent: nil, now: localEvening),
+              !CampusDailyUsage.shouldSendDaily(day: "2026-12-03", lastSent: nil,
+                                               now: localEvening.addingTimeInterval(-1)),
+              !CampusDailyUsage.shouldSendDaily(day: "2026-12-03", lastSent: "2026-12-03", now: localEvening)
+        else { fail("campus usage notification evidence") }
+
         let fixtureProfiles = NetworkProfilesModel()
         fixtureProfiles.ssid = "Fixture Wi-Fi"
         fixtureProfiles.canEdit = true
@@ -155,9 +171,9 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             received: 1024, sent: 512, receiveLimit: 7 * 1_073_741_824, sendLimit: 4 * 1_073_741_824,
             speedText: "↓ 0 B/s   ↑ 0 B/s", diagnostic: "Fixture", forecast: "Fixture", provider: "未確認",
             focusEnabled: false, alertsEnabled: false, throughput: chartWindow.recent(at: 2))
-        quick.context = DashboardContext(interfaceName: "en0")
+        quick.context = DashboardContext(interfaceName: "en0", campusUsage: usageFixture, canClassifyCurrentNetwork: true)
         host(QuickPanel(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
-            openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}, profiles: fixtureProfiles),
+            openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}, profiles: fixtureProfiles, campusNotice: CampusUsageNoticeModel()),
             title: "Smoke · Quick panel", width: 380, height: 570)
 
         let settings = NetGuardSettingsModel()
