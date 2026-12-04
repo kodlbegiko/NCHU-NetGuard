@@ -104,4 +104,103 @@ final class ProfileTrafficLedgerTests: XCTestCase {
         XCTAssertEqual(restored.reading(profileID: dorm)?.days.map(\.day), ["2026-12-03", day])
         XCTAssertNil(try ProfileTrafficLedger(directory: path, month: "2027-01").reading(profileID: dorm))
     }
+
+    func testWiredProfileRoundTripAndGatewayBoundary() throws {
+        let label = SavedNetworkProfile.ethernetLabel
+        let wired = try XCTUnwrap(SavedNetworkProfile(id: dorm, ssid: label, alias: "Dorm wired",
+            category: .dorm, monthlyBudgetGB: 30, medium: .ethernet))
+        let wifi = try XCTUnwrap(SavedNetworkProfile(id: hotspot, ssid: label, alias: "Dorm Wi-Fi", category: .external))
+        let restored = try XCTUnwrap(SavedNetworkProfile.restore(JSONEncoder().encode([wired, wifi])))
+        XCTAssertEqual(restored, [wired, wifi])
+        XCTAssertEqual(SavedNetworkProfile.matching(restored, id: dorm, ssid: label, medium: .ethernet), wired)
+        XCTAssertNil(SavedNetworkProfile.matching(restored, id: dorm, ssid: label))
+        XCTAssertNil(SavedNetworkProfile.matching(restored, id: hotspot, ssid: label, medium: .ethernet))
+        XCTAssertNil(SavedNetworkProfile.linking(restored, associationID: String(repeating: "c", count: 64),
+            ssid: label, to: wired.id))
+
+        let sample = ScopedInterfaceSample(counters: .init(interfaceID: "en4", received: 100, sent: 20),
+            scope: .dorm, identity: "Ethernet|192.0.2.10", counterGeneration: "9")
+        let delta = ScopedTrafficDelta(scope: .dorm, delta: .init(received: 100, sent: 20, quality: .measured))
+        var meter = ProfileTrafficAttribution()
+        XCTAssertNil(meter.ingest(profileID: wired.id, associationID: wired.id, sample: sample, delta: delta))
+        XCTAssertEqual(meter.ingest(profileID: wired.id, associationID: wired.id, sample: sample, delta: delta), delta.delta)
+        XCTAssertNil(meter.ingest(profileID: nil, associationID: nil, sample: sample, delta: delta))
+        XCTAssertNil(meter.ingest(profileID: wired.id, associationID: wired.id, sample: sample, delta: delta))
+        XCTAssertEqual(meter.ingest(profileID: wired.id, associationID: wired.id, sample: sample, delta: delta), delta.delta)
+    }
+
+    func testBudgetAcceptsFullWidthDigits() {
+        XCTAssertEqual(SavedNetworkProfile.parseMonthlyBudget(" １００００ "), 10_000)
+        XCTAssertEqual(SavedNetworkProfile.parseMonthlyBudget("１"), 1)
+        XCTAssertNil(SavedNetworkProfile.parseMonthlyBudget("１.５"))
+        XCTAssertNil(SavedNetworkProfile.parseMonthlyBudget("１０００１"))
+        XCTAssertNil(SavedNetworkProfile.parseMonthlyBudget("０"))
+    }
+
+    func testMonthlyCSVPreservesMeasuredZeroAndOmitsUnobservedDays() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var ledger = try ProfileTrafficLedger(directory: path, month: month)
+        try ledger.add(profileID: dorm, day: "2026-12-04", received: 4, sent: 5)
+        try ledger.add(profileID: dorm, day: day, received: 0, sent: 0)
+        XCTAssertEqual(ledger.reading(profileID: dorm)?.csv(), [
+            "date,total_bytes,download_bytes,upload_bytes,status",
+            "2026-12-02,0,0,0,recorded",
+            "2026-12-04,9,4,5,recorded",
+            ""
+        ].joined(separator: "\r\n"))
+    }
+
+    func testBackupIncludesLiveAndClosedMonthsAndNoOtherProfiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("ledger", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = try XCTUnwrap(SavedNetworkProfile(id: dorm, ssid: "Dorm", alias: "Dorm",
+                                                       category: .dorm, monthlyBudgetGB: 20))
+        let destination = root.appendingPathComponent("network-backup.json")
+        var november = try ProfileTrafficLedger(directory: directory, month: "2026-11")
+        try november.add(profileID: dorm, day: "2026-11-30", received: 4, sent: 5)
+        try november.add(profileID: hotspot, day: "2026-11-30", received: 90, sent: 90)
+        try november.flush()
+        var current = try ProfileTrafficLedger(directory: directory, month: month)
+        try current.add(profileID: dorm, day: day, received: 10, sent: 1)
+        try current.flush()
+        try current.add(profileID: dorm, day: day, received: 100, sent: 0)
+        try current.add(profileID: hotspot, day: day, received: 10, sent: 10)
+
+        try ProfileTrafficLedger.backup(profile: profile, directory: directory, current: current, to: destination)
+        let restored = try ProfileTrafficLedger.readBackup(destination)
+        XCTAssertEqual(restored.profile, profile)
+        XCTAssertEqual(restored.months.map(\.month), ["2026-11", month])
+        XCTAssertEqual(restored.months.map(\.received), [4, 110])
+        XCTAssertEqual(restored.months.map(\.sent), [5, 1])
+        XCTAssertFalse(String(decoding: try Data(contentsOf: destination), as: UTF8.self).contains(hotspot))
+        XCTAssertEqual(try ProfileTrafficLedger(directory: directory, month: month).reading(profileID: dorm)?.received, 10)
+
+        XCTAssertThrowsError(try ProfileTrafficLedger.backup(profile: profile, directory: directory,
+                                                            current: current, to: destination))
+        XCTAssertThrowsError(try ProfileTrafficLedger.backup(profile: profile, directory: directory, current: current,
+                                                            to: directory.appendingPathComponent("2026-10.json")))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["ledger", "network-backup.json"])
+        let untouched = try ProfileTrafficLedger.readBackup(destination)
+        XCTAssertEqual(untouched.profile, restored.profile)
+        XCTAssertEqual(untouched.months, restored.months)
+    }
+
+    func testEmptyBackupAndDuplicateMonthValidation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("missing", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = try XCTUnwrap(SavedNetworkProfile(id: dorm, ssid: "Dorm", alias: "Dorm", category: .dorm))
+        let current = try ProfileTrafficLedger(directory: directory, month: month)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let destination = root.appendingPathComponent("network-backup.json")
+        try ProfileTrafficLedger.backup(profile: profile, directory: directory, current: current, to: destination)
+        XCTAssertTrue(try ProfileTrafficLedger.readBackup(destination).months.isEmpty)
+        let profileObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(profile))
+        let entry: [String: Any] = ["month": month, "days": [["day": day, "received": 1, "sent": 0]]]
+        let duplicate: [String: Any] = ["version": 1, "profile": profileObject, "months": [entry, entry]]
+        let invalid = root.appendingPathComponent("invalid.json")
+        try JSONSerialization.data(withJSONObject: duplicate).write(to: invalid)
+        XCTAssertThrowsError(try ProfileTrafficLedger.readBackup(invalid))
+    }
 }

@@ -12,6 +12,7 @@ import CoreWLAN
 import CoreLocation
 import CryptoKit
 import UserNotifications
+import UniformTypeIdentifiers
 import Darwin
 
 // MARK: - 歷史紀錄模型與管理器
@@ -330,7 +331,53 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         .appendingPathComponent("Library/Application Support/NCHU-NetGuard/profile-traffic", isDirectory: true)
     private var profileLedger: ProfileTrafficLedger?
     private var profileAttribution = ProfileTrafficAttribution()
+    private var wiredProfileAttribution: [String: ProfileTrafficAttribution] = [:]
+    private var wiredProfileEvidence: [String: WiredProfileEvidence] = [:]
+    private lazy var wiredProfileStore = SCDynamicStoreCreate(nil, "NetGuard wired profiles" as CFString, nil, nil)
+
+    private struct WiredProfileEvidence: Equatable {
+        let id: String
+        let addresses: Set<String>
+
+        func matches(_ sample: ScopedInterfaceSample) -> Bool {
+            let fields = sample.identity.split(separator: "|", maxSplits: 1)
+            guard fields.count == 2, fields[0] == kSCNetworkInterfaceTypeEthernet as String else { return false }
+            let ipv4 = Set(fields[1].split(separator: ",").filter { !$0.contains(":") }.map(String.init))
+            return ipv4 == addresses
+        }
+    }
+
+    private func readWiredProfileEvidence() -> [String: WiredProfileEvidence] {
+        guard let wiredProfileStore,
+              let services = SCDynamicStoreCopyMultiple(wiredProfileStore, nil,
+                  ["State:/Network/Service/[^/]+/IPv4"] as CFArray) as? [String: [String: Any]]
+        else { return [:] }
+        var result: [String: WiredProfileEvidence] = [:]
+        var seen: Set<String> = []
+        var ambiguous: Set<String> = []
+        for service in services.values {
+            guard let name = service["InterfaceName"] as? String, name.hasPrefix("en") else { continue }
+            if !seen.insert(name).inserted { ambiguous.insert(name) }
+            guard service["ConfirmedInterfaceName"] as? String == name,
+                  let router = service["Router"] as? String,
+                  service["ARPResolvedIPAddress"] as? String == router,
+                  let hardware = (service["ARPResolvedHardwareAddress"] as? String)?.lowercased(),
+                  hardware.range(of: "^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", options: .regularExpression) != nil,
+                  hardware != "00:00:00:00:00:00",
+                  let first = UInt8(hardware.prefix(2), radix: 16), first & 1 == 0,
+                  let addresses = service["Addresses"] as? [String], !addresses.isEmpty else { continue }
+            var address = in_addr()
+            guard inet_pton(AF_INET, router, &address) == 1, address.s_addr != 0 else { continue }
+            let id = SHA256.hash(data: Data(("ethernet|" + router + "|" + hardware).utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            result[name] = WiredProfileEvidence(id: id, addresses: Set(addresses))
+        }
+        for name in ambiguous { result.removeValue(forKey: name) }
+        return result
+    }
+
     private var observesWiFiChanges = false
+    private var initialRouteDiscoveryCompleted = false
 
     private struct WiFiAssociation: Equatable {
         let ssid: String?
@@ -353,6 +400,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     private func configureNetworkProfiles() {
         let defaults = UserDefaults.standard
+        networkProfiles.onboardingConnection = nil
         networkProfiles.enabled = defaults.bool(forKey: "NetGuard.wifiNameEnabled")
         if let data = defaults.data(forKey: "NetGuard.networkProfiles") {
             if let rows = SavedNetworkProfile.restore(data) { networkProfiles.saved = rows }
@@ -375,6 +423,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             guard let self else { return nil }
             return try ProfileTrafficLedger(directory: self.profileLedgerDirectory, month: month).reading(profileID: id)
         }
+        networkProfiles.exportHistoryBackup = { [weak self] id in self?.exportProfileHistoryBackup(id) }
         openProfileLedger()
         if networkProfiles.enabled {
             let manager = CLLocationManager()
@@ -386,6 +435,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     private func invalidateNetworkProfileContext() {
         profileAttribution.reset()
+        wiredProfileAttribution.removeAll()
+        wiredProfileEvidence.removeAll()
         wifiReadToken = UUID()
         wifiReadBusy = false
         wifiReadUptime = nil
@@ -396,6 +447,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         profileSessionAlias = nil
         profileSessionFingerprint = nil
         networkProfiles.ssid = nil
+        networkProfiles.isEthernet = false
         networkProfiles.alias = nil
         networkProfiles.suggested = nil
         networkProfiles.matchedProfileID = nil
@@ -516,7 +568,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         guard networkProfiles.enabled, isConnected, workflowPowerGuard.allowsOptionalProbes,
               let manager = wifiLocationManager,
               manager.authorizationStatus == .authorizedAlways,
-              !wifiReadBusy, let candidate = manualScopeCandidate(),
+              !wifiReadBusy, let candidate = manualScopeCandidate(), !isEthernet(candidate),
               networkProfiles.saved.isEmpty || !observedWiFiInterface else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if !force, let last = wifiReadUptime, now >= last, now - last < 15 { return }
@@ -544,6 +596,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     private func syncNetworkProfileContext() {
         let candidate = manualScopeCandidate()
+        let connection: Bool? = initialRouteDiscoveryCompleted ? (isConnected ? candidate.map { _ in true } : false) : nil
+        if networkProfiles.onboardingConnection != connection { networkProfiles.onboardingConnection = connection }
         if let candidate {
             if profileCandidate?.matches(candidate) != true {
                 if profileCandidate != nil { invalidateNetworkProfileContext() }
@@ -554,15 +608,21 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             invalidateNetworkProfileContext()
         }
         let scope = sampledScopes[activeInterface] ?? .unknown
-        let matched = canReadProfileAssociation && profileReadInterface == activeInterface
-            ? SavedNetworkProfile.matching(networkProfiles.saved, id: wifiEvidenceID, ssid: networkProfiles.ssid) : nil
+        let ethernet = candidate.map(isEthernet) ?? false
+        let wired = candidate.flatMap { wiredEvidence(for: $0, in: wiredProfileEvidence) }
+        let matched = ethernet ? matchedWiredProfile(wired) :
+            (canReadProfileAssociation && profileReadInterface == activeInterface
+                ? SavedNetworkProfile.matching(networkProfiles.saved, id: wifiEvidenceID, ssid: networkProfiles.ssid) : nil)
+        let fingerprint = ethernet ? wired?.id : wifiEvidenceID
+        if networkProfiles.isEthernet != ethernet { networkProfiles.isEthernet = ethernet }
         let sessionAlias = candidate.flatMap { sample in
-            profileSession?.matches(sample) == true && profileSessionFingerprint == wifiEvidenceID ? profileSessionAlias : nil
+            profileSession?.matches(sample) == true && profileSessionFingerprint == fingerprint ? profileSessionAlias : nil
         }
         let alias = sessionAlias ?? matched?.alias
         let canEdit = candidate != nil
-        let canRemember = canEdit && canReadProfileAssociation && wifiEvidenceID != nil &&
-            networkProfiles.ssid != nil && profileReadInterface == activeInterface && !profileRestoreInvalid
+        let canRemember = canEdit && !profileRestoreInvalid && (ethernet ? wired != nil :
+            canReadProfileAssociation && wifiEvidenceID != nil &&
+            networkProfiles.ssid != nil && profileReadInterface == activeInterface)
         if networkProfiles.alias != alias { networkProfiles.alias = alias }
         if networkProfiles.scope != scope { networkProfiles.scope = scope }
         if networkProfiles.suggested != matched?.category { networkProfiles.suggested = matched?.category }
@@ -572,6 +632,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         let message: String
         if profileRestoreInvalid { message = "已保存設定檔無法驗證；本次命名仍可用" }
         else if !canEdit { message = "等待有效連線採樣" }
+        else if ethernet {
+            if matched != nil { message = networkProfiles.ledgerUnavailable ? "已辨識有線設定檔；帳本無法更新" : "已辨識有線設定檔，流量會記入此網路帳本" }
+            else if canRemember { message = "可命名並記住目前的有線網路" }
+            else { message = "尚無足夠的有線網路識別資料，可先命名本次連線" }
+        }
         else if !networkProfiles.enabled { message = "Wi-Fi 名稱辨識關閉；可手動命名" }
         else if matched != nil {
             message = networkProfiles.ledgerUnavailable ? "已辨識設定檔；帳本無法更新" : "已辨識設定檔；流量將記入此網路帳本"
@@ -600,18 +665,32 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
               let identity = ManualScopeSelection(scope: .external, sample: candidate) else {
             return false
         }
+        let ethernet = isEthernet(candidate)
+        let displayedWired = wiredEvidence(for: candidate, in: wiredProfileEvidence)
         if remember {
-            guard networkProfiles.canRemember,
-                  let live = liveProfileAssociation(), let id = live.id, let ssid = live.ssid,
-                  id == wifiEvidenceID, let displayedSSID = networkProfiles.ssid,
-                  ssid.utf8.elementsEqual(displayedSSID.utf8) else { return false }
-            // A name-only edit must not overwrite a previously saved classification hint.
-            let prior = SavedNetworkProfile.matching(networkProfiles.saved, id: id, ssid: ssid)
+            guard networkProfiles.canRemember else { return false }
+            let id: String
+            let ssid: String
+            let medium: SavedNetworkProfile.Medium?
+            if ethernet {
+                guard let displayedWired, wiredEvidence(for: candidate, in: readWiredProfileEvidence()) == displayedWired else { return false }
+                id = displayedWired.id
+                ssid = SavedNetworkProfile.ethernetLabel
+                medium = .ethernet
+            } else {
+                guard let live = liveProfileAssociation(), let liveID = live.id, let liveSSID = live.ssid,
+                      liveID == wifiEvidenceID, let displayedSSID = networkProfiles.ssid,
+                      liveSSID.utf8.elementsEqual(displayedSSID.utf8) else { return false }
+                id = liveID
+                ssid = liveSSID
+                medium = nil
+            }
+            let prior = SavedNetworkProfile.matching(networkProfiles.saved, id: id, ssid: ssid, medium: medium)
             let profileID = prior?.id ?? id
             let savedScope = applyScope ? scope : prior?.category ?? scope
             guard let profile = SavedNetworkProfile(id: profileID, ssid: ssid, alias: name, category: savedScope,
                                                     monthlyBudgetGB: prior?.monthlyBudgetGB,
-                                                    additionalAssociationIDs: prior?.additionalAssociationIDs) else { return false }
+                                                    additionalAssociationIDs: prior?.additionalAssociationIDs, medium: medium) else { return false }
             var rows = networkProfiles.saved.filter { $0.id != profileID }
             guard rows.count < 100 else { return false }
             rows.append(profile)
@@ -619,7 +698,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
         profileSession = identity
         profileSessionAlias = name.isEmpty ? nil : name
-        profileSessionFingerprint = wifiEvidenceID
+        profileSessionFingerprint = ethernet ? displayedWired?.id : wifiEvidenceID
         if applyScope { setManualScope(scope == .unknown ? nil : scope) }
         syncNetworkProfileContext()
         publishProfileUsage(id: networkProfiles.matchedProfileID)
@@ -636,7 +715,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
               let replacement = SavedNetworkProfile(id: current.id, ssid: current.ssid,
                   alias: name.trimmingCharacters(in: .whitespacesAndNewlines), category: scope,
                   monthlyBudgetGB: current.monthlyBudgetGB,
-                  additionalAssociationIDs: current.additionalAssociationIDs) else { return false }
+                  additionalAssociationIDs: current.additionalAssociationIDs, medium: current.medium) else { return false }
         var rows = networkProfiles.saved
         rows[index] = replacement
         guard persistNetworkProfiles(rows) else { return false }
@@ -693,7 +772,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         let prior = networkProfiles.saved[index]
         guard let replacement = SavedNetworkProfile(id: prior.id, ssid: prior.ssid, alias: prior.alias,
                                                       category: prior.category, monthlyBudgetGB: budget,
-                                                      additionalAssociationIDs: prior.additionalAssociationIDs) else {
+                                                      additionalAssociationIDs: prior.additionalAssociationIDs, medium: prior.medium) else {
             return false
         }
         var rows = networkProfiles.saved
@@ -715,11 +794,36 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         return liveProfileAssociation()
     }
 
+    private func isEthernet(_ sample: ScopedInterfaceSample) -> Bool {
+        sample.identity.hasPrefix((kSCNetworkInterfaceTypeEthernet as String) + "|")
+    }
+
+    private func wiredEvidence(for sample: ScopedInterfaceSample,
+                               in evidence: [String: WiredProfileEvidence]) -> WiredProfileEvidence? {
+        guard let match = evidence[sample.counters.interfaceID], match.matches(sample) else { return nil }
+        return match
+    }
+
+    private func matchedWiredProfile(_ evidence: WiredProfileEvidence?) -> SavedNetworkProfile? {
+        SavedNetworkProfile.matching(networkProfiles.saved, id: evidence?.id,
+                                     ssid: SavedNetworkProfile.ethernetLabel, medium: .ethernet)
+    }
+
+    private func currentSavedProfile(for candidate: ScopedInterfaceSample) -> SavedNetworkProfile? {
+        if isEthernet(candidate) {
+            return matchedWiredProfile(wiredEvidence(for: candidate, in: wiredProfileEvidence))
+        }
+        guard let live = liveProfileAssociation() else { return nil }
+        return SavedNetworkProfile.matching(networkProfiles.saved, id: live.id, ssid: live.ssid)
+    }
+
     private func saveOnboardingBudget(token: UUID, profileID: String, budget: UInt64) -> Bool {
         guard token == networkProfiles.contextID, networkProfiles.matchedProfileID == profileID,
-              let live = liveProfileAssociation(),
-              SavedNetworkProfile.matching(networkProfiles.saved, id: live.id, ssid: live.ssid)?.id == profileID
-        else { return false }
+              let candidate = manualScopeCandidate(), currentSavedProfile(for: candidate)?.id == profileID else { return false }
+        if isEthernet(candidate),
+           wiredEvidence(for: candidate, in: readWiredProfileEvidence()) != wiredEvidence(for: candidate, in: wiredProfileEvidence) {
+            return false
+        }
         return saveProfileBudget(profileID, budget: budget)
     }
 
@@ -753,6 +857,41 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
     }
 
+    private func recordWiredProfileTraffic(before: [String: WiredProfileEvidence],
+                                           samples: [ScopedInterfaceSample], deltas: [String: ScopedTrafficDelta]) {
+        let after = readWiredProfileEvidence()
+        var checked: [String: WiredProfileEvidence] = [:]
+        var nextAttribution: [String: ProfileTrafficAttribution] = [:]
+        for sample in samples where isEthernet(sample) {
+            let name = sample.counters.interfaceID
+            guard connectedCampusInterfaces.contains(name),
+                  let evidence = wiredEvidence(for: sample, in: after), evidence == before[name] else { continue }
+            checked[name] = evidence
+            guard let profile = matchedWiredProfile(evidence) else { continue }
+            var attribution = wiredProfileAttribution[name] ?? ProfileTrafficAttribution()
+            let delta = attribution.ingest(profileID: profile.id, associationID: evidence.id,
+                                           sample: sample, delta: deltas[name])
+            nextAttribution[name] = attribution
+            guard let delta, profileLedger != nil else { continue }
+            do {
+                try profileLedger?.add(profileID: profile.id, day: currentDateString,
+                                       received: delta.received, sent: delta.sent)
+                publishProfileUsage(id: profile.id)
+            } catch {
+                blockProfileLedger()
+            }
+        }
+        if checked[activeInterface]?.id != wiredProfileEvidence[activeInterface]?.id {
+            throughputWindow.reset()
+            profileSession = nil
+            profileSessionAlias = nil
+            profileSessionFingerprint = nil
+            networkProfiles.contextID = UUID()
+        }
+        wiredProfileAttribution = nextAttribution
+        wiredProfileEvidence = checked
+    }
+
     private func publishProfileUsage(id: String?) {
         guard let id, let reading = profileLedger?.reading(profileID: id),
               networkProfiles.usage[id] != reading else { return }
@@ -764,6 +903,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         guard networkProfiles.ledgerMonth != month else { return }
         flushProfileLedger()
         profileAttribution.reset()
+        wiredProfileAttribution.removeAll()
         networkProfiles.ledgerMonth = month
         networkProfiles.usage = [:]
         networkProfiles.ledgerUnavailable = false
@@ -772,6 +912,39 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             for profile in networkProfiles.saved { publishProfileUsage(id: profile.id) }
         } catch {
             blockProfileLedger()
+        }
+    }
+
+    private func exportProfileHistoryBackup(_ id: String) {
+        guard !networkProfiles.historyBackupBusy else { return }
+        let panel = NSSavePanel()
+        panel.title = "備份此網路的設定檔與流量帳本"
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "NetGuard-network-backup-" + getTodayString() + ".json"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+
+        networkProfiles.historyBackupProfileID = id
+        guard let profile = networkProfiles.saved.first(where: { $0.id == id }),
+              let ledger = profileLedger, !networkProfiles.ledgerUnavailable else {
+            networkProfiles.historyBackupMessage = "本月帳本無法讀取，未建立備份。"
+            return
+        }
+
+        let directory = profileLedgerDirectory
+        networkProfiles.historyBackupBusy = true
+        networkProfiles.historyBackupMessage = "正在備份此網路的所有月份。"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let message: String
+            do {
+                try ProfileTrafficLedger.backup(profile: profile, directory: directory, current: ledger, to: destination)
+                message = "備份已儲存。"
+            } catch {
+                message = "無法確認備份已完成。若目的地已有檔案，請使用新檔名。"
+            }
+            DispatchQueue.main.async {
+                self?.networkProfiles.historyBackupMessage = message
+                self?.networkProfiles.historyBackupBusy = false
+            }
         }
     }
 
@@ -913,6 +1086,16 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     var currentIP: String = ""
     var isConnected: Bool = false
     var pingLatencyMs: Double = -1
+    private var defaultWiFiRSSI: Int?
+    private var diagnosisRequested = false
+    private var diagnosisEcho: EchoProbeReading?
+    private var diagnosisFinished = false
+    private var wifiSignalReadAt: TimeInterval?
+    private var wifiSignalReadBusy = false
+    private var connectionObservedState: Bool?
+    private var connectionObservedAt: TimeInterval?
+    private var connectionTransitionCount = 0
+
     var networkQuality = NetworkQualityWindow()
     var echoWindow = EchoProbeWindow()
     var dnsReading: DNSProbeReading?
@@ -940,6 +1123,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     var throughputWindow = ThroughputWindow()
     var trafficEventDetector = TrafficEventDetector()
     private var eventNotificationGate = TrafficEventNotificationGate()
+    private var processNotificationGate = TrafficEventNotificationGate()
     private var eventNotificationToken = UUID()
     private let eventArchiveQueue = DispatchQueue(label: "NetGuard.event-archive", qos: .utility)
     private var eventArchiveBusy = false
@@ -1448,6 +1632,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     private func breakProcessContinuity() {
         processUsage.breakContinuity()
+        managementModel.recentProcessRates = []
         agentUsage.breakContinuity()
         agentHistoryUsage.breakContinuity()
         agentHistoryDate = nil
@@ -1790,6 +1975,28 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         webView.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL)
     }
 
+    private func currentNetworkBudget() -> CurrentNetworkBudget? {
+        guard isConnected, workflowPowerGuard.allowsSampling,
+              let candidate = manualScopeCandidate(), profileCandidate?.matches(candidate) == true,
+              let profile = currentSavedProfile(for: candidate),
+              profile.id == networkProfiles.matchedProfileID else { return nil }
+        let month = String(getTodayString().prefix(7))
+        let usage = networkProfiles.usage[profile.id]
+        let now = ProcessInfo.processInfo.systemUptime
+        let fresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
+        let points = throughputWindow.recent(at: now)
+        let duration = points.first.map { now - $0.uptime } ?? 0
+        let enoughSamples = points.count >= 30 && duration >= 29
+        let meanRate = points.reduce(0.0) { $0 + $1.downloadBytesPerSecond + $1.uploadBytesPerSecond } /
+            Double(max(1, points.count))
+        let rate = activeSpeedMeasured && fresh && enoughSamples ? meanRate : nil
+        return CurrentNetworkBudget(name: profile.alias,
+            limit: profile.monthlyBudgetGB.map { $0 * 1_000_000_000 },
+            used: usage?.month == month ? usage?.total : nil,
+            unavailable: networkProfiles.ledgerUnavailable || clockHeld || persistenceBlocked,
+            observedBytesPerSecond: rate)
+    }
+
     func updateQuickPanel() {
         let scope = sampledScopes[activeInterface] ?? .unknown
         let compatible = (scope == .dorm && isDormNetwork) || (scope == .campusWifi && isCampusWifi)
@@ -1818,7 +2025,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             networkLabel: networkProfiles.alias ?? networkProfiles.ssid,
             ssid: networkProfiles.ssid,
             campusUsage: campusDailyUsage(),
-            canClassifyCurrentNetwork: scope == .unknown && manualScopeCandidate() != nil)
+            canClassifyCurrentNetwork: scope == .unknown && manualScopeCandidate() != nil,
+            currentBudget: currentNetworkBudget())
         if quickPanelModel.context != context { quickPanelModel.context = context }
         let state = QuickPanelState(networkName: scope == .unknown ? "網路歸屬未確認" : networkTypeName,
             connectionKnown: isConnected && workflowPowerGuard.allowsSampling,
@@ -1990,7 +2198,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 guard let self, self.eventNotificationToken == token else { return }
                 self.managementModel.eventNotificationBusy = false
                 self.managementModel.eventNotificationsEnabled = accepted
-                self.managementModel.eventNotificationStatus = accepted ? "已授權本次執行；每 120 秒最多嘗試一次" : "未取得通知授權；請檢查 macOS 通知設定"
+                self.managementModel.eventNotificationStatus = accepted ? "已授權本次執行；整體與程序事件各每 120 秒最多提醒一次" : "未取得通知授權；請檢查 macOS 通知設定"
             }
         }
     }
@@ -1998,6 +2206,21 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private func notifyNewTrafficEvent(_ event: TrafficObservationEvent, uptime: TimeInterval) {
         guard managementModel.eventNotificationsEnabled, workflowPowerGuard.allowsOptionalProbes,
               eventNotificationGate.reserve(event, uptime: uptime) else { return }
+        sendEventNotification(id: event.id, title: event.kind.title,
+            body: String(format: "本機觀測合計速率 %.2f MiB/s。請確認傳輸用途。", (event.bytesPerSecond ?? 0) / 1_048_576))
+    }
+
+    private func notifyHighProcessUsage(_ rate: ProcessIntervalRate, uptime: TimeInterval) {
+        let id = UUID()
+        guard managementModel.eventNotificationsEnabled, processObservationAllowed,
+              processNotificationGate.reserve(id: id, uptime: uptime) else { return }
+        let body = rate.name + String(format: " · 下載 %.2f、上傳 %.2f MiB/s。請檢查 App 是否正在下載、同步或備份。",
+                                     rate.download / 1_048_576, rate.upload / 1_048_576)
+        sendEventNotification(id: id, title: "程序持續高流量", body: body,
+                              processToken: processObservationToken)
+    }
+
+    private func sendEventNotification(id: UUID, title: String, body: String, processToken: UUID? = nil) {
         let token = eventNotificationToken
         let generation = workflowPowerGuard.generation
         let route = routeEventToken
@@ -2009,16 +2232,18 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                       self.managementModel.eventNotificationsEnabled,
                       self.workflowPowerGuard.generation == generation,
                       self.workflowPowerGuard.allowsOptionalProbes,
-                      self.routeEventToken == route else { return }
+                      self.routeEventToken == route,
+                      processToken.map({ $0 == self.processObservationToken && self.processObservationAllowed }) ?? true
+                else { return }
                 guard allowed else {
                     self.managementModel.eventNotificationsEnabled = false
                     self.managementModel.eventNotificationStatus = "系統通知授權已不可用；本次通知已關閉"
                     return
                 }
                 let content = UNMutableNotificationContent()
-                content.title = "NetGuard · " + event.kind.title
-                content.body = String(format: "本機觀測合計速率 %.2f MiB/s。請確認傳輸用途；非安全或配額判定。", (event.bytesPerSecond ?? 0) / 1_048_576)
-                let request = UNNotificationRequest(identifier: "netguard.event." + event.id.uuidString, content: content, trigger: nil)
+                content.title = "NetGuard · " + title
+                content.body = body
+                let request = UNNotificationRequest(identifier: "netguard.event." + id.uuidString, content: content, trigger: nil)
                 center.add(request) { [weak self] error in
                     let accepted = error == nil
                     DispatchQueue.main.async {
@@ -2033,6 +2258,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private func configureTrafficEvents(_ rules: TrafficEventRules) {
         guard let data = try? JSONEncoder().encode(rules),
               let validated = TrafficEventRules.validatedDecode(data) else { return }
+        if trafficEventDetector.rules != validated { processUsage.breakContinuity() }
         trafficEventDetector.configure(validated)
         UserDefaults.standard.set(data, forKey: "NetGuard.eventRules")
         syncManagementModel()
@@ -2050,6 +2276,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         let now = ProcessInfo.processInfo.systemUptime
         let connected = isConnected && workflowPowerGuard.allowsSampling
         let scope = sampledScopes[activeInterface] ?? .unknown
+        let recent = processObservationAllowed ? Array(processUsage.recentRates(at: now).prefix(5)) : []
+        if managementModel.recentProcessRates != recent { managementModel.recentProcessRates = recent }
         let rows = (processObservationAllowed ? topAppConsumers : []).compactMap { item -> ProcessSampleRow? in
             guard let bytes = UInt64(exactly: item.bytes) else { return nil }
             return ProcessSampleRow(name: item.name, bytes: bytes)
@@ -2071,6 +2299,18 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             dnsStatus = "dig 回應：" + reading.status + " · " + String(reading.milliseconds) + " ms"
         } else if dnsFresh && dnsAttempted { dnsStatus = "DNS 探測失敗或輸出無法驗證" }
         else { dnsStatus = "DNS 未量測或結果過期" }
+        if diagnosisRequested && !diagnosisFinished {
+            let dns: ConnectionAdvice.DNS
+            if !dnsFresh { dns = .unmeasured }
+            else if dnsReading?.status == "NOERROR" { dns = .replied }
+            else { dns = .unsuccessful }
+            let advice = ConnectionAdvice.evaluate(connected: connected,
+                probesAllowed: workflowPowerGuard.allowsOptionalProbes, running: dnsInFlight || pingInFlight || wifiSignalReadBusy,
+                defaultWiFiRSSI: defaultWiFiRSSI, echoLoss: diagnosisEcho?.lossFraction,
+                latency: diagnosisEcho?.averageMilliseconds, dns: dns)
+            if managementModel.diagnosis != advice { managementModel.diagnosis = advice }
+            diagnosisFinished = advice != .running
+        }
         let rateFresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
         let snapshot = ManagementSnapshot(scopes: sampledScopes, defaultInterface: activeInterface,
             connectionKnown: connected, latencyStatus: connected ? latencyStatus : "延遲未量測",
@@ -2300,6 +2540,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 deleteAgentHistory: { [weak self] in self?.agentHistoryOperation(delete: true) },
                 setProcessBackground: { [weak self] in self?.setProcessBackgroundEnabled($0) },
                 reloadHistory: { [weak self] in self?.reloadProcessHistory() },
+                diagnoseConnection: { [weak self] in self?.diagnoseConnection() },
                 testDNS: { [weak self] in self?.testDNS() },
                 measureFlow: { [weak self] in self?.measureExperimentalFlow($0) },
                 configureTrafficEvents: { [weak self] rules in self?.configureTrafficEvents(rules) },
@@ -3073,6 +3314,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                     return
                 }
                 self.applyDiscoveredNetwork(interface: observed.interface, ip: observed.ip)
+                self.initialRouteDiscoveryCompleted = true
                 self.dualStackEvidence = evidence
                 completion?()
             }
@@ -3282,6 +3524,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     func initHardwareCounters() {
         profileAttribution.reset()
+        wiredProfileAttribution.removeAll()
+        wiredProfileEvidence.removeAll()
         interfaceMetadataCache.invalidate()
         predictionEngine.reset()
         predictionScope = .unknown
@@ -3300,13 +3544,77 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         currentUpSpeed = 0
     }
 
+    private func refreshWiFiSignal(at uptime: TimeInterval) {
+        guard centerVisible, workflowPowerGuard.allowsOptionalProbes, !wifiSignalReadBusy,
+              wifiSignalReadAt.map({ uptime < $0 || uptime - $0 >= 30 }) ?? true else { return }
+        wifiSignalReadAt = uptime
+        wifiSignalReadBusy = true
+        let token = routeEventToken
+        let interface = activeInterface
+        wifiNameQueue.async { [weak self] in
+            let wifi = CWWiFiClient.shared().interfaces() ?? []
+            let readings = wifi.compactMap { device -> (name: String, rssi: Int, rate: Double)? in
+                guard let name = device.interfaceName else { return nil }
+                let rssi = device.rssiValue()
+                let rate = device.transmitRate()
+                guard (-127 ... -1).contains(rssi), rate.isFinite, rate > 0 else { return nil }
+                return (name, rssi, rate)
+            }
+            let defaultReading = readings.first { $0.name == interface }
+            let reading = defaultReading ?? readings.sorted { $0.name < $1.name }.first
+            let status = reading.map {
+                String(format: "Wi-Fi %@ · 訊號 %d dBm · 連線速率 %.0f Mbps", $0.name, $0.rssi, $0.rate)
+            } ?? "目前沒有可用的 Wi-Fi 訊號資料"
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.wifiSignalReadBusy = false
+                guard self.routeEventToken == token, self.activeInterface == interface else { return }
+                self.defaultWiFiRSSI = defaultReading?.rssi
+                self.managementModel.wifiSignalStatus = status
+                if self.diagnosisRequested { self.syncManagementModel() }
+            }
+        }
+    }
+
+    private func observeConnectionStability(at uptime: TimeInterval) {
+        let connected = isConnected && workflowPowerGuard.allowsSampling
+        if connectionObservedState != connected {
+            if connectionObservedState != nil { connectionTransitionCount += 1 }
+            connectionObservedState = connected
+            connectionObservedAt = uptime
+        }
+        let elapsed = max(0, uptime - (connectionObservedAt ?? uptime))
+        managementModel.connectionStability = String(format: "%@ %.0f 分鐘 · 本次執行狀態變化 %d 次",
+            connected ? "目前連線已觀測" : "目前未連線已觀測", elapsed / 60, connectionTransitionCount)
+    }
+
     private func resetQualityEvidence() {
+        defaultWiFiRSSI = nil
+        diagnosisRequested = false
+        diagnosisEcho = nil
+        managementModel.diagnosis = nil
+        managementModel.wifiSignalStatus = "Wi-Fi 訊號尚未觀測"
+        wifiSignalReadAt = nil
         echoWindow.reset()
         echoTarget = nil
         dnsReading = nil
         dnsObservedAt = nil
         dnsAttempted = false
         dnsToken = UUID()
+    }
+
+    private func diagnoseConnection() {
+        diagnosisRequested = true
+        diagnosisFinished = false
+        diagnosisEcho = nil
+        if workflowPowerGuard.allowsOptionalProbes, isConnected {
+            wifiSignalReadAt = nil
+            defaultWiFiRSSI = nil
+            refreshWiFiSignal(at: ProcessInfo.processInfo.systemUptime)
+            measurePingLatency()
+            testDNS()
+        }
+        syncManagementModel()
     }
 
     private func testDNS() {
@@ -3322,7 +3630,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         let generation = workflowPowerGuard.generation
         syncManagementModel()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let outcome = ProbeRunner.runApproved("/usr/bin/dig", ["-r", "+time=2", "+tries=1", "+noall", "+comments", "+stats", "example.com.", "A"], timeout: 4, maxBytes: 65536)
+            let outcome = ProbeRunner.runDNS()
             let reading: DNSProbeReading?
             if case .success(let raw) = outcome { reading = DNSProbeParser.parse(raw) }
             else { reading = nil }
@@ -3375,6 +3683,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 self.lastPingUptime = measured == nil ? nil : uptime
                 self.networkQuality.ingest(latency: measured, uptime: uptime)
                 self.echoWindow.ingest(reading, at: uptime)
+                if self.diagnosisRequested && !self.diagnosisFinished {
+                    self.diagnosisEcho = reading
+                    self.syncManagementModel()
+                }
             }
         }
     }
@@ -3411,13 +3723,18 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                       collectSession, self.processObservationAllowed,
                       self.processObservationToken == token,
                       deliveredAt >= sampledAt, deliveredAt - sampledAt <= 30 else { return }
-                self.processUsage.ingest(counters, uptime: sampledAt)
+                self.processUsage.ingest(counters, uptime: sampledAt,
+                                         alertRules: self.trafficEventDetector.rules)
+                if let rate = self.processUsage.sustainedHigh {
+                    self.notifyHighProcessUsage(rate, uptime: deliveredAt)
+                }
                 self.agentUsage.ingest(attributed, uptime: sampledAt)
                 self.recordAgentHistory(attributed, date: sampledDate, uptime: sampledAt)
                 self.recordProcessHistory(counters, date: sampledDate, uptime: sampledAt)
                 self.topAppConsumers = (observations ?? []).map { (name: $0.name, bytes: Double($0.bytes)) }
                 self.appProbeTimestamp = observations == nil ? nil : sampledAt
                 if self.popover.isShown { self.pushDataToWebUI() }
+                if self.centerManagementVisible { self.syncManagementModel() }
             }
         }
     }
@@ -3576,12 +3893,14 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         
         openProfileLedger()
         let association = profileAssociationAtSample()
+        let wiredBefore = readWiredProfileEvidence()
         let samples = readScopedInterfaces()
         sampledScopes = InterfaceScopeProjection.scopes(samples)
         let uptime = ProcessInfo.processInfo.systemUptime
         let elapsed = lastSampleUptime.map { max(uptime - $0, 0.001) } ?? 1
         let deltas = scopedAccumulator.ingest(samples, day: currentDateString, uptime: uptime)
         recordProfileTraffic(before: association, samples: samples, deltas: deltas)
+        recordWiredProfileTraffic(before: wiredBefore, samples: samples, deltas: deltas)
         connectionSession.ingest(samples: samples, deltas: deltas, currentInterface: activeInterface, connectionKnown: isConnected)
         lastConnectionSamples = samples
         lastSampleUptime = uptime
@@ -3633,6 +3952,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             throughputWindow.reset()
             trafficEventDetector.ingest(identity: nil, uptime: uptime, date: Date(), download: nil, upload: nil)
         }
+        observeConnectionStability(at: uptime)
+        refreshWiFiSignal(at: uptime)
         scheduleObservations(at: uptime)
         checkDailyCampusUsageNotice(at: uptime)
         updateForecast(samples: samples, deltas: deltas, elapsed: elapsed)
@@ -3791,7 +4112,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let campusNotice = notification.request.identifier.hasPrefix("netguard.campus-usage.")
-        completionHandler(campusNotice ? [.banner, .list] : [])
+        let trafficNotice = notification.request.identifier.hasPrefix("netguard.event.")
+        completionHandler(campusNotice || trafficNotice ? [.banner, .list] : [])
     }
 
     private func requestCampusNoticePermission(_ action: @escaping (RealtimeTrafficApp) -> Void) {
@@ -3959,6 +4281,18 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         
         if accountingOverflow {
             setTitle(tr("流量紀錄不完整", "Incomplete accounting"))
+            return
+        }
+        if let budget = currentNetworkBudget(), budget.limit != nil {
+            let label = budget.remaining.map { String(format: "%.2f GB", Double($0) / 1e9) } ?? "—"
+            if displayMode == 0 {
+                showDashboard(upload: tr("月預算", "Monthly"), download: tr("剩 ", "Left ") + label,
+                              description: budget.name + " · " + budget.status + " · 本機估計")
+            } else if displayMode == 2 {
+                setTitle(rateText)
+            } else {
+                setTitle(budget.name + " · " + tr("剩 ", "Left ") + label)
+            }
             return
         }
         if isQuotaRestricted {

@@ -99,6 +99,14 @@ public struct ProcessUsageRow: Equatable, Sendable, Identifiable {
     public var total: UInt64 { received + sent }
 }
 
+public struct ProcessIntervalRate: Equatable, Sendable, Identifiable {
+    public let name: String
+    public let download: Double
+    public let upload: Double
+    public var id: String { name }
+    public var total: Double { download + upload }
+}
+
 public struct ProcessUsageReport: Equatable, Sendable {
     public let rows: [ProcessUsageRow]
     public let measuredIntervals: Int
@@ -118,11 +126,20 @@ public struct ProcessUsageAccumulator: Sendable {
     private var matchedSeconds: TimeInterval = 0
     private var observed: TimeInterval?
     private var capacityReached = false
+    private var rates: [ProcessIntervalRate] = []
+    private var ratesTime: TimeInterval?
+    private var highRuns: [Int: (intervals: Int, seconds: TimeInterval, reported: Bool)] = [:]
+    public private(set) var sustainedHigh: ProcessIntervalRate?
     public init() {}
     public mutating func breakContinuity() {
         previous = [:]; last = nil
+        rates = []; ratesTime = nil; highRuns = [:]; sustainedHigh = nil
     }
-    public mutating func ingest(_ counters: [ProcessCounter]?, uptime: TimeInterval) {
+    public mutating func ingest(_ counters: [ProcessCounter]?, uptime: TimeInterval,
+                                alertRules: TrafficEventRules? = nil) {
+        sustainedHigh = nil
+        rates = []
+        ratesTime = nil
         guard let counters, uptime.isFinite, uptime >= 0, counters.count <= 4096 else {
             breakContinuity(); return
         }
@@ -141,7 +158,13 @@ public struct ProcessUsageAccumulator: Sendable {
         }
         for pid in ambiguous { current.removeValue(forKey: pid) }
         defer { previous = current; last = uptime }
-        guard let last, uptime > last, uptime - last <= 45 else { return }
+        guard let last, uptime > last, uptime - last <= 45 else {
+            highRuns = [:]
+            return
+        }
+        let duration = uptime - last
+        var intervalRates: [String: ProcessIntervalRate] = [:]
+        var currentHighRuns: [Int: (intervals: Int, seconds: TimeInterval, reported: Bool)] = [:]
         var matched = false
         for row in current.values {
             guard let old = previous[row.pid], old.start == row.start, old.name == row.name,
@@ -149,6 +172,27 @@ public struct ProcessUsageAccumulator: Sendable {
             matched = true
             let rx = row.received - old.received, tx = row.sent - old.sent
             guard rx > 0 || tx > 0 else { continue }
+            let download = Double(rx) / duration
+            let upload = Double(tx) / duration
+            if (download + upload).isFinite {
+                let existingRate = intervalRates[row.name]
+                intervalRates[row.name] = .init(name: row.name,
+                    download: (existingRate?.download ?? 0) + download,
+                    upload: (existingRate?.upload ?? 0) + upload)
+                if let rules = alertRules, download + upload >= Double(rules.highMiB) * 1_048_576 {
+                    let prior = highRuns[row.pid]
+                    let seconds = (prior?.seconds ?? 0) + duration
+                    let intervals = min((prior?.intervals ?? 0) + 1, 2)
+                    let wasReported = prior?.reported == true
+                    let sustained = intervals >= 2 && seconds >= Double(rules.highSeconds)
+                    currentHighRuns[row.pid] = (intervals, seconds, wasReported || sustained)
+                    if sustained && !wasReported,
+                       sustainedHigh.map({ download + upload > $0.total ||
+                           (download + upload == $0.total && row.name < $0.name) }) ?? true {
+                        sustainedHigh = .init(name: row.name, download: download, upload: upload)
+                    }
+                }
+            }
             if totals[row.name] == nil && totals.count >= 1024 { capacityReached = true; continue }
             let existing = totals[row.name]
             let (received, a) = (existing?.received ?? 0).addingReportingOverflow(rx)
@@ -157,11 +201,20 @@ public struct ProcessUsageAccumulator: Sendable {
             guard !a, !b, !c else { capacityReached = true; continue }
             totals[row.name] = .init(name: row.name, received: received, sent: sent)
         }
+        highRuns = currentHighRuns
+        rates = intervalRates.values.filter { $0.total.isFinite }.sorted {
+            $0.total == $1.total ? $0.name < $1.name : $0.total > $1.total
+        }
+        ratesTime = uptime
         if matched {
             intervals = min(intervals + 1, Int.max - 1)
             matchedSeconds += uptime - last
             observed = uptime
         }
+    }
+    public func recentRates(at uptime: TimeInterval) -> [ProcessIntervalRate] {
+        guard let ratesTime, uptime >= ratesTime, uptime - ratesTime <= 45 else { return [] }
+        return rates
     }
     public func report() -> ProcessUsageReport {
         .init(rows: totals.values.sorted { $0.total == $1.total ? $0.name < $1.name : $0.total > $1.total },

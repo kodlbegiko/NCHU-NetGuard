@@ -191,3 +191,30 @@ public enum LocalForecastPresentation {
         return ("若近期速率持續，本機\(label(f.limitingBudget))計數\(duration)達設定上限" + coverage + "；非校方結算", level)
     }
 }
+
+/// Conditional projection while a measured rate persists, using real calendar
+/// boundaries. The caller supplies a rate from one continuous network window.
+public struct BudgetRunway: Equatable, Sendable {
+    public let secondsRemaining: Double
+    public let projectedAtDayEnd: Double
+    public let projectedAtMonthEnd: Double
+    public let exceedsByDayEnd: Bool
+    public let exceedsByMonthEnd: Bool
+
+    public static func estimate(used: UInt64, limit: UInt64, bytesPerSecond: Double,
+                                at date: Date) -> Self? {
+        guard limit > 0, bytesPerSecond.isFinite, bytesPerSecond > 0,
+              date.timeIntervalSince1970.isFinite else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Taipei")!
+        guard let day = calendar.dateInterval(of: .day, for: date),
+              let month = calendar.dateInterval(of: .month, for: date) else { return nil }
+        let endDay = Double(used) + bytesPerSecond * day.end.timeIntervalSince(date)
+        let endMonth = Double(used) + bytesPerSecond * month.end.timeIntervalSince(date)
+        let duration = used >= limit ? 0 : Double(limit - used) / bytesPerSecond
+        guard endDay.isFinite, endMonth.isFinite, duration.isFinite else { return nil }
+        return Self(secondsRemaining: duration, projectedAtDayEnd: endDay,
+                    projectedAtMonthEnd: endMonth, exceedsByDayEnd: endDay >= Double(limit),
+                    exceedsByMonthEnd: endMonth >= Double(limit))
+    }
+}

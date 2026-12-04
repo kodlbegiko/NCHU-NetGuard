@@ -155,11 +155,14 @@ public struct TrafficEventNotificationGate: Sendable {
     private var recentIDs: [UUID] = []
     public init() {}
     public mutating func reserve(_ event: TrafficObservationEvent, uptime: TimeInterval) -> Bool {
-        guard event.isValid, event.kind != .observationGap,
-              uptime.isFinite, uptime >= 0, !recentIDs.contains(event.id),
+        guard event.isValid, event.kind != .observationGap else { return false }
+        return reserve(id: event.id, uptime: uptime)
+    }
+    public mutating func reserve(id: UUID, uptime: TimeInterval) -> Bool {
+        guard uptime.isFinite, uptime >= 0, !recentIDs.contains(id),
               lastAttempt.map({ uptime >= $0 && uptime - $0 >= 120 }) ?? true else { return false }
         lastAttempt = uptime
-        recentIDs.append(event.id)
+        recentIDs.append(id)
         if recentIDs.count > 100 { recentIDs.removeFirst() }
         return true
     }

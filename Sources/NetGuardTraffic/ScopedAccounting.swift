@@ -252,12 +252,19 @@ public struct NonQuotaUsageDisplay: Equatable, Sendable {
 /// User-chosen display metadata, not provider identity, authentication or
 /// provider billing authority. The stable profile ID keys local usage.
 public struct SavedNetworkProfile: Codable, Equatable, Identifiable, Sendable {
+    public enum Medium: String, Codable, Sendable {
+        case ethernet
+    }
+
+    public static let ethernetLabel = "有線網路"
+
     public let id: String
     public let ssid: String
     public let alias: String
     public let category: NetworkScope
     public let monthlyBudgetGB: UInt64?
     public let additionalAssociationIDs: [String]?
+    public let medium: Medium?
 
     public static func validID(_ id: String) -> Bool {
         id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
@@ -267,6 +274,14 @@ public struct SavedNetworkProfile: Codable, Equatable, Identifiable, Sendable {
         (1...10_000).contains(gigabytes)
     }
 
+    public static func parseMonthlyBudget(_ input: String) -> UInt64? {
+        let normalized = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: .widthInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        guard normalized.utf8.allSatisfy({ (48...57).contains($0) }),
+              let budget = UInt64(normalized), validBudget(budget) else { return nil }
+        return budget
+    }
+
     public static func validName(_ value: String) -> Bool {
         !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         value.utf8.count <= 128 &&
@@ -274,16 +289,19 @@ public struct SavedNetworkProfile: Codable, Equatable, Identifiable, Sendable {
     }
 
     public init?(id: String, ssid: String, alias: String, category: NetworkScope,
-                 monthlyBudgetGB: UInt64? = nil, additionalAssociationIDs: [String]? = nil) {
+                 monthlyBudgetGB: UInt64? = nil, additionalAssociationIDs: [String]? = nil,
+                 medium: Medium? = nil) {
         let associations = additionalAssociationIDs ?? []
         guard Self.validID(id), Self.validName(ssid), Self.validName(alias),
               monthlyBudgetGB.map(Self.validBudget) ?? true, associations.count <= 16,
               Set(associations).count == associations.count, !associations.contains(id),
-              associations.allSatisfy(Self.validID) else { return nil }
+              associations.allSatisfy(Self.validID),
+              medium != .ethernet || (ssid == Self.ethernetLabel && associations.isEmpty) else { return nil }
         self.id = id
         self.ssid = ssid
         self.alias = alias
         self.category = category
+        self.medium = medium
         self.monthlyBudgetGB = monthlyBudgetGB
         self.additionalAssociationIDs = associations.isEmpty ? nil : associations
     }
@@ -295,15 +313,15 @@ public struct SavedNetworkProfile: Codable, Equatable, Identifiable, Sendable {
               let rows = try? JSONDecoder().decode([Self].self, from: data), rows.count <= 100,
               rows.allSatisfy({ Self(id: $0.id, ssid: $0.ssid, alias: $0.alias, category: $0.category,
                                    monthlyBudgetGB: $0.monthlyBudgetGB,
-                                   additionalAssociationIDs: $0.additionalAssociationIDs) != nil })
+                                   additionalAssociationIDs: $0.additionalAssociationIDs, medium: $0.medium) != nil })
         else { return nil }
         let associations = rows.flatMap(\.associationIDs)
         return Set(associations).count == associations.count ? rows : nil
     }
 
-    public static func matching(_ rows: [Self], id: String?, ssid: String?) -> Self? {
+    public static func matching(_ rows: [Self], id: String?, ssid: String?, medium: Medium? = nil) -> Self? {
         guard let id, let ssid else { return nil }
-        let matches = rows.filter { $0.associationIDs.contains(id) && $0.ssid.utf8.elementsEqual(ssid.utf8) }
+        let matches = rows.filter { $0.medium == medium && $0.associationIDs.contains(id) && $0.ssid.utf8.elementsEqual(ssid.utf8) }
         return matches.count == 1 ? matches[0] : nil
     }
 
@@ -311,7 +329,7 @@ public struct SavedNetworkProfile: Codable, Equatable, Identifiable, Sendable {
                                to profileID: String) -> [Self]? {
         guard !rows.contains(where: { $0.associationIDs.contains(associationID) }),
               let index = rows.firstIndex(where: { $0.id == profileID }),
-              rows[index].ssid.utf8.elementsEqual(ssid.utf8) else { return nil }
+              rows[index].medium == nil, rows[index].ssid.utf8.elementsEqual(ssid.utf8) else { return nil }
         let profile = rows[index]
         guard let linked = Self(id: profile.id, ssid: profile.ssid, alias: profile.alias, category: profile.category,
                                 monthlyBudgetGB: profile.monthlyBudgetGB,

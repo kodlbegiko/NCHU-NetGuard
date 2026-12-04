@@ -34,9 +34,7 @@ private struct NetworkOnboardingSteps: View {
     }
 
     private var enteredBudget: UInt64? {
-        guard let value = UInt64(budgetText.trimmingCharacters(in: .whitespacesAndNewlines)),
-              SavedNetworkProfile.validBudget(value) else { return nil }
-        return value
+        SavedNetworkProfile.parseMonthlyBudget(budgetText)
     }
 
     var body: some View {
@@ -55,8 +53,10 @@ private struct NetworkOnboardingSteps: View {
                     } else {
                         budgetForm(profile)
                     }
+                } else if profiles.onboardingConnection == true {
+                    networkForm
                 } else {
-                    wifiForm
+                    connectionStatus
                 }
                 if let error {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
@@ -80,10 +80,37 @@ private struct NetworkOnboardingSteps: View {
         }
     }
 
-    private var wifiForm: some View {
+    private var connectionStatus: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("儲存目前的 Wi-Fi").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            if !profiles.enabled || profiles.ssid == nil {
+            Text("辨識目前網路").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if profiles.onboardingConnection == nil {
+                ProgressView("正在等待目前網路的有效樣本")
+                    .controlSize(.small)
+            } else {
+                Text("尚未辨識到可用連線。請連上 Wi-Fi 或有線網路，NetGuard 會重新辨識。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var networkForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(profiles.isEthernet ? "儲存目前的有線網路" : "儲存目前的 Wi-Fi")
+                .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if profiles.isEthernet {
+                if profiles.canRemember {
+                    TextField("自訂名稱（選填）", text: $name, prompt: Text("有線網路"))
+                        .textFieldStyle(.roundedBorder)
+                    Button("儲存有線網路") {
+                        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let alias = trimmed.isEmpty ? SavedNetworkProfile.ethernetLabel : trimmed
+                        error = profiles.save(contextID, alias, profiles.scope, true, false)
+                            ? nil : "有線網路未能儲存。請確認連線仍相同，再試一次。"
+                    }.buttonStyle(.borderedProminent)
+                } else {
+                    Text(profiles.message).foregroundStyle(.secondary)
+                }
+            } else if !profiles.enabled || profiles.ssid == nil {
                 Text("NetGuard 會在這台 Mac 記錄流量。辨識 Wi-Fi 名稱需要 macOS 的定位服務授權。")
                     .foregroundStyle(.secondary)
                 if profiles.wifiPermissionBlocked {

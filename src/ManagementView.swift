@@ -2,10 +2,15 @@
 import NetGuardCore
 #endif
 import SwiftUI
+import UniformTypeIdentifiers
 import Foundation
 
 final class ManagementModel: ObservableObject {
     @Published var snapshot: ManagementSnapshot?
+    @Published var recentProcessRates: [ProcessIntervalRate] = []
+    @Published var diagnosis: ConnectionAdvice?
+    @Published var wifiSignalStatus = "Wi-Fi 訊號尚未觀測"
+    @Published var connectionStability = "連線穩定性觀測中"
     @Published var flowBusy = false
     @Published var flowReading: HostProbeCheck.FlowCheckReading?
     @Published var flowStatus = "尚未進行連線層觀測"
@@ -50,6 +55,7 @@ struct ManagementView: View {
     let deleteAgentHistory: () -> Void
     let setProcessBackground: (Bool) -> Void
     let reloadHistory: () -> Void
+    let diagnoseConnection: () -> Void
     let testDNS: () -> Void
     let measureFlow: (FlowTransport) -> Void
     let configureTrafficEvents: (TrafficEventRules) -> Void
@@ -158,6 +164,9 @@ struct ManagementView: View {
                                 Label(snapshot.connectionStatus, systemImage: "network").font(.subheadline.weight(.medium))
                                 LabeledContent("路由", value: snapshot.routeStatus)
                                 LabeledContent("延遲", value: snapshot.latencyStatus)
+                                Text(snapshot.echoStatus).font(.caption)
+                                Text(model.wifiSignalStatus).font(.caption)
+                                Text(model.connectionStability).font(.caption)
                                 LabeledContent("隧道", value: snapshot.tunnelStatus)
                                 Text("LAN／Internet 個別流量：未確認").font(.caption)
                                 Text("預設路由與位址存在不代表網際網路可達；雙協定使用同一份實體網卡帳本。").font(.caption).foregroundStyle(.secondary)
@@ -217,12 +226,21 @@ struct ManagementView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             if activeTab == 2 {
                             DashboardCard(title: "連線品質") {
+                                Button("一鍵網路診斷", action: diagnoseConnection)
+                                    .disabled(model.diagnosis == .running)
+                                Text(snapshot.latencyStatus).font(.subheadline)
+                                Text(model.wifiSignalStatus).font(.subheadline)
+                                Text(model.connectionStability).font(.caption)
                                 Text(snapshot.echoStatus).font(.subheadline)
                                 Text(snapshot.dnsStatus).font(.subheadline)
                                 Button("測試 DNS（example.com）", action: testDNS)
                                 Text("手動向 dig 預設解析器查詢 example.com；不代表所有網站或 macOS 系統解析器均正常。").font(.caption).foregroundStyle(.secondary)
                             }
                             DashboardCard(title: "診斷結果") {
+                                if let diagnosis = model.diagnosis {
+                                    Label(diagnosis.message, systemImage: "stethoscope")
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                                 ForEach(snapshot.findings, id: \.rawValue) { finding in
                                     Label(finding.summary, systemImage: "info.circle")
                                         .fixedSize(horizontal: false, vertical: true)
@@ -260,6 +278,27 @@ struct ManagementView: View {
             Text("預設關閉；背景監控增加本機探測成本，儲存歷史須另外同意。")
                 .font(.caption2).foregroundStyle(.secondary)
             if centerPage != .ai {
+                DisclosureGroup("近期程序網路流量") {
+                    if model.recentProcessRates.isEmpty {
+                        Text("尚無近期可配對的流量增量。").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(model.recentProcessRates) { rate in
+                        HStack {
+                            Text(rate.name).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text(String(format: "下載 %.2f · 上傳 %.2f MiB/s",
+                                        rate.download / 1_048_576, rate.upload / 1_048_576))
+                                .monospacedDigit()
+                        }.font(.caption)
+                    }
+                    Text("依同名程序合計最近觀測區間。未能配對的流量不列入。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Toggle("本次執行允許異常流量通知", isOn: Binding(
+                    get: { model.eventNotificationsEnabled }, set: setEventNotifications))
+                    .disabled(model.eventNotificationBusy)
+                Text("程序持續高流量和整體流量事件共用通知設定。 " + model.eventNotificationStatus)
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("統計類型", selection: $processMode) {
                     Text("目前快照").tag(0)
                     Text("本次觀測用量").tag(1)
@@ -1238,12 +1277,12 @@ struct StudioNetworkProfiles: View {
                 LazyVStack(spacing: 3) {
                     Button { select(nil) } label: {
                         entry(title: model.alias ?? model.ssid ?? "目前連線",
-                              detail: "目前連線 · " + scopeLabel(model.scope), selected: selectedID == nil)
+                              detail: "目前連線 · " + scopeLabel(model.scope), selected: selectedID == nil, wired: model.isEthernet)
                     }.buttonStyle(.plain)
                     ForEach(model.saved) { profile in
                         Button { select(profile) } label: {
                             entry(title: profile.alias, detail: profile.ssid + " · " + scopeLabel(profile.category),
-                                  selected: selectedID == profile.id)
+                                  selected: selectedID == profile.id, wired: profile.medium == .ethernet)
                         }.buttonStyle(.plain)
                     }
                 }
@@ -1251,9 +1290,9 @@ struct StudioNetworkProfiles: View {
         }.frame(maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func entry(title: String, detail: String, selected: Bool) -> some View {
+    private func entry(title: String, detail: String, selected: Bool, wired: Bool) -> some View {
         HStack {
-            Image(systemName: "wifi").foregroundStyle(.secondary).accessibilityHidden(true)
+            Image(systemName: wired ? "network" : "wifi").foregroundStyle(.secondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).lineLimit(1).truncationMode(.middle).help(title)
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -1268,7 +1307,7 @@ struct StudioNetworkProfiles: View {
         VStack(alignment: .leading, spacing: 12) {
             if let original {
                 Text("網路設定檔").font(.headline)
-                LabeledContent("Wi-Fi 名稱", value: original.ssid)
+                LabeledContent(original.medium == .ethernet ? "連線類型" : "Wi-Fi 名稱", value: original.ssid)
                 TextField("自訂名稱", text: $name).textFieldStyle(.roundedBorder)
                 Picker("分類提示", selection: $category) {
                     ForEach(NetworkScope.allCases, id: \.self) { Text(scopeLabel($0)).tag($0) }
@@ -1297,6 +1336,12 @@ struct StudioNetworkProfiles: View {
 private struct ProfileTrafficDetail: View {
     @ObservedObject var model: NetworkProfilesModel
     let profileID: String
+    @State private var comparisonEnabled = false
+    @State private var comparing: ProfileTrafficMonth?
+    @State private var comparisonUnavailable = false
+    @State private var exportDocument: HistoryCSVDocument?
+    @State private var exporting = false
+    @State private var exportMessage = ""
     @State private var olderMonth: String?
     @State private var archivedUsage: ProfileTrafficMonth?
     @State private var historyUnavailable = false
@@ -1308,24 +1353,34 @@ private struct ProfileTrafficDetail: View {
     }
 
     private var enteredBudget: UInt64? {
-        let text = budgetText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = UInt64(text), SavedNetworkProfile.validBudget(value) else { return nil }
-        return value
+        SavedNetworkProfile.parseMonthlyBudget(budgetText)
     }
 
     private var displayedMonth: String { olderMonth ?? model.ledgerMonth }
     private var usage: ProfileTrafficMonth? { olderMonth == nil ? model.usage[profileID] : archivedUsage }
 
-    private func moveMonth(by offset: Int) {
+    private var canExportMonth: Bool {
+        usage != nil && !historyUnavailable && (olderMonth != nil || !model.ledgerUnavailable)
+    }
+
+    private var comparisonMonth: String? { offsetMonth(displayedMonth, by: -1) }
+
+    private func offsetMonth(_ month: String, by offset: Int) -> String? {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
-        guard let start = formatter.date(from: displayedMonth + "-01"),
-              let date = formatter.calendar.date(byAdding: .month, value: offset, to: start) else { return }
-        let month = String(formatter.string(from: date).prefix(7))
-        guard month <= model.ledgerMonth else { return }
+        formatter.isLenient = false
+        guard let start = formatter.date(from: month + "-01"),
+              let date = formatter.calendar.date(byAdding: .month, value: offset, to: start)
+        else { return nil }
+        let result = String(formatter.string(from: date).prefix(7))
+        return result.count == 7 && result <= model.ledgerMonth ? result : nil
+    }
+
+    private func moveMonth(by offset: Int) {
+        guard let month = offsetMonth(displayedMonth, by: offset) else { return }
         olderMonth = month == model.ledgerMonth ? nil : month
         archivedUsage = nil
         historyUnavailable = false
@@ -1333,6 +1388,71 @@ private struct ProfileTrafficDetail: View {
             do { archivedUsage = try model.readHistory(profileID, olderMonth) }
             catch { historyUnavailable = true }
         }
+        exportMessage = ""
+        refreshComparison()
+    }
+
+    private func refreshComparison() {
+        comparing = nil
+        comparisonUnavailable = false
+        guard comparisonEnabled, let comparisonMonth else { return }
+        do { comparing = try model.readHistory(profileID, comparisonMonth) }
+        catch { comparisonUnavailable = true }
+    }
+
+    private func monthColumn(label: String, month: String, report: ProfileTrafficMonth?, unavailable: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label + " · " + month).font(.caption.weight(.semibold))
+            if let report, !unavailable {
+                Text("下載 " + NetworkProfilesModel.usageGB(report.received))
+                Text("上傳 " + NetworkProfilesModel.usageGB(report.sent))
+                Text("合計 " + NetworkProfilesModel.usageGB(report.total)).fontWeight(.medium)
+                Text("有紀錄 \(report.days.count) 天").foregroundStyle(.secondary)
+            } else {
+                Text(unavailable ? "無法讀取" : "尚無紀錄").foregroundStyle(.secondary)
+            }
+        }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var historyTools: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("與前一個月比較", isOn: $comparisonEnabled)
+                .disabled(comparisonMonth == nil)
+            if comparisonEnabled, let comparisonMonth {
+                HStack(alignment: .top, spacing: 14) {
+                    monthColumn(label: olderMonth == nil ? "本月（進行中）" : "所選月份",
+                                month: displayedMonth, report: usage,
+                                unavailable: historyUnavailable || (olderMonth == nil && model.ledgerUnavailable))
+                    monthColumn(label: "前一個月", month: comparisonMonth, report: comparing,
+                                unavailable: comparisonUnavailable)
+                }
+                Text("比較已記錄的用量。未觀測的日期保留為缺測。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack { csvButton; backupButton }
+                VStack(alignment: .leading) { csvButton; backupButton }
+            }
+            if !exportMessage.isEmpty { Text(exportMessage).font(.caption).foregroundStyle(.secondary) }
+            if model.historyBackupProfileID == profileID {
+                Text(model.historyBackupMessage).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var csvButton: some View {
+        Button("匯出所選月份 CSV…") {
+            if let usage {
+                exportDocument = HistoryCSVDocument(csv: usage.csv())
+                exporting = true
+            }
+        }.disabled(!canExportMonth)
+    }
+
+    private var backupButton: some View {
+        Button("備份此網路的所有月份…") { model.exportHistoryBackup(profileID) }
+            .disabled(model.historyBackupBusy || model.ledgerUnavailable || model.ledgerMonth.isEmpty)
+            .help("JSON 包含此網路的設定檔、預算與已記錄用量。")
     }
 
     private func saveBudget(_ value: UInt64?) {
@@ -1370,6 +1490,7 @@ private struct ProfileTrafficDetail: View {
             } else if !historyUnavailable && (olderMonth != nil || !model.ledgerUnavailable) {
                 Text("此月份尚無可歸屬的流量紀錄。").foregroundStyle(.secondary)
             }
+            historyTools
             Divider()
             Text("每月流量預算").font(.headline)
             if let configuredBudget {
@@ -1386,6 +1507,15 @@ private struct ProfileTrafficDetail: View {
             Text("以台北時間每月 1 日起算，合計下載與上傳。只計入 NetGuard 辨識此網路期間量到的流量。")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        .fileExporter(isPresented: $exporting, document: exportDocument,
+                      contentType: .commaSeparatedText, defaultFilename: "NetGuard-network-" + displayedMonth) { result in
+            switch result {
+            case .success: exportMessage = "所選月份已匯出。"
+            case .failure: exportMessage = "CSV 匯出未完成。"
+            }
+        }
+        .onChange(of: comparisonEnabled) { _, _ in refreshComparison() }
+        .onChange(of: model.ledgerMonth) { _, _ in refreshComparison() }
         .onAppear { budgetText = configuredBudget.map(String.init) ?? "" }
     }
 }

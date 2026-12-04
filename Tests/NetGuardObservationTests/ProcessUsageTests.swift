@@ -71,4 +71,37 @@ final class ProcessUsageTests: XCTestCase {
         XCTAssertEqual(engine.report().measuredIntervals, 2)
     }
 
+    func testRecentRatesGroupDirectionsAndExpire() {
+        var engine = ProcessUsageAccumulator()
+        engine.ingest([row(1, 0, 0), row(2, 0, 0)], uptime: 1)
+        engine.ingest([row(1, 200, 50), row(2, 100, 150)], uptime: 11)
+        XCTAssertEqual(engine.recentRates(at: 11).count, 1)
+        XCTAssertEqual(engine.recentRates(at: 11).first?.download, 30)
+        XCTAssertEqual(engine.recentRates(at: 11).first?.upload, 20)
+        XCTAssertTrue(engine.recentRates(at: 57).isEmpty)
+        engine.ingest(nil, uptime: 21)
+        XCTAssertTrue(engine.recentRates(at: 21).isEmpty)
+    }
+
+    func testHighTrafficRequiresTwoIntervalsOfTheSameProcessAndOnlyReportsOnce() {
+        var engine = ProcessUsageAccumulator()
+        let bytes: UInt64 = 30 * 1_048_576
+        let rules = TrafficEventRules.standard
+        engine.ingest([row(1, 0, 0)], uptime: 1, alertRules: rules)
+        engine.ingest([row(1, bytes, 0)], uptime: 6, alertRules: rules)
+        XCTAssertNil(engine.sustainedHigh)
+        engine.ingest([row(1, 2 * bytes, 0, start: "new")], uptime: 11, alertRules: rules)
+        XCTAssertNil(engine.sustainedHigh)
+        engine.ingest([row(1, 3 * bytes, 0, start: "new")], uptime: 16, alertRules: rules)
+        XCTAssertNil(engine.sustainedHigh)
+        engine.ingest([row(1, 4 * bytes, 0, start: "new")], uptime: 21, alertRules: rules)
+        XCTAssertEqual(engine.sustainedHigh?.download, 6 * 1_048_576)
+        XCTAssertEqual(engine.sustainedHigh?.upload, 0)
+        engine.ingest([row(1, 5 * bytes, 0, start: "new")], uptime: 26, alertRules: rules)
+        XCTAssertNil(engine.sustainedHigh)
+        engine.ingest(nil, uptime: 31, alertRules: rules)
+        engine.ingest([row(1, 6 * bytes, 0, start: "new")], uptime: 36, alertRules: rules)
+        engine.ingest([row(1, 7 * bytes, 0, start: "new")], uptime: 41, alertRules: rules)
+        XCTAssertNil(engine.sustainedHigh)
+    }
 }

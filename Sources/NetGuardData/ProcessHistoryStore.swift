@@ -81,6 +81,41 @@ package enum HistoryFileAccess {
         }
     }
 
+    /// Publish a new export without replacing an existing destination.
+    package static func publishNew(_ url: URL, data: Data, limit: Int) throws {
+        guard url.isFileURL, (1...4_194_304).contains(limit), data.count <= limit,
+              !url.lastPathComponent.isEmpty, url.lastPathComponent != ".", url.lastPathComponent != ".."
+        else { throw HistoryStoreError.invalidRecord }
+        let parent = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw HistoryStoreError.invalidRecord }
+        defer { _ = close(parent) }
+        try withStagedFile(parent: parent, data: data) { staged in
+            #if canImport(Darwin)
+            let result = renameatx_np(parent, staged, parent, url.lastPathComponent, UInt32(RENAME_EXCL))
+            #else
+            let result = linkat(parent, staged, parent, url.lastPathComponent, 0)
+            if result == 0, unlinkat(parent, staged, 0) != 0 {
+                throw HistoryStoreError.database("export staging cleanup uncertain")
+            }
+            #endif
+            guard result == 0 else { throw HistoryStoreError.database("export destination unavailable") }
+            guard fsync(parent) == 0 else { throw HistoryStoreError.database("export durability unknown") }
+        }
+    }
+
+    private static func withStagedFile(parent: Int32, data: Data, publish: (String) throws -> Void) throws {
+        let temp = ".netguard-state-" + UUID().uuidString
+        let fd = openat(parent, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw HistoryStoreError.database("state temporary file") }
+        defer { _ = unlinkat(parent, temp, 0) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        try handle.write(contentsOf: data)
+        guard fsync(fd) == 0 else { throw HistoryStoreError.database("state sync") }
+        try handle.close()
+        try publish(temp)
+    }
+
     /// Atomic compare-and-replace for a single local state file. Cooperation
     /// is required; this does not defend against arbitrary same-user writers.
     /// The temp inode is private from creation. A sync failure after rename
@@ -94,20 +129,13 @@ package enum HistoryFileAccess {
         try withDirectoryLock(directory: url.deletingLastPathComponent(), name: name + ".lock") { parent in
             guard try read(parent: parent, name: name, limit: limit) == expected
             else { throw HistoryStoreError.database("state changed by another writer") }
-            let temp = ".netguard-state-" + UUID().uuidString
-            let fd = openat(parent, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-            guard fd >= 0 else { throw HistoryStoreError.database("state temporary file") }
-            defer { _ = unlinkat(parent, temp, 0) }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            defer { try? handle.close() }
-            try handle.write(contentsOf: data)
-            guard fsync(fd) == 0 else { throw HistoryStoreError.database("state sync") }
-            try handle.close()
-            guard renameat(parent, temp, parent, name) == 0 else {
-                throw HistoryStoreError.database("state replace")
-            }
-            guard fsync(parent) == 0 else {
-                throw HistoryStoreError.database("state durability unknown")
+            try withStagedFile(parent: parent, data: data) { temp in
+                guard renameat(parent, temp, parent, name) == 0 else {
+                    throw HistoryStoreError.database("state replace")
+                }
+                guard fsync(parent) == 0 else {
+                    throw HistoryStoreError.database("state durability unknown")
+                }
             }
         }
     }

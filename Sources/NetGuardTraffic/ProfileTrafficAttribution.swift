@@ -1,5 +1,5 @@
 /// Reuses the measured physical counter delta only when both endpoints
-/// resolve to the same saved Wi-Fi profile and link identity.
+/// resolve to the same saved network profile and link identity.
 public struct ProfileTrafficAttribution: Sendable {
     private var previous: (id: String, associationID: String, link: ManualScopeSelection)?
 

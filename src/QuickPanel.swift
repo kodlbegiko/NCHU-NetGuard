@@ -112,6 +112,43 @@ final class CampusUsageNoticeModel: ObservableObject {
     @Published var connectionStatus = ""
 }
 
+struct CurrentNetworkBudget: Equatable {
+    let name: String
+    let limit: UInt64?
+    let used: UInt64?
+    let unavailable: Bool
+    var observedBytesPerSecond: Double? = nil
+    var forecastDate: Date = Date()
+
+    var runway: BudgetRunway? {
+        guard !unavailable, let used, let limit, let rate = observedBytesPerSecond else { return nil }
+        return BudgetRunway.estimate(used: used, limit: limit, bytesPerSecond: rate, at: forecastDate)
+    }
+
+    var remaining: UInt64? {
+        guard !unavailable, let limit, let used else { return nil }
+        return used >= limit ? 0 : limit - used
+    }
+
+    var durationEstimate: String {
+        guard let remaining, let rate = observedBytesPerSecond, rate.isFinite, rate > 0 else {
+            return "等待有效的連續速率觀測"
+        }
+        let seconds = Double(remaining) / rate
+        if seconds == 0 { return "本月預算已用完" }
+        if seconds >= 86_400 { return String(format: "依目前速度約可使用 %.1f 天", seconds / 86_400) }
+        if seconds >= 3_600 { return String(format: "依目前速度約可使用 %.1f 小時", seconds / 3_600) }
+        return String(format: "依目前速度約可使用 %.0f 分鐘", seconds / 60)
+    }
+
+    var status: String {
+        if unavailable { return "帳本暫時無法更新" }
+        guard limit != nil else { return "未設定月預算" }
+        guard let remaining else { return "等待此網路的用量紀錄" }
+        return NetworkProfilesModel.usageGB(remaining)
+    }
+}
+
 struct DashboardContext: Equatable {
     var externalDownload: UInt64? = nil
     var externalUpload: UInt64? = nil
@@ -123,6 +160,7 @@ struct DashboardContext: Equatable {
     var ssid: String? = nil
     var campusUsage = CampusDailyUsage()
     var canClassifyCurrentNetwork = false
+    var currentBudget: CurrentNetworkBudget? = nil
 }
 
 final class QuickPanelModel: ObservableObject {
@@ -136,6 +174,8 @@ final class NetworkProfilesModel: ObservableObject {
     @Published var enabled = false
     @Published var wifiPermissionBlocked = false
     @Published var ssid: String?
+    @Published var isEthernet = false
+    @Published var onboardingConnection: Bool? = true
     @Published var alias: String?
     @Published var scope: NetworkScope = .unknown
     @Published var suggested: NetworkScope?
@@ -150,11 +190,15 @@ final class NetworkProfilesModel: ObservableObject {
     @Published var ledgerUnavailable = false
     var linkAssociation: (UUID, String) -> Bool = { _, _ in false }
     var saveBudget: (String, UInt64?) -> Bool = { _, _ in false }
+    @Published var historyBackupBusy = false
+    @Published var historyBackupProfileID: String?
+    @Published var historyBackupMessage = ""
+    var exportHistoryBackup: (String) -> Void = { _ in }
     var readHistory: (String, String) throws -> ProfileTrafficMonth? = { _, _ in nil }
 
     var linkableProfiles: [SavedNetworkProfile] {
-        guard canRemember, matchedProfileID == nil, let ssid else { return [] }
-        return saved.filter { $0.ssid.utf8.elementsEqual(ssid.utf8) }
+        guard !isEthernet, canRemember, matchedProfileID == nil, let ssid else { return [] }
+        return saved.filter { $0.medium == nil && $0.ssid.utf8.elementsEqual(ssid.utf8) }
     }
 
     static func usageGB(_ bytes: UInt64) -> String {
@@ -294,7 +338,9 @@ struct NetworkProfileEditor: View {
                 }
             }
             if expanded {
-                if let ssid = model.ssid {
+                if model.isEthernet {
+                    Label("有線網路", systemImage: "network").font(.subheadline.weight(.medium))
+                } else if let ssid = model.ssid {
                     Label(ssid, systemImage: "wifi").font(.subheadline.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -303,9 +349,11 @@ struct NetworkProfileEditor: View {
                     Text("設定檔分類提示：" + label(suggestion))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Toggle("辨識 Wi-Fi 名稱", isOn: Binding(get: { model.enabled }, set: model.setEnabled))
-                    .disabled(draft?.dirty == true)
-                if model.enabled && model.ssid == nil {
+                if !model.isEthernet {
+                    Toggle("辨識 Wi-Fi 名稱", isOn: Binding(get: { model.enabled }, set: model.setEnabled))
+                        .disabled(draft?.dirty == true)
+                }
+                if !model.isEthernet && model.enabled && model.ssid == nil {
                     Button("允許／重新讀取 Wi-Fi 名稱", action: model.requestPermission)
                         .disabled(draft?.dirty == true)
                     Text("macOS 可能要求定位服務授權；不讀取 GPS 座標。")
@@ -764,6 +812,33 @@ struct QuickPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: QuickPanelStyle.spacing) {
                     header
+                    if let budget = model.context.currentBudget {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(budget.name + " · 本月預算").font(.headline)
+                            LabeledContent("估計剩餘", value: budget.status)
+                            if let used = budget.used, let limit = budget.limit, !budget.unavailable {
+                                ProgressView(value: min(Double(used) / Double(limit), 1))
+                                Text("已記錄 " + NetworkProfilesModel.usageGB(used) + "／" +
+                                     NetworkProfilesModel.usageGB(limit)).font(.caption)
+                            }
+                            if budget.limit != nil {
+                                Text(budget.durationEstimate).font(.caption)
+                                if let forecast = budget.runway {
+                                    Text(forecast.exceedsByDayEnd ? "若近期速度持續，今天可能用完月預算" :
+                                         forecast.exceedsByMonthEnd ? "若近期速度持續，月底前可能用完月預算" :
+                                         "若近期速度持續，月底估計仍有預算")
+                                        .font(.caption)
+                                    Text("月底條件用量 " + CampusDailyUsage.amount(UInt64(min(
+                                        forecast.projectedAtMonthEnd, Double(DailyTrafficLedger.maximumTotal)))))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Text("以上假設近期速度持續；速度改變時預估也會改變。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text("這台 Mac 的下載與上傳合計，本機估計。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.modifier(PanelSurface())
+                    }
                     if let profiles {
                         NetworkProfileEditor(model: profiles).modifier(PanelSurface())
                     }

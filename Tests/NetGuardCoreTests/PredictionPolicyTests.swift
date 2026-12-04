@@ -2,6 +2,21 @@ import XCTest
 @testable import NetGuardCore
 
 final class PredictionPolicyTests: XCTestCase {
+    func testBudgetRunwayUsesTaipeiDayAndMonthBoundaries() throws {
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-31T15:00:00Z"))
+        let result = try XCTUnwrap(BudgetRunway.estimate(used: 100, limit: 10_000,
+                                                       bytesPerSecond: 1, at: date))
+        XCTAssertEqual(result.projectedAtDayEnd, 3700)
+        XCTAssertEqual(result.projectedAtMonthEnd, 3700)
+        XCTAssertEqual(result.secondsRemaining, 9900)
+        XCTAssertFalse(result.exceedsByDayEnd)
+        XCTAssertFalse(result.exceedsByMonthEnd)
+        XCTAssertTrue(try XCTUnwrap(BudgetRunway.estimate(used: 10_001, limit: 10_000,
+                                                        bytesPerSecond: 1, at: date)).exceedsByDayEnd)
+        XCTAssertNil(BudgetRunway.estimate(used: 0, limit: 10, bytesPerSecond: .infinity, at: date))
+        XCTAssertNil(BudgetRunway.estimate(used: 0, limit: 10, bytesPerSecond: 0, at: date))
+    }
+
     func testCampusReferenceQuotasAndDirectionalAlertsUseOnlyClassifiedTraffic() throws {
         let dorm = try XCTUnwrap(CampusReferenceQuota(scope: .dorm))
         let campus = try XCTUnwrap(CampusReferenceQuota(scope: .campusWifi))

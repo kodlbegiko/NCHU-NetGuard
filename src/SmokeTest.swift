@@ -124,6 +124,15 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
         }
         button.image = measuredDashboard.image(appearance: button.effectiveAppearance)
 
+        let monthBudget = CurrentNetworkBudget(name: "Fixture hotspot", limit: 1_000_000_000,
+                                               used: 250_000_000, unavailable: false)
+        guard monthBudget.remaining == 750_000_000,
+              CurrentNetworkBudget(name: "Fixture", limit: 1_000_000_000, used: nil, unavailable: false).remaining == nil,
+              CurrentNetworkBudget(name: "Fixture", limit: nil, used: 10, unavailable: false).status == "未設定月預算",
+              CurrentNetworkBudget(name: "Fixture", limit: 10, used: 20, unavailable: false).remaining == 0,
+              CurrentNetworkBudget(name: "Fixture", limit: 10, used: 1, unavailable: true).remaining == nil
+        else { fail("current network budget states") }
+
         let usageFixture = CampusDailyUsage(dorm: DailyScopeTotals(), unclassified: DailyScopeTotals(received: 100))
         let usageText = usageFixture.notificationBody
         let localEvening = ISO8601DateFormatter().date(from: "2026-12-03T13:00:00Z")
@@ -171,7 +180,7 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             received: 1024, sent: 512, receiveLimit: 7 * 1_073_741_824, sendLimit: 4 * 1_073_741_824,
             speedText: "↓ 0 B/s   ↑ 0 B/s", diagnostic: "Fixture", forecast: "Fixture", provider: "未確認",
             focusEnabled: false, alertsEnabled: false, throughput: chartWindow.recent(at: 2))
-        quick.context = DashboardContext(interfaceName: "en0", campusUsage: usageFixture, canClassifyCurrentNetwork: true)
+        quick.context = DashboardContext(interfaceName: "en0", campusUsage: usageFixture, canClassifyCurrentNetwork: true, currentBudget: monthBudget)
         host(QuickPanel(model: quick, refresh: {}, toggleFocus: {}, toggleAlerts: {},
             openHistory: {}, openSettings: {}, openManagement: {}, openAdvanced: {}, profiles: fixtureProfiles, campusNotice: CampusUsageNoticeModel()),
             title: "Smoke · Quick panel", width: 380, height: 570)
@@ -195,7 +204,7 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             day: "2026-11-25", ledgerStatus: "Fixture")
         let fixtureManagement = ManagementView(model: management, refresh: {}, openProvider: {},
             setAlerts: { _ in }, setFocus: { _ in }, saveObservationRules: { _ in }, setHistoryEnabled: { _ in }, setAgentHistoryEnabled: { _ in }, reloadAgentHistory: {}, deleteAgentHistory: {},
-            setProcessBackground: { _ in }, reloadHistory: {}, testDNS: {}, measureFlow: { _ in },
+            setProcessBackground: { _ in }, reloadHistory: {}, diagnoseConnection: {}, testDNS: {}, measureFlow: { _ in },
             configureTrafficEvents: { _ in }, setEventNotifications: { _ in }, saveEventArchive: {}, loadEventArchive: {},
             clearEventArchive: {}, clearTrafficEvents: {}, startConnectionSession: { _, _ in },
             stopConnectionSession: {}, saveConnectionArchive: {}, loadConnectionArchive: {},

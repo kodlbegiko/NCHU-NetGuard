@@ -13,6 +13,12 @@ public enum ProbeOutcome: Equatable, Sendable {
 /// A timeout stops collecting output and requests termination of our own child.
 /// A non-cooperative child/descendant can outlive the deadline; no process-tree kill.
 package enum ProbeRunner {
+    private static let dnsArguments = ["+time=2", "+tries=1", "+noall", "+comments", "+stats", "example.com.", "A"]
+
+    package static func runDNS() -> ProbeOutcome {
+        runApproved("/usr/bin/dig", dnsArguments, timeout: 4, maxBytes: 65_536)
+    }
+
     /// All production calls pass this argument policy. The low-level pipe
     /// runner remains separately testable with synthetic fixture commands.
     package static func isApproved(_ path: String, _ arguments: [String]) -> Bool {
@@ -47,7 +53,7 @@ package enum ProbeRunner {
             return arguments.count == 5 && Array(arguments.prefix(4)) == ["-c", "2", "-t", "3"] &&
                 ["140.120.1.2", "1.1.1.1"].contains(arguments[4])
         case "/usr/bin/dig":
-            return arguments == ["-r", "+time=2", "+tries=1", "+noall", "+comments", "+stats", "example.com.", "A"]
+            return arguments == dnsArguments
         case "/usr/bin/osascript":
             return arguments.count == 9 && Array(arguments.prefix(7)) == ["-e", "on run argv", "-e",
                 "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--"] &&
@@ -111,8 +117,9 @@ package enum ProbeRunner {
         process.standardOutput = pipe
         process.standardError = mergeStandardError ? pipe : FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
-        process.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-            "HOME": FileManager.default.homeDirectoryForCurrentUser.path]
+        // Older system dig does not support -r. Keep .digrc inaccessible to the probe.
+        let home = path == "/usr/bin/dig" ? "/dev/null" : FileManager.default.homeDirectoryForCurrentUser.path
+        process.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home]
         let start = ProcessInfo.processInfo.systemUptime
         do { try process.run() } catch { return .failed }
         // Close the parent's write end; an EOF reflects all inherited writers.

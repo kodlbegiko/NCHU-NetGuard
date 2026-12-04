@@ -32,6 +32,10 @@ final class ProbeQualityTests: XCTestCase {
         XCTAssertFalse(ProbeRunner.isApproved("/usr/sbin/ipconfig", ["getifaddr", "en0;bad"]))
         XCTAssertFalse(ProbeRunner.isApproved("/usr/bin/osascript", ["-e", "do shell script \"anything\""]))
         XCTAssertFalse(ProbeRunner.isApproved("/usr/bin/python3", ["/tmp/unknown.py", "--json"]))
+        let dns = ["+time=2", "+tries=1", "+noall", "+comments", "+stats", "example.com.", "A"]
+        XCTAssertTrue(ProbeRunner.isApproved("/usr/bin/dig", dns))
+        XCTAssertFalse(ProbeRunner.isApproved("/usr/bin/dig", ["@192.0.2.1"] + dns))
+        XCTAssertFalse(ProbeRunner.isApproved("/usr/bin/dig", ["-r"] + dns))
         XCTAssertEqual(ProbeRunner.runApproved("/usr/bin/printf", ["hello"]), .failed)
     }
     func testQualityRequiresFreshSamples() {
