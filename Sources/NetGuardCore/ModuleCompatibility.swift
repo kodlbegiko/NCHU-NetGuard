@@ -54,6 +54,7 @@ public typealias NonQuotaUsageDisplay = NetGuardTraffic.NonQuotaUsageDisplay
 public typealias SavedNetworkProfile = NetGuardTraffic.SavedNetworkProfile
 public typealias ProfileTrafficAttribution = NetGuardTraffic.ProfileTrafficAttribution
 public typealias ProfileTrafficLedger = NetGuardData.ProfileTrafficLedger
+public typealias ProfileTrafficDay = NetGuardData.ProfileTrafficDay
 public typealias ProfileTrafficMonth = NetGuardData.ProfileTrafficMonth
 public typealias HistoryStoreError = NetGuardData.HistoryStoreError
 public typealias HistoryDay = NetGuardData.HistoryDay

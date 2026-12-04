@@ -330,6 +330,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private let profileLedgerDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/NCHU-NetGuard/profile-traffic", isDirectory: true)
     private var profileLedger: ProfileTrafficLedger?
+    private var priorForecastHistory: (key: String, days: [ProfileTrafficDay])?
     private var profileAttribution = ProfileTrafficAttribution()
     private var wiredProfileAttribution: [String: ProfileTrafficAttribution] = [:]
     private var wiredProfileEvidence: [String: WiredProfileEvidence] = [:]
@@ -424,6 +425,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             return try ProfileTrafficLedger(directory: self.profileLedgerDirectory, month: month).reading(profileID: id)
         }
         networkProfiles.exportHistoryBackup = { [weak self] id in self?.exportProfileHistoryBackup(id) }
+        networkProfiles.restoreHistoryBackup = { [weak self] in self?.restoreProfileHistoryBackup() }
         openProfileLedger()
         if networkProfiles.enabled {
             let manager = CLLocationManager()
@@ -945,6 +947,81 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 self?.networkProfiles.historyBackupMessage = message
                 self?.networkProfiles.historyBackupBusy = false
             }
+        }
+    }
+
+    private func restoreProfileHistoryBackup() {
+        guard !networkProfiles.historyBackupBusy, !profileRestoreInvalid else { return }
+        networkProfiles.historyRestoreMessage = ""
+        let panel = NSOpenPanel()
+        panel.title = "選擇個別網路備份"
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+
+        do {
+            let backup = try ProfileTrafficLedger.previewRestore(from: source)
+            let restored = backup.profile
+            let existing = networkProfiles.saved.first { $0.id == restored.id }
+            var rows = networkProfiles.saved
+            if let existing {
+                guard existing.medium == restored.medium, existing.ssid.utf8.elementsEqual(restored.ssid.utf8) else {
+                    networkProfiles.historyRestoreMessage = "備份與現有網路的識別資料不同，無法復原。"
+                    return
+                }
+            } else {
+                rows.append(restored)
+            }
+            guard SavedNetworkProfile.restore(try JSONEncoder().encode(rows)) != nil else {
+                networkProfiles.historyRestoreMessage = "備份與現有網路配對有衝突，無法復原。"
+                return
+            }
+
+            let preview = NSAlert()
+            preview.messageText = "復原「" + (existing?.alias ?? restored.alias) + "」？"
+            let count = backup.months.reduce(0) { $0 + $1.days.count }
+            let budget = restored.monthlyBudgetGB.map { "\($0) GB" } ?? "未設定"
+            let destination = existing == nil ? "將加入備份設定檔，月預算為 \(budget)。" :
+                "將保留現有名稱、配對與月預算。"
+            preview.informativeText = "備份包含 \(backup.months.count) 個月、\(count) 天。\n" + destination +
+                " 帳本只補入缺少的日期，同一天保留本機紀錄。"
+            preview.addButton(withTitle: "復原")
+            preview.addButton(withTitle: "取消")
+            let before = networkProfiles.saved
+            guard preview.runModal() == .alertFirstButtonReturn else { return }
+            guard networkProfiles.saved == before, !clockHeld, !networkProfiles.ledgerUnavailable,
+                  profileLedger != nil else {
+                networkProfiles.historyRestoreMessage = "設定檔或帳本狀態已變更，請重新選擇備份。"
+                return
+            }
+
+            flushProfileLedger()
+            guard profileLedger != nil else {
+                networkProfiles.historyRestoreMessage = "無法先儲存本機帳本，復原未開始。"
+                return
+            }
+            let result = try ProfileTrafficLedger.restore(backup, directory: profileLedgerDirectory,
+                                                          through: getTodayString())
+            guard existing != nil || persistNetworkProfiles(rows) else {
+                networkProfiles.historyRestoreMessage = "帳本已復原，設定檔尚未儲存。請重試此備份。"
+                return
+            }
+            // Reopen so sampling, all presentation surfaces and subsequent exports
+            // see the same atomically published recovery.
+            networkProfiles.ledgerMonth = ""
+            priorForecastHistory = nil
+            openProfileLedger()
+            syncNetworkProfileContext()
+            updateQuickPanel()
+            updateStatusBar()
+            networkProfiles.restoredHistoryProfileID = restored.id
+            networkProfiles.historyRestoreRevision = UUID()
+            networkProfiles.historyRestoreMessage = networkProfiles.ledgerUnavailable
+                ? "已寫入復原資料，但本月帳本無法重新開啟。"
+                : "復原完成。新增 \(result.restoredDays) 天，保留本機 \(result.retainedDays) 天。"
+        } catch {
+            networkProfiles.historyRestoreMessage = "無法確認復原完成。請確認備份格式、日期及帳本狀態後重試。"
         }
     }
 
@@ -1976,26 +2053,43 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         webView.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL)
     }
 
-    private func currentNetworkBudget() -> CurrentNetworkBudget? {
+    private func currentNetworkBudget(includeForecast: Bool = false) -> CurrentNetworkBudget? {
         guard isConnected, workflowPowerGuard.allowsSampling,
               let candidate = manualScopeCandidate(), profileCandidate?.matches(candidate) == true,
               let profile = currentSavedProfile(for: candidate),
               profile.id == networkProfiles.matchedProfileID else { return nil }
-        let month = String(getTodayString().prefix(7))
-        let usage = networkProfiles.usage[profile.id]
+        let day = getTodayString()
+        let month = String(day.prefix(7))
+        let usage = networkProfiles.usage[profile.id].flatMap { $0.month == month ? $0 : nil }
+        var budget = CurrentNetworkBudget(name: profile.alias,
+            limit: profile.monthlyBudgetGB.map { $0 * 1_000_000_000 },
+            used: usage?.total,
+            unavailable: networkProfiles.ledgerUnavailable || clockHeld || persistenceBlocked || accountingOverflow)
+        guard includeForecast, !budget.unavailable, budget.limit != nil, let usage else { return budget }
+
         let now = ProcessInfo.processInfo.systemUptime
         let fresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
-        let points = throughputWindow.recent(at: now)
-        let duration = points.first.map { now - $0.uptime } ?? 0
-        let enoughSamples = points.count >= 30 && duration >= 29
-        let meanRate = points.reduce(0.0) { $0 + $1.downloadBytesPerSecond + $1.uploadBytesPerSecond } /
-            Double(max(1, points.count))
-        let rate = activeSpeedMeasured && fresh && enoughSamples ? meanRate : nil
-        return CurrentNetworkBudget(name: profile.alias,
-            limit: profile.monthlyBudgetGB.map { $0 * 1_000_000_000 },
-            used: usage?.month == month ? usage?.total : nil,
-            unavailable: networkProfiles.ledgerUnavailable || clockHeld || persistenceBlocked,
-            observedBytesPerSecond: rate)
+        if activeSpeedMeasured && fresh {
+            let points = throughputWindow.recent(at: now)
+            budget.observedBytesPerSecond = PredictionEngine.stableRecentRate(points)
+        }
+
+        let forecastDate = Date()
+        let key = month + profile.id
+        if priorForecastHistory?.key != key {
+            let previousMonth: String? = {
+                let fields = month.split(separator: "-")
+                guard fields.count == 2, let year = Int(fields[0]), let number = Int(fields[1]) else { return nil }
+                return String(format: "%04d-%02d", number == 1 ? year - 1 : year, number == 1 ? 12 : number - 1)
+            }()
+            let previous = previousMonth.flatMap {
+                (try? ProfileTrafficLedger(directory: profileLedgerDirectory, month: $0))?.reading(profileID: profile.id)
+            }
+            priorForecastHistory = (key, previous?.days ?? [])
+        }
+        budget.monthlyProjection = MonthlyTrafficProjection.estimate(
+            days: usage.days + (priorForecastHistory?.days ?? []), used: usage.total, at: forecastDate)
+        return budget
     }
 
     func updateQuickPanel() {
@@ -2003,18 +2097,22 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         let compatible = (scope == .dorm && isDormNetwork) || (scope == .campusWifi && isCampusWifi)
         let (_, dl, ul) = getEffectiveUsedBytes()
         _ = TrafficHistoryManager.shared.loadHistory()
-        let diagnostic = DiagnosticsEngine.findings(DiagnosticInput(
+        let finding = DiagnosticsEngine.findings(DiagnosticInput(
             connected: isConnected, scope: scope,
             persistenceHealthy: !persistenceBlocked && TrafficHistoryManager.shared.healthy && !persistenceStatus.contains("失敗"),
             sampleGapCount: sampleGapCount,
             providerFresh: providerObservation?.isUsableRanking(for: getTodayString(), now: Date()) == true
-        )).first?.summary ?? "狀態未知"
+        )).first
         let now = ProcessInfo.processInfo.systemUptime
         let fresh = lastSampleUptime.map { now >= $0 && now - $0 <= 5 } ?? false
         let speed = activeSpeedMeasured && fresh && workflowPowerGuard.allowsSampling
             ? "↓ " + formatSpeed(currentDownSpeed) + "   ↑ " + formatSpeed(currentUpSpeed) : "未量測"
         let nonQuota = nonQuotaUsageDisplay()
         let pingFresh = lastPingUptime.map { now >= $0 && now - $0 <= 120 } ?? false
+        let budget = currentNetworkBudget(includeForecast: true)
+        let diagnostic = finding == .scopeUnknown && budget != nil
+            ? "已辨識個人網路；宿網與校園 Wi-Fi 分類尚未確認。"
+            : finding?.summary ?? "狀態未知"
         let context = DashboardContext(
             externalDownload: nonQuota?.kind == .external ? nonQuota?.totals.received : nil,
             externalUpload: nonQuota?.kind == .external ? nonQuota?.totals.sent : nil,
@@ -2027,7 +2125,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             ssid: networkProfiles.ssid,
             campusUsage: campusDailyUsage(),
             canClassifyCurrentNetwork: scope == .unknown && manualScopeCandidate() != nil,
-            currentBudget: currentNetworkBudget())
+            currentBudget: budget)
         if quickPanelModel.context != context { quickPanelModel.context = context }
         let state = QuickPanelState(networkName: scope == .unknown ? "網路歸屬未確認" : networkTypeName,
             connectionKnown: isConnected && workflowPowerGuard.allowsSampling,
@@ -2491,7 +2589,14 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 backing: .buffered, defer: false)
             window.title = "NetGuard · 管理中心"
             window.contentViewController = content
-            window.contentMinSize = NSSize(width: 520, height: 360)
+            let minimum = NSSize(width: 520, height: 360)
+            window.contentMinSize = minimum
+            // Installing the hosting controller may shrink the first frame
+            // to its fitting size. Set the intended viewport after attaching it.
+            let available = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1032, height: 714)
+            window.setContentSize(NSSize(
+                width: max(minimum.width, min(1000, available.width - 32)),
+                height: max(minimum.height, min(650, available.height - 64))))
             window.appearance = dashboardAppearance.native
             window.isReleasedWhenClosed = false
             window.center()
@@ -4296,14 +4401,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             return
         }
         if let budget = currentNetworkBudget(), budget.limit != nil {
-            let label = budget.remaining.map { String(format: "%.2f GB", Double($0) / 1e9) } ?? "—"
+            let label = budget.remaining.map(NetworkProfilesModel.usageGB) ?? "—"
             if displayMode == 0 {
                 showDashboard(upload: tr("月預算", "Monthly"), download: tr("剩 ", "Left ") + label,
-                              description: budget.name + " · " + budget.status + " · 本機估計")
+                              description: budget.menuDescription)
             } else if displayMode == 2 {
-                setTitle(rateText)
+                let detail = rateText + " · " + budget.menuDescription
+                setTitle(rateText, tooltip: detail, accessibility: detail)
             } else {
-                setTitle(budget.name + " · " + tr("剩 ", "Left ") + label)
+                setTitle(budget.name + " · " + tr("剩 ", "Left ") + label, tooltip: budget.menuDescription, accessibility: budget.menuDescription)
             }
             return
         }

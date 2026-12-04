@@ -635,7 +635,7 @@ struct ManagementView: View {
                     .disabled(model.eventNotificationBusy)
                 if model.eventNotificationBusy { ProgressView().controlSize(.small) }
                 Text(model.eventNotificationStatus).font(.caption)
-                Text("僅新發生的高流量或突增事件；全域冷卻 120 秒，重要工作模式暫停通知。不補發歷史事件。")
+                Text("僅新發生的高流量或突增事件；整體流量事件共用 120 秒冷卻，重要工作模式暫停通知。不補發歷史事件。")
                     .font(.caption2).foregroundStyle(.secondary)
                 if events.isEmpty {
                     Text("尚無符合規則的觀測事件；不代表網路安全或完整覆蓋。").font(.caption)
@@ -1268,11 +1268,19 @@ struct StudioNetworkProfiles: View {
             }
             Button("取消", role: .cancel) {}
         } message: { Text("忘記後會移除名稱、分類與預算；本機流量紀錄仍會保留。") }
+        .onChange(of: model.historyRestoreRevision) { _, _ in
+            select(model.saved.first { $0.id == model.restoredHistoryProfileID })
+        }
     }
 
     private var list: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("網路清單").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            HStack {
+                Text("網路清單").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Spacer()
+                Button("從備份復原…", action: model.restoreHistoryBackup)
+                    .disabled(model.historyBackupBusy || model.ledgerUnavailable || model.ledgerMonth.isEmpty)
+            }
             ScrollView {
                 LazyVStack(spacing: 3) {
                     Button { select(nil) } label: {
@@ -1305,6 +1313,9 @@ struct StudioNetworkProfiles: View {
 
     private var detail: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if !model.historyRestoreMessage.isEmpty {
+                Text(model.historyRestoreMessage).font(.caption).foregroundStyle(.secondary)
+            }
             if let original {
                 Text("網路設定檔").font(.headline)
                 LabeledContent(original.medium == .ethernet ? "連線類型" : "Wi-Fi 名稱", value: original.ssid)
@@ -1516,6 +1527,7 @@ private struct ProfileTrafficDetail: View {
         }
         .onChange(of: comparisonEnabled) { _, _ in refreshComparison() }
         .onChange(of: model.ledgerMonth) { _, _ in refreshComparison() }
+        .onChange(of: model.historyRestoreRevision) { _, _ in moveMonth(by: 0) }
         .onAppear { budgetText = configuredBudget.map(String.init) ?? "" }
     }
 }

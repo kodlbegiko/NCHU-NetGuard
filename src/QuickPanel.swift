@@ -118,11 +118,17 @@ struct CurrentNetworkBudget: Equatable {
     let used: UInt64?
     let unavailable: Bool
     var observedBytesPerSecond: Double? = nil
-    var forecastDate: Date = Date()
+    var monthlyProjection: MonthlyTrafficProjection? = nil
 
-    var runway: BudgetRunway? {
-        guard !unavailable, let used, let limit, let rate = observedBytesPerSecond else { return nil }
-        return BudgetRunway.estimate(used: used, limit: limit, bytesPerSecond: rate, at: forecastDate)
+    var menuDescription: String {
+        name + " · 月預算 · 估計剩餘 " + status + " · 本機估計"
+    }
+
+    var overviewSummary: String {
+        let remaining = "本月預算 · 估計剩餘 " + status
+        guard !unavailable, let used, let limit else { return remaining }
+        return remaining + " · 已記錄 " + NetworkProfilesModel.usageGB(used) +
+            "／" + NetworkProfilesModel.usageGB(limit)
     }
 
     var remaining: UInt64? {
@@ -131,14 +137,15 @@ struct CurrentNetworkBudget: Equatable {
     }
 
     var durationEstimate: String {
+        if remaining == 0 { return "本月預算已用完" }
         guard let remaining, let rate = observedBytesPerSecond, rate.isFinite, rate > 0 else {
-            return "等待有效的連續速率觀測"
+            return "近期速率不穩定或樣本不足，暫無可用時間估計"
         }
         let seconds = Double(remaining) / rate
-        if seconds == 0 { return "本月預算已用完" }
-        if seconds >= 86_400 { return String(format: "依目前速度約可使用 %.1f 天", seconds / 86_400) }
-        if seconds >= 3_600 { return String(format: "依目前速度約可使用 %.1f 小時", seconds / 3_600) }
-        return String(format: "依目前速度約可使用 %.0f 分鐘", seconds / 60)
+        if seconds < 60 { return "依近期穩定速度，約可使用不到 1 分鐘" }
+        if seconds >= 86_400 { return String(format: "依近期穩定速度約可使用 %.1f 天", seconds / 86_400) }
+        if seconds >= 3_600 { return String(format: "依近期穩定速度約可使用 %.1f 小時", seconds / 3_600) }
+        return String(format: "依近期穩定速度約可使用 %.0f 分鐘", seconds / 60)
     }
 
     var status: String {
@@ -194,6 +201,10 @@ final class NetworkProfilesModel: ObservableObject {
     @Published var historyBackupProfileID: String?
     @Published var historyBackupMessage = ""
     var exportHistoryBackup: (String) -> Void = { _ in }
+    var restoreHistoryBackup: () -> Void = {}
+    @Published var historyRestoreMessage = ""
+    @Published var restoredHistoryProfileID: String?
+    @Published var historyRestoreRevision = UUID()
     var readHistory: (String, String) throws -> ProfileTrafficMonth? = { _, _ in nil }
 
     var linkableProfiles: [SavedNetworkProfile] {
@@ -813,31 +824,7 @@ struct QuickPanel: View {
                 VStack(alignment: .leading, spacing: QuickPanelStyle.spacing) {
                     header
                     if let budget = model.context.currentBudget {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(budget.name + " · 本月預算").font(.headline)
-                            LabeledContent("估計剩餘", value: budget.status)
-                            if let used = budget.used, let limit = budget.limit, !budget.unavailable {
-                                ProgressView(value: min(Double(used) / Double(limit), 1))
-                                Text("已記錄 " + NetworkProfilesModel.usageGB(used) + "／" +
-                                     NetworkProfilesModel.usageGB(limit)).font(.caption)
-                            }
-                            if budget.limit != nil {
-                                Text(budget.durationEstimate).font(.caption)
-                                if let forecast = budget.runway {
-                                    Text(forecast.exceedsByDayEnd ? "若近期速度持續，今天可能用完月預算" :
-                                         forecast.exceedsByMonthEnd ? "若近期速度持續，月底前可能用完月預算" :
-                                         "若近期速度持續，月底估計仍有預算")
-                                        .font(.caption)
-                                    Text("月底條件用量 " + CampusDailyUsage.amount(UInt64(min(
-                                        forecast.projectedAtMonthEnd, Double(DailyTrafficLedger.maximumTotal)))))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Text("以上假設近期速度持續；速度改變時預估也會改變。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Text("這台 Mac 的下載與上傳合計，本機估計。")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }.modifier(PanelSurface())
+                        CurrentNetworkBudgetView(budget: budget).modifier(PanelSurface())
                     }
                     if let profiles {
                         NetworkProfileEditor(model: profiles).modifier(PanelSurface())
@@ -1319,6 +1306,34 @@ private struct StudioSectionFrames: PreferenceKey {
     }
 }
 
+private struct CurrentNetworkBudgetView: View {
+    let budget: CurrentNetworkBudget
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(budget.name + " · 本月預算").font(.headline)
+            LabeledContent("估計剩餘", value: budget.status)
+            if let used = budget.used, let limit = budget.limit, !budget.unavailable {
+                ProgressView(value: min(Double(used) / Double(limit), 1))
+                Text("已記錄 " + NetworkProfilesModel.usageGB(used) + "／" +
+                     NetworkProfilesModel.usageGB(limit)).font(.caption)
+                Text(budget.durationEstimate).font(.caption)
+                if let projection = budget.monthlyProjection {
+                    Text("月底估計 " + CampusDailyUsage.amount(projection.projectedBytes) +
+                         " · 近 14 天有紀錄 \(projection.recordedDays) 天")
+                    Text(projection.projectedBytes >= limit ? "依近期日用量，月底可能達到月預算" :
+                         "依近期日用量，月底估計仍有預算")
+                } else {
+                    Text("近 14 天至少需有 5 天用量紀錄，才顯示月底估計。")
+                }
+            }
+            Text("本機估計 · 此網路的下載與上傳合計")
+        }
+        .font(.caption)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct DashboardOverview: View {
     @AppStorage("NetGuard.palette") private var palette = DashboardPalette.classic
     @ObservedObject var model: QuickPanelModel
@@ -1412,6 +1427,9 @@ struct DashboardOverview: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("觀測與配額說明").font(.headline)
                             Text(scopeDescription)
+                            if let budget = context.currentBudget {
+                                CurrentNetworkBudgetView(budget: budget)
+                            }
                             Text(state.forecast)
                             Text(state.provider)
                             Text("自動切換與程序控制尚未開放。")
@@ -1446,6 +1464,11 @@ struct DashboardOverview: View {
                 if let openNetwork { Button("網路詳情", action: openNetwork) }
                 Button(action: refresh) { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("重新整理").help("重新整理網路觀測")
+            }
+            if let budget = context.currentBudget {
+                Text(budget.overviewSummary)
+                    .font(.subheadline.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Text(state.diagnostic).font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

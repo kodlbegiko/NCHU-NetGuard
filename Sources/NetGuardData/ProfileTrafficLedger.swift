@@ -43,10 +43,33 @@ public struct ProfileTrafficLedger: Sendable {
         var profiles: [String: [String: ProfileTrafficDay]] = [:]
     }
 
+    public struct RestoreResult: Equatable, Sendable {
+        public let restoredDays: Int
+        public let retainedDays: Int
+    }
+
+    public struct RestorePreview: Sendable {
+        public let profile: SavedNetworkProfile
+        public let months: [ProfileTrafficMonth]
+
+        fileprivate init(profile: SavedNetworkProfile, months: [ProfileTrafficMonth]) {
+            self.profile = profile
+            self.months = months
+        }
+    }
+
+    // Recovery is committed in one file across every imported month. Monthly
+    // checkpoints take precedence and can subsequently extend recovered days.
+    private struct RecoveredDays: Codable {
+        var version = 1
+        var months: [String: Document] = [:]
+    }
+
     public let month: String
     private let file: URL
     private static let limit = 4_194_304
     private var expected: Data?
+    private let expectedRecovery: Data?
     private var document: Document
     private var dirty = false
 
@@ -55,19 +78,50 @@ public struct ProfileTrafficLedger: Sendable {
         self.month = month
         file = directory.appendingPathComponent(month + ".json")
         expected = try HistoryFileAccess.read(file, limit: Self.limit)
-        guard let expected else {
-            document = Document()
-            return
+        expectedRecovery = try HistoryFileAccess.read(Self.recoveryFile(directory), limit: Self.limit)
+        let recovery = try Self.decodeRecovery(expectedRecovery)
+        document = try Self.decodeDocument(expected, month: month, recovered: recovery.months[month])
+    }
+
+    private static func recoveryFile(_ directory: URL) -> URL {
+        directory.appendingPathComponent("restored-days.json")
+    }
+
+    private static func decodeDocument(_ data: Data?, month: String, recovered: Document?) throws -> Document {
+        var document = try data.map { try JSONDecoder().decode(Document.self, from: $0) } ?? Document()
+        if let recovered {
+            for (id, days) in recovered.profiles {
+                document.profiles[id, default: [:]].merge(days) { local, _ in local }
+            }
         }
-        document = try JSONDecoder().decode(Document.self, from: expected)
+        try validateDocument(document, month: month)
+        return document
+    }
+
+    private static func storedMonth(_ month: String, directory: URL, recovered: Document?) throws -> Document {
+        let file = directory.appendingPathComponent(month + ".json")
+        return try decodeDocument(HistoryFileAccess.read(file, limit: limit), month: month, recovered: recovered)
+    }
+
+    private static func decodeRecovery(_ data: Data?) throws -> RecoveredDays {
+        let decoded = try data.map { try JSONDecoder().decode(RecoveredDays.self, from: $0) } ?? RecoveredDays()
+        guard decoded.version == 1 else { throw HistoryStoreError.invalidRecord }
+        for (month, document) in decoded.months {
+            try validate(day: month + "-01", month: month)
+            try validateDocument(document, month: month)
+        }
+        return decoded
+    }
+
+    private static func validateDocument(_ document: Document, month: String) throws {
         guard document.version == 1 else { throw HistoryStoreError.invalidRecord }
         for (id, days) in document.profiles {
             guard SavedNetworkProfile.validID(id) else { throw HistoryStoreError.invalidRecord }
             for (day, row) in days {
                 guard day == row.day else { throw HistoryStoreError.invalidRecord }
-                try Self.validate(day: day, month: month)
+                try validate(day: day, month: month)
             }
-            _ = try Self.summarize(month: month, days: days)
+            _ = try summarize(month: month, days: days)
         }
     }
 
@@ -100,14 +154,16 @@ public struct ProfileTrafficLedger: Sendable {
         catch let error as NSError where error.domain == NSCocoaErrorDomain &&
             error.code == NSFileReadNoSuchFileError { names = [] }
 
+        let recovered = try decodeRecovery(HistoryFileAccess.read(recoveryFile(directory), limit: limit))
+        let monthNames = Set(names.filter { $0.hasSuffix(".json") }.map { String($0.dropLast(5)) })
+            .union(recovered.months.keys)
         var months: [Backup.Month] = []
-        for name in names.sorted() where name.hasSuffix(".json") {
-            let month = String(name.dropLast(5))
+        for month in monthNames.sorted() {
             guard (try? validate(day: month + "-01", month: month)) != nil else { continue }
             guard month != current.month else { continue }
-            let ledger = try Self(directory: directory, month: month)
-            if let report = ledger.reading(profileID: profile.id) {
-                months.append(.init(month: month, days: report.days))
+            let document = try storedMonth(month, directory: directory, recovered: recovered.months[month])
+            if let days = document.profiles[profile.id], !days.isEmpty {
+                months.append(.init(month: month, days: try summarize(month: month, days: days).days))
             }
         }
         if let report = current.reading(profileID: profile.id) {
@@ -146,6 +202,43 @@ public struct ProfileTrafficLedger: Sendable {
         return (backup.profile, months.sorted { $0.month < $1.month })
     }
 
+    /// Keep existing days intact, including days previously recovered. Repeated
+    /// imports are idempotent and do not sum overlapping observations.
+    public static func previewRestore(from source: URL) throws -> RestorePreview {
+        let backup = try readBackup(source)
+        return RestorePreview(profile: backup.profile, months: backup.months)
+    }
+
+    public static func restore(_ backup: RestorePreview, directory: URL, through day: String) throws -> RestoreResult {
+        try validate(day: day, month: String(day.prefix(7)))
+        guard backup.months.allSatisfy({ $0.days.allSatisfy { $0.day <= day } }) else {
+            throw HistoryStoreError.invalidRecord
+        }
+        return try HistoryFileAccess.withWriteLock(directory: directory) {
+            let file = recoveryFile(directory)
+            let expected = try HistoryFileAccess.read(file, limit: limit)
+            var recovery = try decodeRecovery(expected)
+            var restored = 0
+            var retained = 0
+            for entry in backup.months {
+                let document = try storedMonth(entry.month, directory: directory, recovered: recovery.months[entry.month])
+                var combined = document.profiles[backup.profile.id] ?? [:]
+                for row in entry.days {
+                    guard combined[row.day] == nil else { retained += 1; continue }
+                    combined[row.day] = row
+                    recovery.months[entry.month, default: Document()].profiles[backup.profile.id, default: [:]][row.day] = row
+                    restored += 1
+                }
+                _ = try summarize(month: entry.month, days: combined)
+            }
+            if restored > 0 {
+                try HistoryFileAccess.replaceIfUnchanged(file, expected: expected,
+                    data: JSONEncoder().encode(recovery), limit: limit)
+            }
+            return RestoreResult(restoredDays: restored, retainedDays: retained)
+        }
+    }
+
     public mutating func add(profileID: String, day: String, received: UInt64, sent: UInt64) throws {
         guard SavedNetworkProfile.validID(profileID) else { throw HistoryStoreError.invalidRecord }
         try Self.validate(day: day, month: month)
@@ -164,7 +257,13 @@ public struct ProfileTrafficLedger: Sendable {
     public mutating func flush() throws {
         guard dirty else { return }
         let data = try JSONEncoder().encode(document)
-        try HistoryFileAccess.replaceIfUnchanged(file, expected: expected, data: data, limit: Self.limit)
+        let directory = file.deletingLastPathComponent()
+        try HistoryFileAccess.withWriteLock(directory: directory) {
+            guard try HistoryFileAccess.read(Self.recoveryFile(directory), limit: Self.limit) == expectedRecovery else {
+                throw HistoryStoreError.database("profile recovery changed")
+            }
+            try HistoryFileAccess.replaceIfUnchanged(file, expected: expected, data: data, limit: Self.limit)
+        }
         expected = data
         dirty = false
     }

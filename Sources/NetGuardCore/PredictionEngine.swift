@@ -53,20 +53,7 @@ public struct PredictionEngine: Sendable {
         var estimates: [QuotaForecast] = []
         for (kind, remaining, rates) in budgets {
             let weighted = zip(rates, samples.map(\.seconds)).map { (rate: $0.0, duration: $0.1) }
-            guard let low = Self.percentile(weighted, fraction: 0.25),
-                  let high = Self.percentile(weighted, fraction: 0.75) else { continue }
-            // Idle or variable traffic has no useful ETA. Weight by elapsed
-            // time: a 0.25-second spike is not five seconds of evidence.
-            guard low >= 1024, high <= low * 4 else { continue }
-            // Compare consecutive halves of the observation window. A change
-            // in median speed by more than 2x is a heuristic drift signal,
-            // not a formal statistical test. Fail closed rather than extrapolate.
-            let split = Self.splitByDuration(weighted)
-            guard let oldMedian = Self.percentile(split.0, fraction: 0.5),
-                  let recentMedian = Self.percentile(split.1, fraction: 0.5),
-                  oldMedian >= 1024, recentMedian >= 1024,
-                  max(oldMedian, recentMedian) <= min(oldMedian, recentMedian) * 2
-            else { continue }
+            guard let (low, high) = Self.stableBounds(weighted) else { continue }
             let earliest = Double(remaining) / high
             let latest = Double(remaining) / low
             guard earliest.isFinite, latest.isFinite, latest <= 24 * 3600 else { continue }
@@ -76,6 +63,31 @@ public struct PredictionEngine: Sendable {
     }
 
     private typealias WeightedRate = (rate: Double, duration: Double)
+    /// For immediate use only. A short burst or a sharp change in traffic does
+    /// not establish a representative rate.
+    public static func stableRecentRate(_ points: [ThroughputPoint]) -> Double? {
+        let samples = zip(points, points.dropFirst()).map { previous, current in
+            (rate: current.downloadBytesPerSecond + current.uploadBytesPerSecond,
+             duration: current.uptime - previous.uptime)
+        }
+        guard samples.allSatisfy({ $0.rate.isFinite && $0.rate >= 0 && (0.25...5).contains($0.duration) }),
+              samples.reduce(0.0, { $0 + $1.duration }) >= 29,
+              stableBounds(samples) != nil else { return nil }
+        return percentile(samples, fraction: 0.5)
+    }
+
+    private static func stableBounds(_ weighted: [WeightedRate]) -> (Double, Double)? {
+        guard let low = percentile(weighted, fraction: 0.25),
+              let high = percentile(weighted, fraction: 0.75),
+              low >= 1024, high <= low * 4 else { return nil }
+        let split = splitByDuration(weighted)
+        guard let old = percentile(split.0, fraction: 0.5),
+              let recent = percentile(split.1, fraction: 0.5),
+              min(old, recent) >= 1024, max(old, recent) <= min(old, recent) * 2
+        else { return nil }
+        return (low, high)
+    }
+
     private static func percentile(_ values: [WeightedRate], fraction: Double) -> Double? {
         let total = values.reduce(0.0) { $0 + $1.duration }
         guard total.isFinite, total > 0 else { return nil }
@@ -216,5 +228,49 @@ public struct BudgetRunway: Equatable, Sendable {
         return Self(secondsRemaining: duration, projectedAtDayEnd: endDay,
                     projectedAtMonthEnd: endMonth, exceedsByDayEnd: endDay >= Double(limit),
                     exceedsByMonthEnd: endMonth >= Double(limit))
+    }
+}
+
+
+/// A month-end estimate based on the median of recent recorded days. Missing
+/// dates remain unknown. Today's partial observation does not affect the median.
+public struct MonthlyTrafficProjection: Equatable, Sendable {
+    public let dailyBytes: UInt64
+    public let projectedBytes: UInt64
+    public let recordedDays: Int
+
+    public static func estimate(days: [ProfileTrafficDay], used: UInt64, at date: Date) -> Self? {
+        guard date.timeIntervalSince1970.isFinite, used <= DailyTrafficLedger.maximumTotal else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Taipei")!
+        guard let month = calendar.dateInterval(of: .month, for: date),
+              let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: date)),
+              let daysLeft = calendar.dateComponents([.day], from: tomorrow, to: month.end).day,
+              daysLeft >= 0,
+              let start = calendar.date(byAdding: .day, value: -14, to: date) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: date)
+        let earliest = formatter.string(from: start)
+        var recorded: [String: UInt64] = [:]
+        for row in days where row.day >= earliest && row.day <= today {
+            let (total, overflow) = row.received.addingReportingOverflow(row.sent)
+            guard !overflow, total <= DailyTrafficLedger.maximumTotal,
+                  recorded.updateValue(total, forKey: row.day) == nil else { return nil }
+        }
+        let todayUsed = recorded.removeValue(forKey: today) ?? 0
+        let values = recorded.values.sorted()
+        guard values.count >= 5 else { return nil }
+        let upper = values.count / 2
+        let lower = values[(values.count - 1) / 2]
+        let daily = lower + (values[upper] - lower) / 2
+        let todayLeft = daily > todayUsed ? daily - todayUsed : 0
+        let projected = Double(used) + Double(todayLeft) + Double(daily) * Double(daysLeft)
+        return Self(dailyBytes: daily,
+                    projectedBytes: UInt64(min(projected, Double(DailyTrafficLedger.maximumTotal))),
+                    recordedDays: values.count)
     }
 }

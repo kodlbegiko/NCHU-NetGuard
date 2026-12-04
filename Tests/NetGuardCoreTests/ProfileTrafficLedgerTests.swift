@@ -8,6 +8,53 @@ final class ProfileTrafficLedgerTests: XCTestCase {
     private let month = "2026-12"
     private let day = "2026-12-02"
 
+    func testRecoveryMergesMissingDaysAcrossMonthsAndIsIdempotent() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let destination = root.appendingPathComponent("destination")
+        let profile = try XCTUnwrap(SavedNetworkProfile(id: dorm, ssid: "Dorm", alias: "Dorm",
+                                                        category: .dorm, monthlyBudgetGB: 3))
+        var november = try ProfileTrafficLedger(directory: source, month: "2026-11")
+        try november.add(profileID: dorm, day: "2026-11-30", received: 30, sent: 3)
+        try november.flush()
+        var december = try ProfileTrafficLedger(directory: source, month: month)
+        try december.add(profileID: dorm, day: day, received: 180, sent: 4)
+        try december.add(profileID: dorm, day: "2026-12-03", received: 60, sent: 6)
+        let export = root.appendingPathComponent("backup.json")
+        try ProfileTrafficLedger.backup(profile: profile, directory: source, current: december, to: export)
+        let backup = try ProfileTrafficLedger.previewRestore(from: export)
+        XCTAssertEqual(backup.profile, profile)
+
+        var current = try ProfileTrafficLedger(directory: destination, month: month)
+        try current.add(profileID: dorm, day: day, received: 10, sent: 1)
+        try current.add(profileID: hotspot, day: day, received: 20, sent: 2)
+        try current.flush()
+        var staleWriter = current
+        try staleWriter.add(profileID: dorm, day: day, received: 5, sent: 0)
+        XCTAssertThrowsError(try ProfileTrafficLedger.restore(backup, directory: destination, through: day))
+        XCTAssertEqual(try ProfileTrafficLedger(directory: destination, month: month).reading(profileID: dorm)?.total, 11)
+
+        let result = try ProfileTrafficLedger.restore(backup, directory: destination, through: "2026-12-05")
+        XCTAssertEqual(result.restoredDays, 2)
+        XCTAssertEqual(result.retainedDays, 1)
+        try current.add(profileID: hotspot, day: day, received: 500, sent: 0)
+        XCTAssertThrowsError(try current.flush())
+        current = try ProfileTrafficLedger(directory: destination, month: month)
+        XCTAssertEqual(current.reading(profileID: dorm)?.total, 77)
+        XCTAssertEqual(current.reading(profileID: hotspot)?.total, 22)
+        XCTAssertEqual(try ProfileTrafficLedger(directory: destination, month: "2026-11").reading(profileID: dorm)?.total, 33)
+        try current.add(profileID: dorm, day: "2026-12-03", received: 5, sent: 0)
+        try current.flush()
+
+        let retry = try ProfileTrafficLedger.restore(backup, directory: destination, through: "2026-12-05")
+        XCTAssertEqual(retry.restoredDays, 0)
+        XCTAssertEqual(retry.retainedDays, 3)
+        let reexport = root.appendingPathComponent("reexport.json")
+        try ProfileTrafficLedger.backup(profile: profile, directory: destination, current: current, to: reexport)
+        XCTAssertEqual(try ProfileTrafficLedger.readBackup(reexport).months.map(\.total), [33, 82])
+    }
+
     func testDormHotspotDormResumesAfterReconnectAndRelaunch() throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }

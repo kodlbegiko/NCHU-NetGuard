@@ -2,6 +2,41 @@ import XCTest
 @testable import NetGuardCore
 
 final class PredictionPolicyTests: XCTestCase {
+    func testPersonalForecastUsesStableRatesAndRejectsShortBursts() {
+        var window = ThroughputWindow()
+        for second in 1...31 {
+            window.ingest(identity: "fixture", uptime: Double(second), download: 4_000, upload: 1_000)
+        }
+        XCTAssertEqual(PredictionEngine.stableRecentRate(window.recent(at: 31)), 5_000)
+        XCTAssertNil(PredictionEngine.stableRecentRate(window.recent(at: 37)))
+        window.reset()
+        for second in 1...60 {
+            let download: Double = (20...27).contains(second) ? 8_000_000 : 0
+            window.ingest(identity: "fixture", uptime: Double(second), download: download, upload: 0)
+        }
+        XCTAssertNil(PredictionEngine.stableRecentRate(window.recent(at: 60)))
+    }
+
+    func testPersonalMonthlyForecastUsesRecordedDaysAndIgnoresTodayAndBurst() throws {
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-05T09:00:00+08:00"))
+        let json = """
+        [
+          {"day":"2026-11-27","received":100,"sent":0},
+          {"day":"2026-11-30","received":110,"sent":0},
+          {"day":"2026-12-01","received":90,"sent":0},
+          {"day":"2026-12-02","received":8000000,"sent":0},
+          {"day":"2026-12-04","received":100,"sent":0},
+          {"day":"2026-12-05","received":1000,"sent":0}
+        ]
+        """
+        let days = try JSONDecoder().decode([ProfileTrafficDay].self, from: Data(json.utf8))
+        let forecast = try XCTUnwrap(MonthlyTrafficProjection.estimate(days: days, used: 8_001_190, at: date))
+        XCTAssertEqual(forecast.recordedDays, 5)
+        XCTAssertEqual(forecast.dailyBytes, 100)
+        XCTAssertEqual(forecast.projectedBytes, 8_001_190 + 26 * 100)
+        XCTAssertNil(MonthlyTrafficProjection.estimate(days: Array(days.dropFirst()), used: 8_001_190, at: date))
+    }
+
     func testBudgetRunwayUsesTaipeiDayAndMonthBoundaries() throws {
         let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-31T15:00:00Z"))
         let result = try XCTUnwrap(BudgetRunway.estimate(used: 100, limit: 10_000,
