@@ -294,11 +294,19 @@ def fixture_timing(out):
         if len(lines) != 1:
             raise ValueError("missing fixture UI timing")
         data = strict_json(lines[0])
-        if set(data) != expected or any(
-                set(item) != {"construction_ms", "layout_ms"} or
-                any(type(v) not in (int,float) or not math.isfinite(v) or v < 0 for v in item.values())
-                for item in data.values()):
+        if not isinstance(data, dict) or set(data) != expected:
             raise ValueError("invalid fixture UI timing")
+        for title, item in data.items():
+            durations = {"construction_ms", "layout_ms"}
+            if not isinstance(item, dict) or not durations <= item.keys():
+                raise ValueError("invalid fixture UI timing")
+            extras = item.keys() - durations
+            if extras and (title != "Smoke · Management" or extras != {"first_viewport_sections"} or
+                           type(item["first_viewport_sections"]) is not int or item["first_viewport_sections"] <= 0):
+                raise ValueError("invalid fixture UI timing")
+            if any(type(item[key]) not in (int, float) or not math.isfinite(item[key]) or item[key] < 0
+                   for key in durations):
+                raise ValueError("invalid fixture UI timing")
         result[name] = data
     return {"variants": result, "scope": "fixture_construction_and_layout_not_production_open_latency"}
 

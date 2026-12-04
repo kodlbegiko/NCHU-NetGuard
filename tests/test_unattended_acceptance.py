@@ -104,6 +104,30 @@ class UnattendedTests(unittest.TestCase):
                     runner.identity_of(123, {"bundles": {"legacy": approved}},
                                        out=root, isolation=isolation)
 
+    def test_fixture_timing_retains_management_viewport_metric(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            logs = root / "automatic/logs"
+            logs.mkdir(parents=True)
+            timing = {name: {"construction_ms": 30, "layout_ms": 1}
+                      for name in ("Smoke · Quick panel", "Smoke · Settings", "Smoke · Management", "Smoke · History")}
+            timing["Smoke · Management"]["first_viewport_sections"] = 7
+
+            def write():
+                for name in ("legacy", "module"):
+                    path = logs / (name + "_smoke.log")
+                    path.write_text("NETGUARD_FIXTURE_TIMING " + json.dumps(timing) + "\n")
+                    path.chmod(0o600)
+
+            write()
+            metrics = runner.fixture_timing(root)["variants"]
+            self.assertEqual(metrics["legacy"]["Smoke · Management"]["first_viewport_sections"], 7)
+            self.assertEqual(metrics["module"], metrics["legacy"])
+            timing["Smoke · Management"]["first_viewport_sections"] = True
+            write()
+            with self.assertRaises(ValueError):
+                runner.fixture_timing(root)
+
     def test_incomplete_report_never_becomes_complete(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder)
