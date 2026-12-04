@@ -81,6 +81,8 @@ python3 scripts/acceptance/manual_session.py verify test-results/manual-實際�
 
 在乾淨、已審閱的候選 checkout 中執行 `caffeinate -i python3 scripts/acceptance/unattended.py`（或 `make acceptance-unattended`，但後者不抑制閒置睡眠）。先執行自動核心與 host 驗收、兩種 App 建置、隔離安裝/生命週期測試與候選指紋。依提示只需一次自行開啟候選 App、關閉 App 面板（專屬心跳自動提供 PID，不必手動輸入）；新版必須用工具顯示的 `open -a … --args --netguard-qa-health-dir …` 指令明確開啟候選 App；先正常退出舊 App，不接受普通已啟動的程序。必須可取得絕對執行檔路徑，且在磁碟上的整份 bundle 指紋吻合兩個建置產物之一；ps 路徑／啟動時間與磁碟內容比對並非已載入執行檔的簽章或密碼學證明。執行期間每次採樣核對 Git 版本、乾淨狀態及 bundle 內容；此會增加少量測試程序 CPU/I/O，效能數值只計目標程序。
 
+若需同時保留正在使用的 NetGuard，可用 `caffeinate -i python3 scripts/acceptance/unattended.py --isolated`。這個模式會從已驗證的 legacy 產物建立隔離副本，只變更 App 的偏好設定識別碼，驗證執行檔內容一致，並提供含私有家目錄的啟動指令。等待隔離家目錄有有效日帳與專屬心跳後才開始。關閉隔離版的首次使用引導及其他面板即可開始閒置量測。隔離模式的摘要與日誌留在同一個私有 run 目錄，單獨審查時也會核對隔離套件內容。
+
 三輪各 300 秒的閒置 CPU/RSS 採樣完成後，連續觀測 168 小時，每 60 秒記錄 CPU 累積時間、RSS、相對單調與牆鐘時間，逐次 fsync 私有日誌並原子更新檢查點。任何版本、程序身分、時間或採樣缺口異常均停止，不自動重啟或補寫資料。`--trial-seconds 60` 只做短時 soak 演練（仍執行三輪效能）；不可能替代 168h。每項觀測於完成後重算日誌雜湊、時間、缺口及數值摘要。總報告 `test-results/unattended-*/summary.json`，內含獨立核心驗證摘要；尚未完成的觀測仍有自己的 JSON/JSONL。保持電源、上蓋開啟及終端執行，不更新 checkout 或候選 App。退出碼 0 僅表示完整長時間觀測及效能數值達標、仍需審查，2 為短試、未達門檻或不確定。Host 不確定項目保留，不視為通過。關閉程式後不能自動接續中斷區間。
 
 必須人工或外部驗證：校方政策及同邊界獨立流量參考、VPN/多網卡與 IPv4/IPv6 切換、睡眠/喚醒、VoiceOver 與新手操作、正式復原/升級授權及獨立安全審查。工具不擅自製造宿網流量、修改設定、執行系統網路操作或自動上傳日誌。`full_device_acceptance` 與 `release_authorized` 永遠為 false；無人值守數值與日誌只構成待審查證據。

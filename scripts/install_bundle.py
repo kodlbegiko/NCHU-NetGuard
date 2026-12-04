@@ -13,13 +13,14 @@ import sys
 import tempfile
 
 BUNDLE = "NCHUTraffic.app"
+BUNDLE_ID = "tw.edu.nchu.dorm.traffic"
 REQUIRED = ("Contents/Info.plist", "Contents/MacOS/NCHUTraffic",
             "Contents/Resources/traffic_monitor.py", "Contents/Resources/popover.html")
 MAX_BUNDLE_BYTES = 256 * 1024 * 1024
 MAX_BUNDLE_ENTRIES = 4096
 
 
-def validate_bundle(bundle):
+def validate_bundle(bundle, *, bundle_id=BUNDLE_ID):
     root_info = bundle.lstat()
     if (bundle.name != BUNDLE or not stat.S_ISDIR(root_info.st_mode) or
             root_info.st_uid != os.geteuid() or root_info.st_mode & 0o022):
@@ -59,14 +60,14 @@ def validate_bundle(bundle):
         info = plistlib.load(stream)
     if (not isinstance(info, dict) or
             info.get("CFBundleExecutable") != "NCHUTraffic" or
-            info.get("CFBundleIdentifier") != "tw.edu.nchu.dorm.traffic" or
+            info.get("CFBundleIdentifier") != bundle_id or
             info.get("CFBundlePackageType") != "APPL"):
         raise ValueError("unexpected bundle identity")
 
 
-def bundle_fingerprint(bundle):
+def bundle_fingerprint(bundle, *, bundle_id=BUNDLE_ID):
     """Bounded, local content identity; not code-signing or build provenance."""
-    validate_bundle(bundle)
+    validate_bundle(bundle, bundle_id=bundle_id)
     entries = {}
     total = 0
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK

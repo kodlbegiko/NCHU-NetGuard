@@ -56,6 +56,54 @@ class UnattendedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.identity_of(123, {"bundles":{"legacy":{"sha256":"expected"}}})
 
+    @unittest.skipUnless(sys.platform == "darwin", "isolated app staging uses Darwin exclusive publication")
+    def test_isolated_candidate_uses_separate_preferences_and_exact_executable(self):
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "build/NCHUTraffic.app"
+            for relative, contents in {
+                "Contents/MacOS/NCHUTraffic": b"candidate executable",
+                "Contents/Resources/traffic_monitor.py": b"# fixture",
+                "Contents/Resources/popover.html": b"<p>fixture</p>",
+                "Contents/Info.plist": plistlib.dumps({
+                    "CFBundleExecutable": "NCHUTraffic",
+                    "CFBundleIdentifier": runner.BUNDLE_ID,
+                    "CFBundlePackageType": "APPL",
+                    "CFBundleShortVersionString": "3.0",
+                }),
+            }.items():
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents)
+            executable = Path("Contents/MacOS/NCHUTraffic")
+            (source / executable).chmod(0o700)
+            approved = runner.describe(source)
+            out = root / "unattended-test"
+            out.mkdir(mode=0o700)
+
+            with patch.object(runner, "ROOT", root):
+                isolation = runner.stage_isolated(out, {"bundles": {"legacy": approved}})
+
+            bundle = out / "isolated/NCHUTraffic.app"
+            self.assertEqual((bundle / executable).read_bytes(), (source / executable).read_bytes())
+            self.assertEqual(runner.describe(source), approved)
+            with self.assertRaises(ValueError):
+                runner.describe(bundle)
+            self.assertEqual(runner.scoped_description(bundle, isolation), isolation["bundle"])
+            self.assertEqual((out / "home").stat().st_mode & 0o777, 0o700)
+            self.assertFalse(list((out / "home").iterdir()))
+
+            identity = (str(bundle / executable), "start")
+            with patch.object(runner, "sample", return_value=(identity, 1, 0, 100)):
+                result = runner.identity_of(123, {"bundles": {"legacy": approved}},
+                                            out=out, isolation=isolation)
+                self.assertEqual(result[3], ["legacy"])
+                with self.assertRaises(ValueError):
+                    runner.identity_of(123, {"bundles": {"legacy": approved}},
+                                       out=root, isolation=isolation)
+
     def test_incomplete_report_never_becomes_complete(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder)

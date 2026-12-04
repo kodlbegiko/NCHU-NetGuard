@@ -7,6 +7,7 @@ generates controlled traffic, or operates on the user's installation.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+import filecmp
 import shlex
 import sqlite3
 import diagnostics
@@ -16,11 +17,13 @@ import math
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from types import SimpleNamespace
 
 from run_all import (ROOT, BLOCKED_IDS, CORE_STEPS, MANUAL_IDS, environment,
@@ -31,6 +34,8 @@ from soak_test import TARGET
 sys.path.insert(0, str(ROOT / "scripts"))
 from benchmark_device import sample, summarize
 from candidate_inventory import collect, describe
+from install_bundle import BUNDLE, BUNDLE_ID, install
+
 
 PERFORMANCE_WINDOWS = 3
 PERFORMANCE_SECONDS = 300
@@ -48,15 +53,54 @@ def exact_checkout(sha):
         raise ValueError("checkout changed")
 
 
-def identity_of(pid, inventory):
+def isolated_bundle_id(run_id):
+    return BUNDLE_ID + ".qa." + run_id
+
+
+def stage_isolated(out, inventory):
+    """Copy the approved bundle; change only the preferences domain."""
+    source = ROOT / "build" / BUNDLE
+    if describe(source) != inventory["bundles"]["legacy"]:
+        raise ValueError("approved candidate changed before staging")
+    home = out / "home"
+    home.mkdir(mode=0o700)
+    bundle = install(source, out / "isolated")
+    info_path = bundle / "Contents/Info.plist"
+    with info_path.open("rb") as stream:
+        metadata = plistlib.load(stream)
+    run_id = uuid.uuid4().hex
+    metadata["CFBundleIdentifier"] = isolated_bundle_id(run_id)
+    with info_path.open("wb") as stream:
+        plistlib.dump(metadata, stream)
+    descriptor = describe(bundle, bundle_id=isolated_bundle_id(run_id))
+    if describe(source) != inventory["bundles"]["legacy"]:
+        raise ValueError("approved candidate changed after staging")
+    executable = Path("Contents/MacOS/NCHUTraffic")
+    if not filecmp.cmp(bundle / executable, source / executable, shallow=False):
+        raise ValueError("isolated executable differs")
+    return {"isolation_id": run_id, "bundle": descriptor}
+
+
+def scoped_description(bundle, isolation):
+    if isolation is None:
+        return describe(bundle)
+    return describe(bundle, bundle_id=isolated_bundle_id(isolation["isolation_id"]))
+
+
+def identity_of(pid, inventory, *, out=None, isolation=None):
     reading = sample(pid)
     binary = Path(reading[0][0])
     if (not binary.is_absolute() or binary.name != "NCHUTraffic" or
             binary.parent.name != "MacOS" or binary.parent.parent.name != "Contents"):
         raise ValueError("cannot establish absolute candidate executable path")
     bundle = binary.parent.parent.parent
-    actual = describe(bundle)
-    variants = [name for name, value in inventory["bundles"].items() if actual == value]
+    actual = scoped_description(bundle, isolation)
+    if isolation is not None:
+        if bundle != out / "isolated" / BUNDLE or actual != isolation["bundle"]:
+            raise ValueError("isolated bundle identity mismatch")
+        variants = ["legacy"]
+    else:
+        variants = [name for name, value in inventory["bundles"].items() if actual == value]
     if not variants:
         raise ValueError("selected bundle differs from built candidates")
     confirmed = sample(pid)
@@ -65,10 +109,10 @@ def identity_of(pid, inventory):
     return reading[0], bundle, actual, variants
 
 
-def check_process(pid, expected, sha):
+def check_process(pid, expected, sha, isolation=None):
     identity, bundle, actual, _ = expected
     exact_checkout(sha)
-    if describe(bundle) != actual:
+    if scoped_description(bundle, isolation) != actual:
         raise ValueError("candidate on disk changed")
     reading = sample(pid)
     if reading[0] != identity:
@@ -259,8 +303,9 @@ def fixture_timing(out):
     return {"variants": result, "scope": "fixture_construction_and_layout_not_production_open_latency"}
 
 
-def observe(out, name, pid, expected, sha, seconds, interval):
+def observe(out, name, pid, expected, sha, seconds, interval, *, isolation=None):
     """Write private streaming evidence; an interruption cannot be a pass."""
+    home = out / "home" if isolation is not None else Path.home()
     path = out / (name + ".jsonl")
     checkpoint = out / (name + ".json")
     status = {"status": "inconclusive", "samples": 0, "elapsed_seconds": 0,
@@ -291,7 +336,7 @@ def observe(out, name, pid, expected, sha, seconds, interval):
     try:
         with path.open("x", encoding="utf-8") as stream:
             while True:
-                current = check_process(pid, expected, sha)
+                current = check_process(pid, expected, sha, isolation)
                 wall = time.time()
                 if first is None:
                     first, first_wall = current, wall
@@ -325,11 +370,11 @@ def observe(out, name, pid, expected, sha, seconds, interval):
                         row["resources"] = diagnostics.resources(pid, first_wall)
                         resource_at = elapsed
                     if history_at is None or elapsed - history_at >= 3600 or rollover:
-                        row["persisted_state"] = diagnostics.inspect_state(Path.home() / ".nchu_traffic_state.json")
+                        row["persisted_state"] = diagnostics.inspect_state(home / ".nchu_traffic_state.json")
                         days = [previous_day["day"]] if rollover else []
                         try:
                             row["history"] = diagnostics.inspect_history(
-                                Path.home() / "Library/Application Support/NCHU-NetGuard/history.sqlite", days)
+                                home / "Library/Application Support/NCHU-NetGuard/history.sqlite", days)
                         except sqlite3.OperationalError:
                             row["history"] = {"status": "busy_or_unavailable_review_required", "days": {}, "database_bytes": None}
                         if rollover:
@@ -594,7 +639,7 @@ def validate_inventory(inventory, variants, sha):
         raise ValueError("candidate versions disagree")
 
 
-def select_candidate(directory, inventory, timeout=300):
+def select_candidate(directory, inventory, timeout=300, *, isolation=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -605,7 +650,11 @@ def select_candidate(directory, inventory, timeout=300):
             health = read_health(directory, pid, time.time())
             if health["ui_visible"]:
                 raise ValueError("candidate panel open")
-            return pid, identity_of(pid, inventory)
+            out = directory.parent
+            if isolation is not None:
+                owned_directory(out / "home")
+                diagnostics.inspect_state(out / "home" / ".nchu_traffic_state.json")
+            return pid, identity_of(pid, inventory, out=out, isolation=isolation)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError):
             time.sleep(1)
     raise ValueError("candidate heartbeat unavailable or unverified")
@@ -645,6 +694,14 @@ def review_completed(out, expected_sha):
                 hashlib.sha256(raw).hexdigest() != row["log_sha256"] or marker.encode() not in raw.splitlines()):
             raise ValueError("isolated step not demonstrated")
     validate_inventory(report["candidate_inventory"], report["matched_candidate_variants"], sha)
+    isolation = report.get("isolation")
+    if isolation is not None:
+        if (not isinstance(isolation, dict) or set(isolation) != {"isolation_id", "bundle"} or
+                not isinstance(isolation["isolation_id"], str) or
+                not re.fullmatch(r"[0-9a-f]{32}", isolation["isolation_id"]) or
+                report["matched_candidate_variants"] != ["legacy"] or
+                scoped_description(out / "isolated" / BUNDLE, isolation) != isolation["bundle"]):
+            raise ValueError("invalid isolated candidate evidence")
     seconds = report["soak_requested_seconds"]
     if type(seconds) is not int or not 60 <= seconds <= TARGET:
         raise ValueError("invalid soak duration")
@@ -684,12 +741,13 @@ def review_completed(out, expected_sha):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--isolated", action="store_true", help="Stage a test app with isolated preferences and home")
     parser.add_argument("--trial-seconds", type=int, help="Short soak rehearsal, never full acceptance")
     parser.add_argument("--verify", type=Path, help="Review an existing completed private run instead of testing")
     parser.add_argument("--expected-sha", help="Exact source SHA required for report review")
     args = parser.parse_args()
     if args.verify is not None:
-        if not args.expected_sha or args.trial_seconds is not None:
+        if not args.expected_sha or args.trial_seconds is not None or args.isolated:
             parser.error("report review requires exact SHA and no execution options")
         try:
             result = review_completed(args.verify, args.expected_sha)
@@ -754,11 +812,21 @@ def main():
         inventory = collect(sha)
         report["candidate_inventory"] = inventory
         write_json(path, report)
-        print("Builds ready. Quit any existing NetGuard normally. In a second terminal run:", flush=True)
-        print("/usr/bin/open -a " + shlex.quote(str(ROOT / "build/NCHUTraffic.app")) +
-              " --args --netguard-qa-health-dir " + shlex.quote(str(health_directory)), flush=True)
+        isolation = stage_isolated(out, inventory) if args.isolated else None
+        if isolation is not None:
+            report["isolation"] = isolation
+            home = out / "home"
+            launch = ["/usr/bin/open", "-n", str(out / "isolated" / BUNDLE),
+                      "--env", "HOME=" + str(home), "--env", "CFFIXED_USER_HOME=" + str(home)]
+            print("Isolated build ready. The production app can stay open.", flush=True)
+        else:
+            launch = ["/usr/bin/open", "-a", str(ROOT / "build/NCHUTraffic.app")]
+            print("Builds ready. Quit any existing NetGuard normally.", flush=True)
+        launch += ["--args", "--netguard-qa-health-dir", str(health_directory)]
+        write_json(path, report)
+        print(shlex.join(launch), flush=True)
         print("Launch the candidate and close its panels. Waiting for its private heartbeat (up to five minutes).", flush=True)
-        pid, expected = select_candidate(health_directory, inventory)
+        pid, expected = select_candidate(health_directory, inventory, isolation=isolation)
         validate_inventory(inventory, expected[3], sha)
         print("Candidate matched. Starting idle observation; no PID entry required.", flush=True)
         report["matched_candidate_variants"] = expected[3]
@@ -767,7 +835,7 @@ def main():
         for index in range(PERFORMANCE_WINDOWS):
             name = "idle_" + str(index + 1)
             print("Observing " + name, flush=True)
-            result = observe(out, name, pid, expected, sha, PERFORMANCE_SECONDS, 5)
+            result = observe(out, name, pid, expected, sha, PERFORMANCE_SECONDS, 5, isolation=isolation)
             report["observations"][name] = result
             write_json(path, report)
             if result["status"] == "inconclusive":
@@ -775,14 +843,14 @@ def main():
             report["observations"][name] = observation_evidence(out, name, PERFORMANCE_SECONDS, 5, require_health=True)
             write_json(path, report)
         print("Starting continuous soak; leave the candidate running.", flush=True)
-        result = observe(out, "soak", pid, expected, sha, seconds, SOAK_INTERVAL)
+        result = observe(out, "soak", pid, expected, sha, seconds, SOAK_INTERVAL, isolation=isolation)
         report["observations"]["soak"] = result
         write_json(path, report)
         if result["status"] == "inconclusive":
             raise ValueError("soak interrupted")
         report["observations"]["soak"] = observation_evidence(out, "soak", seconds, SOAK_INTERVAL, require_health=True)
         exact_checkout(sha)
-        check_process(pid, expected, sha)
+        check_process(pid, expected, sha, isolation)
         if collect(sha) != inventory:
             raise ValueError("built candidate inventory changed")
         report["evidence_gaps"] = evidence_gaps(report["observations"], report["automatic"], report["qa_preflight"])

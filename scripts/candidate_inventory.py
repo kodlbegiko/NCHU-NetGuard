@@ -7,7 +7,7 @@ import plistlib
 import re
 import subprocess
 
-from install_bundle import bundle_fingerprint
+from install_bundle import BUNDLE_ID, bundle_fingerprint
 
 ROOT = Path(__file__).resolve().parents[1]
 VARIANTS = {"legacy": "build/NCHUTraffic.app", "module": "build/module/NCHUTraffic.app"}
@@ -27,8 +27,8 @@ def revision(expected_sha):
     return sha
 
 
-def describe(app):
-    digest = bundle_fingerprint(app)
+def describe(app, *, bundle_id=BUNDLE_ID):
+    digest = bundle_fingerprint(app, bundle_id=bundle_id)
     with (app / "Contents/Info.plist").open("rb") as stream:
         metadata = plistlib.load(stream)
     short = metadata.get("CFBundleShortVersionString")
@@ -38,7 +38,7 @@ def describe(app):
             (build is not None and (not isinstance(build, str) or len(build) > 32 or
                                     not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,3}", build)))):
         raise ValueError("invalid bundle version metadata")
-    if bundle_fingerprint(app) != digest:
+    if bundle_fingerprint(app, bundle_id=bundle_id) != digest:
         raise ValueError("candidate content changed during inventory")
     return {"sha256": digest, "bundle_short_version": short, "bundle_build_version": build}
 
