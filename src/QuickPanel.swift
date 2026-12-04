@@ -1167,6 +1167,17 @@ struct MenuBarDashboard: Equatable {
 
     private static let binCount = 16
 
+    /// Status changes and explicit refreshes are immediate. During idle,
+    /// coalesce cosmetic graph, rate and byte-count changes into one redraw.
+    func shouldRender(after previous: Self?, elapsed: TimeInterval?, periodic: Bool, busy: Bool) -> Bool {
+        guard let previous else { return true }
+        guard self != previous else { return false }
+        guard periodic, !busy, let elapsed, elapsed >= 0, elapsed < 12 else { return true }
+        return components != previous.components || palette != previous.palette || english != previous.english ||
+            warning != previous.warning || statusText != previous.statusText || description != previous.description ||
+            networkName != previous.networkName || (points.count >= 2) != (previous.points.count >= 2)
+    }
+
     var bins: [(upload: Double?, download: Double?)] {
         var result = Array(repeating: (upload: Optional<Double>.none, download: Optional<Double>.none),
                            count: Self.binCount)

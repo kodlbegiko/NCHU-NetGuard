@@ -99,6 +99,17 @@ final class NetGuardSmokeDelegate: NSObject, NSApplicationDelegate {
             description: "Fixture", points: chartWindow.recent(at: 2), warning: false)
         let unknownDashboard = MenuBarDashboard(upload: "↑ —", download: "↓ —",
             description: "Fixture unknown", points: [], warning: false)
+        let changedUsage = MenuBarDashboard(upload: "↑ 剩 3.57 GiB", download: "↓ 剩 5.82 GiB",
+            description: "Fixture", points: chartWindow.recent(at: 2), warning: false)
+        let warningDashboard = MenuBarDashboard(upload: measuredDashboard.upload, download: measuredDashboard.download,
+            description: "Fixture", points: chartWindow.recent(at: 2), warning: true)
+        guard !changedUsage.shouldRender(after: measuredDashboard, elapsed: 1, periodic: true, busy: false),
+              changedUsage.shouldRender(after: measuredDashboard, elapsed: 12, periodic: true, busy: false),
+              changedUsage.shouldRender(after: measuredDashboard, elapsed: 1, periodic: true, busy: true),
+              changedUsage.shouldRender(after: measuredDashboard, elapsed: 1, periodic: false, busy: false),
+              warningDashboard.shouldRender(after: measuredDashboard, elapsed: 1, periodic: true, busy: false),
+              unknownDashboard.shouldRender(after: measuredDashboard, elapsed: 1, periodic: true, busy: false)
+        else { fail("menu bar idle redraw policy") }
         guard BarComponent.decode("speed,graph,speed,bad") == [.speed, .graph],
               BarComponent.decode("") == [.graph, .capacity],
               BarComponent.decode("invalid") == [.graph, .capacity] else { fail("bar preferences") }

@@ -859,7 +859,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     private func recordWiredProfileTraffic(before: [String: WiredProfileEvidence],
                                            samples: [ScopedInterfaceSample], deltas: [String: ScopedTrafficDelta]) {
-        let after = readWiredProfileEvidence()
+        let after = before.isEmpty ? [:] : readWiredProfileEvidence()
         var checked: [String: WiredProfileEvidence] = [:]
         var nextAttribution: [String: ProfileTrafficAttribution] = [:]
         for sample in samples where isEthernet(sample) {
@@ -1239,6 +1239,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private var dashboardAppearance = DashboardAppearance.system
     private var lastMenuBarDashboard: MenuBarDashboard?
     private var lastMenuBarAppearance: NSAppearance.Name?
+    private var lastMenuBarRender: TimeInterval?
     var displayMode: Int = 0
     var rateDisplayUnit = RateDisplayUnit.binaryBytes
     var personalBudget: PersonalDailyBudget?
@@ -3420,7 +3421,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         let wifiIDBefore = campusWiFiInterface.flatMap { campusAssociationID(for: $0) }
         var wifiLinkMatched = false
         let samples: [ScopedInterfaceSample] = linkNames.subtracting(ambiguousLinks).sorted().compactMap { name in
-            guard let reading = InterfaceMIBReader.read(name), let kind = types[name],
+            guard let kind = types[name], let index = inventory[name],
+                  let reading = InterfaceMIBReader.read(name, indexFromLinkSnapshot: index),
                   inventory[name] == reading.index else { return nil }
             let ips = Set(addresses[name, default: []]).sorted()
             let identity = ips.isEmpty ? "" : kind + "|" + ips.joined(separator: ",")
@@ -3893,7 +3895,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         
         openProfileLedger()
         let association = profileAssociationAtSample()
-        let wiredBefore = readWiredProfileEvidence()
+        let profileEditorVisible = popover.isShown || centerVisible ||
+            onboardingWindow?.window?.isVisible == true
+        let tracksWiredProfile = lastConnectionSamples.contains(where: isEthernet) &&
+            networkProfiles.saved.contains(where: { $0.medium == .ethernet })
+        let wiredBefore = profileEditorVisible || tracksWiredProfile ? readWiredProfileEvidence() : [:]
         let samples = readScopedInterfaces()
         sampledScopes = InterfaceScopeProjection.scopes(samples)
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -3969,7 +3975,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         
         syncNetworkProfileContext()
         refreshWiFiName()
-        updateStatusBar()
+        updateStatusBar(periodic: true)
         syncVisibleCenter()
         if campusUsageWindow?.window?.isVisible == true { updateQuickPanel() }
 
@@ -4234,14 +4240,16 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         return (dl + ul, dl, ul)
     }
 
-    func updateStatusBar() {
+    func updateStatusBar(periodic: Bool = false) {
         guard let button = statusItem.button else { return }
-        func setTitle(_ title: String) {
+        func setTitle(_ title: String, tooltip: String? = nil, accessibility: String? = nil) {
             if button.image != nil { button.image = nil }
-            button.imagePosition = .noImage
+            if button.imagePosition != .noImage { button.imagePosition = .noImage }
             if button.title != title { button.title = title }
-            if button.toolTip != title { button.toolTip = title }
-            button.setAccessibilityLabel(title)
+            let tooltip = tooltip ?? title
+            let accessibility = accessibility ?? title
+            if button.toolTip != tooltip { button.toolTip = tooltip }
+            if button.accessibilityLabel() != accessibility { button.setAccessibilityLabel(accessibility) }
             lastMenuBarDashboard = nil
             lastMenuBarAppearance = nil
         }
@@ -4259,7 +4267,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 speedUpload: speedUpload, speedDownload: speedDownload, statusText: status, english: barEnglish, palette: dashboardPalette,
                 networkName: networkProfiles.alias ?? networkProfiles.ssid)
             let appearance = button.effectiveAppearance
-            if lastMenuBarDashboard != presentation || lastMenuBarAppearance != appearance.name || button.image == nil {
+            let appearanceChanged = lastMenuBarAppearance != appearance.name || button.image == nil
+            let busy = measured && max(currentDownSpeed, currentUpSpeed) >= 256 * 1024
+            if appearanceChanged || presentation.shouldRender(after: lastMenuBarDashboard,
+                    elapsed: lastMenuBarRender.map { now - $0 }, periodic: periodic, busy: busy) {
                 button.title = ""
                 button.imagePosition = .imageOnly
                 button.image = presentation.image(appearance: appearance)
@@ -4267,6 +4278,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 button.setAccessibilityLabel(presentation.accessibilityDescription)
                 lastMenuBarDashboard = presentation
                 lastMenuBarAppearance = appearance.name
+                lastMenuBarRender = now
             }
         }
         
@@ -4377,9 +4389,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 setTitle(rateText)
             default:
                 // Even compact modes must distinguish all-network totals.
-                setTitle(prefix + total)
-                if button.toolTip != description { button.toolTip = description }
-                button.setAccessibilityLabel(description + "; " + total)
+                setTitle(prefix + total, tooltip: description, accessibility: description + "; " + total)
             }
         }
     }

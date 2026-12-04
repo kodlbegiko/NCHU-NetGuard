@@ -11,11 +11,11 @@ enum InterfaceMIBReader {
         let counters: InterfaceCounters
         let index: UInt32
     }
-    static func read(_ name: String) -> Reading? {
+    static func read(_ name: String, indexFromLinkSnapshot: UInt32? = nil) -> Reading? {
         guard !name.isEmpty, name.utf8.count < Int(IFNAMSIZ),
               name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) })
         else { return nil }
-        let index = if_nametoindex(name)
+        let index = indexFromLinkSnapshot ?? if_nametoindex(name)
         guard index > 0, let signedIndex = Int32(exactly: index) else { return nil }
         var mib: [Int32] = [CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA, signedIndex, IFDATA_GENERAL]
         var record = ifmibdata()
@@ -26,7 +26,7 @@ enum InterfaceMIBReader {
         guard rc == 0, length == MemoryLayout<ifmibdata>.size,
               MemoryLayout.size(ofValue: record.ifmd_data.ifi_ibytes) == 8,
               MemoryLayout.size(ofValue: record.ifmd_data.ifi_obytes) == 8,
-              if_nametoindex(name) == index else { return nil }
+              (indexFromLinkSnapshot != nil || if_nametoindex(name) == index) else { return nil }
         let returnedName = withUnsafeBytes(of: record.ifmd_name) { bytes -> String? in
             guard let end = bytes.firstIndex(of: 0) else { return nil }
             return String(bytes: bytes.prefix(end), encoding: .utf8)
