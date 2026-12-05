@@ -4053,10 +4053,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             let identity = activeInterface + "|" + sample.identity + "|" + sample.scope.rawValue
             throughputWindow.ingest(identity: identity, uptime: uptime,
                 download: currentDownSpeed, upload: currentUpSpeed)
-            let priorEventID = trafficEventDetector.recent().first?.id
+            let priorEventID = trafficEventDetector.latestEvent?.id
             trafficEventDetector.ingest(identity: identity, uptime: uptime, date: Date(),
                 download: currentDownSpeed, upload: currentUpSpeed)
-            if let event = trafficEventDetector.recent().first, event.id != priorEventID {
+            if let event = trafficEventDetector.latestEvent, event.id != priorEventID {
                 notifyNewTrafficEvent(event, uptime: uptime)
             }
         } else {
@@ -4376,11 +4376,12 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             let busy = measured && max(currentDownSpeed, currentUpSpeed) >= 256 * 1024
             if appearanceChanged || presentation.shouldRender(after: lastMenuBarDashboard,
                     elapsed: lastMenuBarRender.map { now - $0 }, periodic: periodic, busy: busy) {
-                button.title = ""
-                button.imagePosition = .imageOnly
+                if !button.title.isEmpty { button.title = "" }
+                if button.imagePosition != .imageOnly { button.imagePosition = .imageOnly }
                 button.image = presentation.image(appearance: appearance)
-                button.toolTip = presentation.accessibilityDescription
-                button.setAccessibilityLabel(presentation.accessibilityDescription)
+                let detail = presentation.accessibilityDescription
+                if button.toolTip != detail { button.toolTip = detail }
+                if button.accessibilityLabel() != detail { button.setAccessibilityLabel(detail) }
                 lastMenuBarDashboard = presentation
                 lastMenuBarAppearance = appearance.name
                 lastMenuBarRender = now

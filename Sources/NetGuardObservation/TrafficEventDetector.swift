@@ -96,6 +96,7 @@ public struct TrafficEventDetector: Sendable {
         events.removeAll()
         resetContinuity()
     }
+    public var latestEvent: TrafficObservationEvent? { events.last }
     public func recent() -> [TrafficObservationEvent] { Array(events.reversed()) }
 
     public mutating func ingest(identity: String?, uptime: TimeInterval, date: Date,
@@ -121,16 +122,20 @@ public struct TrafficEventDetector: Sendable {
         baseline.removeAll { uptime - $0.0 > 60 }
         // Use only preceding measurements, not the current surge.
         if baseline.count >= 20, let first = baseline.first, uptime - first.0 >= 20 {
-            let sorted = baseline.map { $0.1 }.sorted()
-            let median = sorted[sorted.count / 2]
-            let threshold = max(Double(rules.surgeMiB) * 1_048_576, median * Double(rules.surgeMultiplier))
-            let above = rate >= threshold && rate > median
-            if above && !surgeActive &&
-                (lastSurge.map { uptime - $0 >= 60 } ?? true) {
-                append(.surge, date: date, rate: rate, reference: median)
-                lastSurge = uptime
+            let minimum = Double(rules.surgeMiB) * 1_048_576
+            if rate < minimum {
+                surgeActive = false
+            } else {
+                let sorted = baseline.map(\.1).sorted()
+                let median = sorted[sorted.count / 2]
+                let above = rate > median && rate >= median * Double(rules.surgeMultiplier)
+                if above && !surgeActive &&
+                    (lastSurge.map { uptime - $0 >= 60 } ?? true) {
+                    append(.surge, date: date, rate: rate, reference: median)
+                    lastSurge = uptime
+                }
+                surgeActive = above
             }
-            surgeActive = above
         }
         if rate >= Double(rules.highMiB) * 1_048_576 {
             if highSince == nil { highSince = uptime }

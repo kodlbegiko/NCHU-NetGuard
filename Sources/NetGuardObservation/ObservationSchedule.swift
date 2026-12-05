@@ -40,6 +40,9 @@ public struct ObservationSchedule: Sendable {
 /// supply the fresh, unambiguous kernel name/index inventory every tick.
 /// No IP address, counter, scope, quota or route is cached here.
 public struct InterfaceMetadataCache: Sendable {
+    // Only static type metadata uses this fallback TTL. Changes in the
+    // kernel link inventory or an explicit route event still reload it.
+    private static let kindLifetime: TimeInterval = 60
     private var inventory: [String: UInt32] = [:]
     private var kinds: [String: String] = [:]
     private var observedAt: TimeInterval?
@@ -54,7 +57,7 @@ public struct InterfaceMetadataCache: Sendable {
             return [:]
         }
         if current == inventory, let observedAt, now >= observedAt,
-           now - observedAt < 10, !kinds.isEmpty { return kinds }
+           now - observedAt < Self.kindLifetime, !kinds.isEmpty { return kinds }
         invalidate()
         let fresh = load().filter { current[$0.key] != nil }
         guard !fresh.isEmpty else { return [:] }

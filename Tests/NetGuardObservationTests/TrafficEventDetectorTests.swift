@@ -16,6 +16,20 @@ final class TrafficEventDetectorTests: XCTestCase {
         XCTAssertEqual(detector.recent().map(\.kind), [.surge])
         XCTAssertEqual(detector.recent().first?.referenceBytesPerSecond, 100_000)
     }
+    func testSubthresholdTrafficRearmsSurgeAndKeepsLatestEvent() {
+        var detector = TrafficEventDetector()
+        for time in 0..<20 { sample(&detector, Double(time), rate: 100_000) }
+        XCTAssertNil(detector.latestEvent)
+        sample(&detector, 20, rate: 2_000_000)
+        let original = detector.latestEvent?.id
+        XCTAssertNotNil(original)
+        for time in 21..<80 { sample(&detector, Double(time), rate: 100_000) }
+        XCTAssertEqual(detector.latestEvent?.id, original)
+        sample(&detector, 80, rate: 2_000_000)
+        XCTAssertEqual(detector.recent().map(\.kind), [.surge, .surge])
+        XCTAssertNotEqual(detector.latestEvent?.id, original)
+        XCTAssertEqual(detector.latestEvent, detector.recent().first)
+    }
     func testSustainedHighRequiresContinuousDurationAndRearms() {
         var detector = TrafficEventDetector()
         for time in 0...9 { sample(&detector, Double(time), rate: 6_000_000) }
