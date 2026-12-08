@@ -269,4 +269,59 @@ public actor SQLiteTrafficStore {
     public func deleteAllData() throws {
         try Self.exec(db: db, sql: "DELETE FROM traffic_daily; DELETE FROM event_audit;")
     }
+
+    /// Persists a redacted `EventRecord` into the `event_audit` table (N7).
+    public func appendAuditEvent(_ event: EventRecord) throws {
+        let sql = """
+            INSERT OR REPLACE INTO event_audit (id, timestamp, category, reason, outcome, redacted)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6);
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let iso = ISO8601DateFormatter().string(from: event.timestamp)
+        sqlite3_bind_text(stmt, 1, event.id, -1, transient)
+        sqlite3_bind_text(stmt, 2, iso, -1, transient)
+        sqlite3_bind_text(stmt, 3, event.category.rawValue, -1, transient)
+        sqlite3_bind_text(stmt, 4, event.reason, -1, transient)
+        sqlite3_bind_text(stmt, 5, event.outcome.rawValue, -1, transient)
+        sqlite3_bind_int(stmt, 6, event.redacted ? 1 : 0)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+    }
+
+    public func fetchRecentAuditEvents(limit: Int = 50) throws -> [EventRecord] {
+        let sql = "SELECT id, timestamp, category, reason, outcome, redacted FROM event_audit ORDER BY timestamp DESC LIMIT ?1;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+        let isoFormatter = ISO8601DateFormatter()
+        var events: [EventRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let id = String(cString: sqlite3_column_text(stmt, 0))
+            let tsStr = String(cString: sqlite3_column_text(stmt, 1))
+            let catStr = String(cString: sqlite3_column_text(stmt, 2))
+            let reason = String(cString: sqlite3_column_text(stmt, 3))
+            let outStr = String(cString: sqlite3_column_text(stmt, 4))
+            let redacted = sqlite3_column_int(stmt, 5) != 0
+            events.append(
+                EventRecord(
+                    id: id,
+                    timestamp: isoFormatter.date(from: tsStr) ?? Date(),
+                    category: EventCategory(rawValue: catStr) ?? .security,
+                    reason: reason,
+                    outcome: EventOutcome(rawValue: outStr) ?? .unknown,
+                    redacted: redacted
+                )
+            )
+        }
+        return events
+    }
 }

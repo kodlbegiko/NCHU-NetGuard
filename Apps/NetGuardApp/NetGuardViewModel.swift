@@ -182,6 +182,7 @@ public final class NetGuardViewModel {
     private let qualityEvaluator = LinkQualityEvaluator()
 
     // Opt-in automation flags (all default OFF per R4.0/R4.3 safety invariants)
+    // R5.0 reserved: UI currently enforces Observe-Only mode
     public var dryRunOnly: Bool = true
     public var autoFailoverEnabled: Bool = false
     public var splitRoutingEnabled: Bool = false
@@ -203,7 +204,16 @@ public final class NetGuardViewModel {
     public init() {
         let dbURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/NCHUNetGuard/netguard.sqlite")
-        self.store = try? SQLiteTrafficStore(path: dbURL.path)
+        do {
+            self.store = try SQLiteTrafficStore(path: dbURL.path)
+        } catch {
+            self.store = nil
+            self.statusBannerIsError = true
+            self.statusBannerMessage = t(
+                "無法開啟 SQLite 歷史資料庫：\(error.localizedDescription)",
+                "Failed to open SQLite traffic database: \(error.localizedDescription)"
+            )
+        }
         refreshNow()
         Task { await loadHistoryAndRefreshProviders() }
         startPolling()
@@ -436,7 +446,8 @@ public final class NetGuardViewModel {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let todayKey = formatter.string(from: Date())
-        if let rows = try? await store.fetchRowsForDate(todayKey) {
+        do {
+            let rows = try await store.fetchRowsForDate(todayKey)
             for row in rows {
                 var cur = scopeLedgers[row.scope] ?? (0, 0)
                 // Restore monotonic floor without double-adding if already ahead (C6)
@@ -444,7 +455,23 @@ public final class NetGuardViewModel {
                 if cur.tx < row.txBytes { cur.tx = row.txBytes }
                 scopeLedgers[row.scope] = cur
             }
+            let recentEvents = try await store.fetchRecentAuditEvents(limit: 50)
+            if !recentEvents.isEmpty {
+                let existingIDs = Set(eventLog.map(\.id))
+                let merged = recentEvents.filter { !existingIDs.contains($0.id) }
+                eventLog.append(contentsOf: merged)
+                eventLog.sort { $0.timestamp > $1.timestamp }
+                if eventLog.count > maxEventLogSize {
+                    eventLog.removeLast(eventLog.count - maxEventLogSize)
+                }
+            }
             await refreshAsync()
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "讀取今日 SQLite 紀錄失敗：\(error.localizedDescription)",
+                "Failed to load today's SQLite records: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -452,6 +479,21 @@ public final class NetGuardViewModel {
         eventLog.insert(event, at: 0)
         if eventLog.count > maxEventLogSize {
             eventLog.removeLast(eventLog.count - maxEventLogSize)
+        }
+        if let store {
+            Task {
+                do {
+                    try await store.appendAuditEvent(event)
+                } catch {
+                    await MainActor.run {
+                        self.statusBannerIsError = true
+                        self.statusBannerMessage = self.t(
+                            "寫入稽核事件失敗：\(error.localizedDescription)",
+                            "Failed to persist audit event: \(error.localizedDescription)"
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -482,19 +524,22 @@ public final class NetGuardViewModel {
             if !ipOut.isEmpty { ip = ipOut }
         }
 
-        // 3. DNS servers from /etc/resolv.conf
-        var dnsList: [String] = []
-        if let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
-            for line in resolv.components(separatedBy: .newlines) {
-                let t = line.trimmingCharacters(in: .whitespaces)
-                if t.hasPrefix("nameserver ") {
-                    let addr = t.replacingOccurrences(of: "nameserver ", with: "").trimmingCharacters(in: .whitespaces)
-                    if !addr.isEmpty && !dnsList.contains(addr) {
-                        dnsList.append(addr)
+        // 3. DNS servers from /etc/resolv.conf (read off MainActor per N1)
+        let dnsList: [String] = await Task.detached(priority: .utility) {
+            var servers: [String] = []
+            if let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
+                for line in resolv.components(separatedBy: .newlines) {
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    if t.hasPrefix("nameserver ") {
+                        let addr = t.replacingOccurrences(of: "nameserver ", with: "").trimmingCharacters(in: .whitespaces)
+                        if !addr.isEmpty && !servers.contains(addr) {
+                            servers.append(addr)
+                        }
                     }
                 }
             }
-        }
+            return servers
+        }.value
 
         // 4. Bounded Ping probe (try 1.1.1.1 first, fallback to dynamically discovered gateway)
         func probePing(target: String) async -> (avg: Double?, jitter: Double?, loss: Double?) {
@@ -645,7 +690,6 @@ public final class NetGuardViewModel {
     }
 
     public func sampleAppTraffic() async {
-        let physTotal = physicalRxBytes &+ physicalTxBytes
         guard let output = try? await BoundedSubprocess.run(
             "/usr/bin/nettop",
             arguments: ["-P", "-L", "1", "-J", "bytes_in,bytes_out"],
@@ -653,16 +697,28 @@ public final class NetGuardViewModel {
         ), output.exitCode == 0, !output.stdout.isEmpty else {
             return
         }
-        appTrafficSummary = AppTrafficAggregator.aggregate(nettopCSV: output.stdout, physicalTotalBytes: physTotal)
+        // R3: nettop -L 1 reports per-process lifetime bytes since launch, not daily bytes; pass nil for physicalTotalBytes
+        appTrafficSummary = AppTrafficAggregator.aggregate(nettopCSV: output.stdout, physicalTotalBytes: nil)
     }
 
     public func copyCSVToClipboard() async {
-        guard let store else { return }
-        if let csv = try? await store.exportDailyCSV(limitDays: 365) {
+        guard let store else {
+            statusBannerIsError = true
+            statusBannerMessage = t("SQLite 資料庫尚未初始化，無法匯出 CSV。", "SQLite database unavailable; cannot export CSV.")
+            return
+        }
+        do {
+            let csv = try await store.exportDailyCSV(limitDays: 365)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(csv, forType: .string)
             statusBannerIsError = false
             statusBannerMessage = t("已複製近 365 日流量 CSV 至剪貼簿。", "Copied 365-day traffic CSV to clipboard.")
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "匯出 CSV 失敗：\(error.localizedDescription)",
+                "Failed to export CSV: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -698,42 +754,65 @@ public final class NetGuardViewModel {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let todayKey = formatter.string(from: Date())
-        for (scopeKey, totals) in scopeLedgers where (totals.rx > 0 || totals.tx > 0) {
-            let row = DailyTrafficRow(
-                dateKey: todayKey,
-                scope: scopeKey,
-                rxBytes: totals.rx,
-                txBytes: totals.tx
+        do {
+            for (scopeKey, totals) in scopeLedgers where (totals.rx > 0 || totals.tx > 0) {
+                let row = DailyTrafficRow(
+                    dateKey: todayKey,
+                    scope: scopeKey,
+                    rxBytes: totals.rx,
+                    txBytes: totals.tx
+                )
+                try await store.upsertDailyMonotonic(row)
+            }
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "寫入 SQLite 今日流量失敗：\(error.localizedDescription)",
+                "Failed to persist today's SQLite traffic: \(error.localizedDescription)"
             )
-            try? await store.upsertDailyMonotonic(row)
         }
         await reloadSQLiteHistory()
     }
 
     private func persistRolledOverLedgers(dateKey: String, ledgers: [String: (rx: UInt64, tx: UInt64)]) async {
         guard let store else { return }
-        for (scopeKey, totals) in ledgers where (totals.rx > 0 || totals.tx > 0) {
-            let row = DailyTrafficRow(
-                dateKey: dateKey,
-                scope: scopeKey,
-                rxBytes: totals.rx,
-                txBytes: totals.tx
+        do {
+            for (scopeKey, totals) in ledgers where (totals.rx > 0 || totals.tx > 0) {
+                let row = DailyTrafficRow(
+                    dateKey: dateKey,
+                    scope: scopeKey,
+                    rxBytes: totals.rx,
+                    txBytes: totals.tx
+                )
+                try await store.upsertDailyMonotonic(row)
+            }
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "寫入跨日流量結算失敗：\(error.localizedDescription)",
+                "Failed to persist rolled-over daily traffic: \(error.localizedDescription)"
             )
-            try? await store.upsertDailyMonotonic(row)
         }
         await reloadSQLiteHistory()
     }
 
     private func reloadSQLiteHistory() async {
         guard let store else { return }
-        if let rows = try? await store.fetchRecentDays(limitDays: 14) {
+        do {
+            let rows = try await store.fetchRecentDays(limitDays: 14)
             dailyHistoryRows = rows.reversed()
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "讀取 SQLite 歷史趨勢失敗：\(error.localizedDescription)",
+                "Failed to load SQLite history: \(error.localizedDescription)"
+            )
         }
     }
 
     public var menuBarTitle: String {
         if let dlRem = reconciledQuota?.download.conservativeRemainingBytes {
-            let prefix = (reconciledQuota?.localFreshness == .stale) ? "~" : ""
+            let prefix = (reconciledQuota?.download.isLowerBoundEstimate == true) ? "~" : ""
             return String(format: "%@%.2fG", prefix, Double(dlRem) / 1_000_000_000.0)
         }
         return Self.formatBytes(activeScopeRxBytes &+ activeScopeTxBytes)

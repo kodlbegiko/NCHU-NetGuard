@@ -493,7 +493,7 @@ struct MainDashboardView: View {
                     .tint(tintForAlert(dimension.alertLevel, fallback: accent))
 
                 if let rem = dimension.conservativeRemainingBytes {
-                    let prefix = (viewModel.reconciledQuota?.localFreshness == .stale) ? "≤ " : ""
+                    let prefix = dimension.isLowerBoundEstimate ? "≤ " : ""
                     Text("\(viewModel.t("剩餘", "Remaining")) \(prefix)\(NetGuardViewModel.formatBytes(rem))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -572,6 +572,23 @@ struct MainDashboardView: View {
                         Text("\(distinctDays) \(viewModel.t("天", "days"))")
                             .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(totalIndigo)
+                    }
+                }
+            }
+
+            if viewModel.unclassifiedTotalBytes > 0 {
+                GlassCard {
+                    HStack(spacing: 10) {
+                        IconBubble(systemName: "questionmark.circle", tint: warnAmber)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(viewModel.t("未分類 / 次網卡流量（未計入目前配額分類）", "Unclassified / Secondary NIC Traffic (Excluded from Active Quota)"))
+                                .font(.caption.weight(.semibold))
+                            Text(viewModel.t("包含首次網路探測完成前或非主要實體網卡產生的流量，已獨立記錄於 unclassified 分類。", "Includes traffic before initial probe completes or from secondary physical NICs, isolated in the unclassified bucket."))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        StatusPill(text: NetGuardViewModel.formatBytes(viewModel.unclassifiedTotalBytes), tint: warnAmber)
                     }
                 }
             }

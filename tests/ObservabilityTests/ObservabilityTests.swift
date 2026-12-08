@@ -105,8 +105,36 @@ final class ObservabilityTests: XCTestCase {
         let missingIP = NCHUHTMLParser.parseBlocklist(html: headerPlusOtherRowHTML, targetIP: nil, observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertEqual(missingIP.freshness, .unknown)
 
+        // R1: Single-line / omitted-</tr> HTML must NOT attribute another IP's red font to self
+        let singleLineHTML = #"<html><body>Your IP: 140.120.1.1 | 140.120.1.99 <font color="red">P2P 違規</font></body></html>"#
+        let singleLineSelf = NCHUHTMLParser.parseBlocklist(html: singleLineHTML, targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertFalse(singleLineSelf.isBlocked)
+        XCTAssertEqual(singleLineSelf.freshness, .fresh)
+
+        let singleLineOther = NCHUHTMLParser.parseBlocklist(html: singleLineHTML, targetIP: "140.120.1.99", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertTrue(singleLineOther.isBlocked)
+        XCTAssertEqual(singleLineOther.reason, "P2P 違規")
+
         let emptyResp = NCHUHTMLParser.parseBlocklist(html: "   ", targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertEqual(emptyResp.freshness, .unknown)
+    }
+
+    func testSQLiteAuditEventPersistenceRoundTrip() async throws {
+        let store = try SQLiteTrafficStore(path: ":memory:")
+        let t1 = Date(timeIntervalSince1970: 1_796_716_800)
+        let t2 = Date(timeIntervalSince1970: 1_796_716_860)
+        try await store.appendAuditEvent(
+            EventRecord(id: "evt-1", timestamp: t1, category: .security, reason: "First check", outcome: .succeeded)
+        )
+        try await store.appendAuditEvent(
+            EventRecord(id: "evt-2", timestamp: t2, category: .recovery, reason: "Rollback verified", outcome: .rolledBack)
+        )
+        let fetched = try await store.fetchRecentAuditEvents(limit: 10)
+        XCTAssertEqual(fetched.count, 2)
+        XCTAssertEqual(fetched[0].id, "evt-2")
+        XCTAssertEqual(fetched[0].outcome, .rolledBack)
+        XCTAssertEqual(fetched[1].id, "evt-1")
+        XCTAssertEqual(fetched[1].category, .security)
     }
 
     func testFetchRecentDaysLimitsByDistinctDatesNotRowCount() async throws {
@@ -161,6 +189,11 @@ final class ObservabilityTests: XCTestCase {
         XCTAssertEqual(summary.topApps.first?.totalBytes, 1_150_000)
         XCTAssertEqual(summary.attributedTotalBytes, 1_400_000)
         XCTAssertEqual(summary.unattributedBytes, 600_000)
+
+        // R3: When physicalTotalBytes is nil (lifetime nettop -L 1), unattributedBytes must be nil
+        let lifetimeSummary = AppTrafficAggregator.aggregate(nettopCSV: csv, physicalTotalBytes: nil)
+        XCTAssertEqual(lifetimeSummary.attributedTotalBytes, 1_400_000)
+        XCTAssertNil(lifetimeSummary.unattributedBytes)
     }
 
     func testDiagnosticsEngineFlagsIssuesAndRedactsSensitiveData() {

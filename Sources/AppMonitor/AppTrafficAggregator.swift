@@ -19,16 +19,15 @@ public struct AppTrafficAttribution: Codable, Sendable, Equatable {
 public struct AppTrafficSummary: Codable, Sendable, Equatable {
     public let topApps: [AppTrafficAttribution]
     public let attributedTotalBytes: UInt64
-    /// Bytes observed on physical interfaces that could not be attributed to a known process.
-    public let unattributedBytes: UInt64
+    /// Populated only when caller supplies an interval-matched physical total; `nil` for process-lifetime `nettop -L 1` (R3).
+    public let unattributedBytes: UInt64?
 }
 
-/// Parses `nettop -P -L 1 -J bytes_in,bytes_out` output with helper grouping
-/// and an explicit `unattributedBytes` bucket (ROADMAP R4.5).
+/// Parses `nettop -P -L 1 -J bytes_in,bytes_out` output with helper grouping.
 public enum AppTrafficAggregator {
     public static func aggregate(
         nettopCSV: String,
-        physicalTotalBytes: UInt64,
+        physicalTotalBytes: UInt64? = nil,
         minThresholdBytes: UInt64 = 51_200,
         limit: Int = 10
     ) -> AppTrafficSummary {
@@ -61,7 +60,9 @@ public enum AppTrafficAggregator {
             .sorted { $0.totalBytes > $1.totalBytes }
 
         let attributedTotal = filtered.reduce(UInt64(0)) { $0 &+ $1.totalBytes }
-        let unattributed = physicalTotalBytes > attributedTotal ? (physicalTotalBytes - attributedTotal) : 0
+        let unattributed: UInt64? = physicalTotalBytes.map { phys in
+            phys > attributedTotal ? (phys - attributedTotal) : 0
+        }
 
         return AppTrafficSummary(
             topApps: Array(filtered.prefix(limit)),

@@ -149,6 +149,27 @@ final class TrafficEngineTests: XCTestCase {
         )
         XCTAssertEqual(unknownStatus.overallAlertLevel, .unknown)
         XCTAssertEqual(unknownStatus.download.alertLevel, .unknown)
+
+        // R4: Stale local with no fresh provider flags isLowerBoundEstimate == true; fresh provider clears it
+        let staleLocal = QuotaReconciler.reconcile(
+            profile: profile,
+            localRxBytes: 2 * gb,
+            localTxBytes: 1 * gb,
+            localFreshness: .stale,
+            provider: nil
+        )
+        XCTAssertTrue(staleLocal.download.isLowerBoundEstimate)
+        XCTAssertTrue(staleLocal.upload.isLowerBoundEstimate)
+
+        let staleLocalFreshProvider = QuotaReconciler.reconcile(
+            profile: profile,
+            localRxBytes: 2 * gb,
+            localTxBytes: 1 * gb,
+            localFreshness: .stale,
+            provider: ProviderUsageObservation(rxBytes: 3 * gb, txBytes: 2 * gb, observedAt: Date(), freshness: .fresh)
+        )
+        XCTAssertFalse(staleLocalFreshProvider.download.isLowerBoundEstimate)
+        XCTAssertFalse(staleLocalFreshProvider.upload.isLowerBoundEstimate)
     }
 
     func testSystemInterfaceReaderSmokeOnMacOS() {

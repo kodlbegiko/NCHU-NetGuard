@@ -32,6 +32,8 @@ public struct DimensionQuotaStatus: Codable, Sendable, Equatable {
     public let conservativeRemainingBytes: UInt64?
     public let usageRatio: Double?
     public let alertLevel: QuotaAlertLevel
+    /// True when local counters are `.stale` (e.g., sleep gap) and no fresh provider supersedes them (R4).
+    public let isLowerBoundEstimate: Bool
 }
 
 /// Side-by-side reconciliation of local counter estimates and campus provider observations.
@@ -101,7 +103,8 @@ public enum QuotaReconciler {
                 providerUsedBytes: provider,
                 conservativeRemainingBytes: nil,
                 usageRatio: nil,
-                alertLevel: .normal
+                alertLevel: .normal,
+                isLowerBoundEstimate: localFreshness == .stale && provider == nil
             )
         }
 
@@ -112,13 +115,15 @@ public enum QuotaReconciler {
                 providerUsedBytes: nil,
                 conservativeRemainingBytes: nil,
                 usageRatio: nil,
-                alertLevel: .unknown
+                alertLevel: .unknown,
+                isLowerBoundEstimate: false
             )
         }
 
         let conservativeUsed = max(local, provider ?? 0)
         let remaining = conservativeUsed >= limit ? 0 : (limit - conservativeUsed)
         let ratio = Double(conservativeUsed) / Double(limit)
+        let isLowerBound = (localFreshness == .stale) && (provider == nil || local >= (provider ?? 0))
 
         let level: QuotaAlertLevel
         if ratio >= 0.95 {
@@ -137,7 +142,8 @@ public enum QuotaReconciler {
             providerUsedBytes: provider,
             conservativeRemainingBytes: remaining,
             usageRatio: ratio,
-            alertLevel: level
+            alertLevel: level,
+            isLowerBoundEstimate: isLowerBound
         )
     }
 

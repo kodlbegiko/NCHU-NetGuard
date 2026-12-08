@@ -144,18 +144,26 @@ public enum NCHUHTMLParser {
             }
         }
 
-        // 2. Line-level correlation fallback when page has no <tr> table markup.
-        let ipRegex = try? NSRegularExpression(pattern: #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#)
-        let nsHTML = html as NSString
-        let pageContainsIPs = (ipRegex?.firstMatch(in: html, range: NSRange(location: 0, length: nsHTML.length)) != nil)
-        if pageContainsIPs {
-            for line in html.components(separatedBy: .newlines) {
-                if line.range(of: exactIPPattern, options: .regularExpression) != nil,
-                   let reason = extractRedText(in: line) {
-                    return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+        // 2. Single-line / omitted-</tr> fallback: slice between consecutive IPv4 occurrences
+        // so a single-line HTML page with "Your IP: X ... Y <font color=red>reason</font>" never misattributes Y's block to X (R1).
+        if let ipRegex = try? NSRegularExpression(pattern: #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#) {
+            let nsHTML = html as NSString
+            let ipMatches = ipRegex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+            if !ipMatches.isEmpty {
+                for (idx, match) in ipMatches.enumerated() {
+                    let ipFound = nsHTML.substring(with: match.range)
+                    guard ipFound == targetIP else { continue }
+                    let startLoc = match.range.location
+                    let nextIPLoc = (idx + 1 < ipMatches.count) ? ipMatches[idx + 1].range.location : nsHTML.length
+                    let windowLen = min(nextIPLoc - startLoc, 300)
+                    guard windowLen > 0 else { continue }
+                    let segment = nsHTML.substring(with: NSRange(location: startLoc, length: windowLen))
+                    if let reason = extractRedText(in: segment) {
+                        return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+                    }
                 }
+                return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: observedAt, freshness: .fresh)
             }
-            return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: observedAt, freshness: .fresh)
         }
 
         // 3. Personalized page without any IP literals: check red text directly.

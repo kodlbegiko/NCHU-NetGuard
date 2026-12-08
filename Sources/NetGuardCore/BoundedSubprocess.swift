@@ -48,7 +48,12 @@ public enum BoundedSubprocess {
             func setTrue() { lock.lock(); value = true; lock.unlock() }
             func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
         }
-        final class DataBox: @unchecked Sendable { var data = Data() }
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Data()
+            func set(_ d: Data) { lock.lock(); value = d; lock.unlock() }
+            func get() -> Data { lock.lock(); defer { lock.unlock() }; return value }
+        }
 
         let timedOut = FlagBox()
         let watchdog = DispatchWorkItem {
@@ -69,12 +74,12 @@ public enum BoundedSubprocess {
 
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
             group.leave()
         }
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
             group.leave()
         }
 
@@ -90,8 +95,8 @@ public enum BoundedSubprocess {
             )
         }
 
-        let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
-        let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
+        let stdout = String(data: outBox.get(), encoding: .utf8) ?? ""
+        let stderr = String(data: errBox.get(), encoding: .utf8) ?? ""
         return Output(stdout: stdout, stderr: stderr, exitCode: process.terminationStatus)
     }
 }
