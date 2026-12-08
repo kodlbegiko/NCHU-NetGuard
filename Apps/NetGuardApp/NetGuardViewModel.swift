@@ -264,6 +264,15 @@ public final class NetGuardViewModel {
 
         let hasVPN = summaries.contains(where: { $0.kind == .vpnTunnel && ($0.rxBytes > 0 || $0.txBytes > 0) })
         let primaryIface = primaryInterfaceName != "—" ? primaryInterfaceName : summaries.first(where: { $0.kind.isCountedInPhysicalTotal })?.interfaceName
+        let inferredReachability: ReachabilityState = {
+            if let score = linkQualityScore {
+                if score.reachability == .offline && localIPv4 != "—" && defaultGateway != "—" {
+                    return .degraded
+                }
+                return score.reachability
+            }
+            return (primaryIface != nil) ? .reachable : .offline
+        }()
         let netSnap = NetworkSnapshot(
             capturedAt: now,
             primaryInterface: primaryIface,
@@ -271,7 +280,7 @@ public final class NetGuardViewModel {
             defaultGatewayIPv4: defaultGateway == "—" ? nil : defaultGateway,
             dnsServers: dnsServers.isEmpty ? ["system"] : dnsServers,
             hasActiveVPN: hasVPN,
-            reachability: linkQualityScore?.reachability ?? (primaryIface == nil ? .offline : .reachable)
+            reachability: inferredReachability
         )
         diagnosticsReport = DiagnosticsEngine.evaluate(
             network: netSnap,
@@ -343,33 +352,41 @@ public final class NetGuardViewModel {
                 }
             }
 
-            // 4. Bounded Ping probe (3 packets to 1.1.1.1) -> avg ms, jitter (stddev), loss %
-            let pingOut = run("/sbin/ping", ["-c", "3", "-i", "0.2", "-W", "1000", "1.1.1.1"])
-            var avgMs: Double?
-            var jitterMs: Double?
-            var lossPct: Double?
-            for line in pingOut.components(separatedBy: .newlines) {
-                if line.contains("packet loss") {
-                    if let range = line.range(of: #"(\d+(?:\.\d+)?)% packet loss"#, options: .regularExpression) {
-                        let matched = String(line[range]).replacingOccurrences(of: "% packet loss", with: "")
-                        lossPct = Double(matched)
-                    }
-                } else if line.contains("round-trip") || line.contains("rtt") {
-                    let parts = line.components(separatedBy: "=")
-                    if parts.count >= 2 {
-                        let metrics = parts[1]
-                            .trimmingCharacters(in: .whitespaces)
-                            .components(separatedBy: " ").first?
-                            .components(separatedBy: "/") ?? []
-                        if metrics.count >= 4 {
-                            avgMs = Double(metrics[1])
-                            jitterMs = Double(metrics[3])
+            // 4. Bounded Ping probe (try 1.1.1.1 first, fallback to campus DNS 140.120.1.2)
+            func probePing(target: String) -> (avg: Double?, jitter: Double?, loss: Double?) {
+                let pingOut = run("/sbin/ping", ["-c", "3", "-i", "0.2", "-W", "1000", target])
+                var avgMs: Double?
+                var jitterMs: Double?
+                var lossPct: Double?
+                for line in pingOut.components(separatedBy: .newlines) {
+                    if line.contains("packet loss") {
+                        if let range = line.range(of: #"(\d+(?:\.\d+)?)% packet loss"#, options: .regularExpression) {
+                            let matched = String(line[range]).replacingOccurrences(of: "% packet loss", with: "")
+                            lossPct = Double(matched)
+                        }
+                    } else if line.contains("round-trip") || line.contains("rtt") {
+                        let parts = line.components(separatedBy: "=")
+                        if parts.count >= 2 {
+                            let metrics = parts[1]
+                                .trimmingCharacters(in: .whitespaces)
+                                .components(separatedBy: " ").first?
+                                .components(separatedBy: "/") ?? []
+                            if metrics.count >= 4 {
+                                avgMs = Double(metrics[1])
+                                jitterMs = Double(metrics[3])
+                            }
                         }
                     }
                 }
+                return (avgMs, jitterMs, lossPct)
             }
 
-            return (iface, ip, gw, dnsList, avgMs, jitterMs, lossPct)
+            var pingRes = probePing(target: "1.1.1.1")
+            if pingRes.avg == nil {
+                pingRes = probePing(target: "140.120.1.2")
+            }
+
+            return (iface, ip, gw, dnsList, pingRes.avg, pingRes.jitter, pingRes.loss)
         }.value
 
         primaryInterfaceName = info.iface
