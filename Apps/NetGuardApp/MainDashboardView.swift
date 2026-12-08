@@ -244,8 +244,8 @@ struct MainDashboardView: View {
                             Text(viewModel.selectedProfileChoice.title(for: viewModel.language))
                                 .font(.title3.weight(.bold))
                             StatusPill(
-                                text: viewModel.dryRunOnly ? viewModel.t("Dry-Run 觀察模式", "Dry-Run Observe") : viewModel.t("自動防護啟用", "Guard Active"),
-                                tint: viewModel.dryRunOnly ? downloadBlue : safeEmerald
+                                text: viewModel.t("僅觀察模式 (Observe-Only)", "Observe-Only Mode"),
+                                tint: downloadBlue
                             )
                             if viewModel.hasPendingRecoverySnapshot {
                                 StatusPill(text: viewModel.t("Safe Mode 建議", "Safe Mode Advised"), tint: dangerRed)
@@ -468,6 +468,8 @@ struct MainDashboardView: View {
                     Spacer()
                     if let ratio = dimension.usageRatio {
                         StatusPill(text: String(format: "%.1f%%", ratio * 100), tint: tintForAlert(dimension.alertLevel, fallback: accent))
+                    } else if viewModel.selectedProfileChoice == .unclassified {
+                        StatusPill(text: viewModel.t("未確認", "Unknown"), tint: warnAmber)
                     } else {
                         StatusPill(text: viewModel.t("無上限", "Unmetered"), tint: safeEmerald)
                     }
@@ -551,7 +553,8 @@ struct MainDashboardView: View {
                 GlassCard {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(viewModel.t("已保存天數 (SQLite)", "Days Recorded (SQLite)")).font(.caption).foregroundStyle(.secondary)
-                        Text("\(viewModel.dailyHistoryRows.count) \(viewModel.t("天", "days"))")
+                        let distinctDays = Set(viewModel.dailyHistoryRows.map(\.dateKey)).count
+                        Text("\(distinctDays) \(viewModel.t("天", "days"))")
                             .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(totalIndigo)
                     }
@@ -573,12 +576,16 @@ struct MainDashboardView: View {
                         .buttonStyle(.bordered)
                     }
 
-                    if viewModel.dailyHistoryRows.isEmpty {
+                    let aggregatedByDay: [(dateKey: String, totalBytes: UInt64)] = Dictionary(grouping: viewModel.dailyHistoryRows, by: \.dateKey)
+                        .map { (dateKey: $0.key, totalBytes: $0.value.reduce(UInt64(0)) { $0 &+ $1.totalBytes }) }
+                        .sorted { $0.dateKey < $1.dateKey }
+
+                    if aggregatedByDay.isEmpty {
                         Text(viewModel.t("目前 SQLite 尚無歷史紀錄，持續運行後將自動累計。", "No SQLite history rows yet."))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 24)
                     } else {
-                        Chart(viewModel.dailyHistoryRows, id: \.dateKey) { row in
+                        Chart(aggregatedByDay, id: \.dateKey) { row in
                             BarMark(
                                 x: .value("日期", String(row.dateKey.suffix(5))),
                                 y: .value("MiB", Double(row.totalBytes) / 1_048_576.0)
@@ -737,25 +744,29 @@ struct MainDashboardView: View {
 
             GlassCard {
                 HStack(spacing: 12) {
-                    IconBubble(systemName: "shield.checkered", tint: viewModel.dryRunOnly ? downloadBlue : warnAmber)
+                    IconBubble(systemName: "shield.checkered", tint: downloadBlue)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(viewModel.t("Dry-Run 安全觀察模式", "Dry-Run Observe Mode"))
-                            .font(.subheadline.weight(.semibold))
-                        Text(viewModel.t("開啟時僅記錄決策與提醒，絕不修改 macOS 路由或網路服務順序。", "Observes and logs decisions only; never modifies macOS routes or service order."))
+                        HStack(spacing: 6) {
+                            Text(viewModel.t("僅觀察模式（Observe-Only）", "Observe-Only Mode"))
+                                .font(.subheadline.weight(.semibold))
+                            StatusPill(text: viewModel.t("目前強制啟用", "Enforced"), tint: downloadBlue)
+                        }
+                        Text(viewModel.t("目前版本僅進行量測、預測與診斷，尚未啟用自動路由修改或進程控制。", "This build performs observation, forecasting, and diagnostics only; automatic mutations are not wired yet."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Toggle("", isOn: $viewModel.dryRunOnly)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
                 }
             }
 
             GlassCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text(viewModel.t("進階防護開關（預設關閉，需明確授權）", "Advanced Guards (Default Off, Opt-In Required)"))
-                        .font(.subheadline.weight(.semibold))
+                    HStack {
+                        Text(viewModel.t("進階防護開關（R5.0 整合中，目前停用）", "Advanced Guards (Planned for R5.0, Disabled)"))
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        StatusPill(text: viewModel.t("尚未接線", "Not Wired"), tint: warnAmber)
+                    }
                     Divider().overlay(Color.white.opacity(0.08))
                     automationToggleRow(
                         icon: "wifi",
@@ -786,6 +797,8 @@ struct MainDashboardView: View {
                         isOn: $viewModel.p2pAutoTerminateEnabled
                     )
                 }
+                .disabled(true)
+                .opacity(0.65)
             }
         }
     }
@@ -801,6 +814,7 @@ struct MainDashboardView: View {
             Toggle("", isOn: isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
+                .accessibilityLabel(title)
         }
     }
 

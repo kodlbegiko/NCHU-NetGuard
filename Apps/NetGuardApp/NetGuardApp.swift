@@ -15,6 +15,6 @@ struct NetGuardApp: App {
         Window("NCHU-NetGuard", id: "dashboard") {
             MainDashboardView(viewModel: viewModel)
         }
-        .defaultSize(width: 780, height: 520)
+        .defaultSize(width: 860, height: 600)
     }
 }

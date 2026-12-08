@@ -47,6 +47,7 @@ public actor TransactionalRecoveryCoordinator {
 
     public private(set) var isInSafeMode: Bool = false
     public private(set) var eventLog: [EventRecord] = []
+    private var isTransactionInFlight: Bool = false
 
     public init(
         adapter: any NetworkMutationAdapter,
@@ -61,6 +62,7 @@ public actor TransactionalRecoveryCoordinator {
     /// Checks whether a previous process crashed mid-transaction. If so, enters Safe Mode
     /// and returns the pending snapshot so the caller or user can trigger `recoverFromPendingSnapshot()`.
     public func checkForCrashRecovery() async throws -> RecoverySnapshot? {
+        guard !isTransactionInFlight else { return nil }
         if let pending = try await snapshotStore.loadPending() {
             isInSafeMode = true
             let evt = EventRecord(
@@ -135,6 +137,22 @@ public actor TransactionalRecoveryCoordinator {
 
     public func execute(_ request: MutationRequest) async -> TransactionResult {
         let now = nowProvider()
+
+        // Guard against actor reentrancy across suspension points (P0-7)
+        if isTransactionInFlight {
+            let evt = EventRecord(
+                id: UUID().uuidString,
+                timestamp: now,
+                category: .recovery,
+                reason: "Deferred action \(request.action.kind.rawValue): another transaction is in flight",
+                outcome: .deferred,
+                metadata: ["transactionID": request.transactionID]
+            )
+            eventLog.append(evt)
+            return TransactionResult(outcome: .deferred, snapshot: nil, event: evt, enteredSafeMode: isInSafeMode)
+        }
+        isTransactionInFlight = true
+        defer { isTransactionInFlight = false }
 
         if isInSafeMode {
             let evt = EventRecord(

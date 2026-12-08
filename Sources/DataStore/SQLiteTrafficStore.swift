@@ -197,11 +197,27 @@ public actor SQLiteTrafficStore {
     }
 
     public func fetchRecentDays(limitDays: Int, scope: String? = nil) throws -> [DailyTrafficRow] {
+        // Limit by DISTINCT date_key so multi-scope days do not truncate the day window (P1-10)
         let sql: String
         if scope != nil {
-            sql = "SELECT date_key, scope, rx_bytes, tx_bytes FROM traffic_daily WHERE scope = ?1 ORDER BY date_key DESC LIMIT ?2;"
+            sql = """
+                SELECT date_key, scope, rx_bytes, tx_bytes
+                FROM traffic_daily
+                WHERE scope = ?1
+                  AND date_key IN (
+                      SELECT DISTINCT date_key FROM traffic_daily WHERE scope = ?1 ORDER BY date_key DESC LIMIT ?2
+                  )
+                ORDER BY date_key DESC, scope ASC;
+            """
         } else {
-            sql = "SELECT date_key, scope, rx_bytes, tx_bytes FROM traffic_daily ORDER BY date_key DESC LIMIT ?1;"
+            sql = """
+                SELECT date_key, scope, rx_bytes, tx_bytes
+                FROM traffic_daily
+                WHERE date_key IN (
+                    SELECT DISTINCT date_key FROM traffic_daily ORDER BY date_key DESC LIMIT ?1
+                )
+                ORDER BY date_key DESC, scope ASC;
+            """
         }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }

@@ -94,6 +94,7 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
 public final class NetGuardViewModel {
     private let tracker = InterfaceCounterTracker()
     private let campusProvider = NCHUCampusProvider()
+    private let speedTestSession = URLSession(configuration: .ephemeral)
     private var store: SQLiteTrafficStore?
     private var timerTask: Task<Void, Never>?
     private var throughputHistory: [ThroughputSample] = []
@@ -323,7 +324,7 @@ public final class NetGuardViewModel {
             primaryInterface: primaryIface,
             interfaces: [],
             defaultGatewayIPv4: defaultGateway == "—" ? nil : defaultGateway,
-            dnsServers: dnsServers.isEmpty ? ["system"] : dnsServers,
+            dnsServers: dnsServers,
             hasActiveVPN: hasVPN,
             reachability: inferredReachability
         )
@@ -345,7 +346,17 @@ public final class NetGuardViewModel {
         await probeNetworkQualityAndIdentity()
         await reloadSQLiteHistory()
         await sampleAppTraffic()
+        await refreshCampusProviders()
+    }
+
+    /// Queries both NCHU Top 1000 (wired into `providerObservation` for P0-2) and IP Blocklist (P0-3).
+    public func refreshCampusProviders() async {
+        if localIPv4.hasPrefix("140.120.") {
+            let result = await campusProvider.fetchTop1000(targetIP: localIPv4)
+            providerObservation = result.observation
+        }
         await refreshCampusBlocklist()
+        refreshNow()
     }
 
     private func ledgerKey(forInterface iface: String) -> String {
@@ -367,8 +378,9 @@ public final class NetGuardViewModel {
         if let rows = try? await store.fetchRowsForDate(todayKey) {
             for row in rows {
                 var cur = scopeLedgers[row.scope] ?? (0, 0)
-                cur.rx = max(cur.rx, row.rxBytes)
-                cur.tx = max(cur.tx, row.txBytes)
+                // Add persisted bytes to any delta accrued during startup before SQLite load completed (P1-8)
+                cur.rx &+= row.rxBytes
+                cur.tx &+= row.txBytes
                 scopeLedgers[row.scope] = cur
             }
             refreshNow()
@@ -387,8 +399,10 @@ public final class NetGuardViewModel {
                 p.standardError = pipe
                 do {
                     try p.run()
+                    // Read BEFORE waitUntilExit to avoid 64 KiB pipe buffer deadlock (P1-12)
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
                     p.waitUntilExit()
-                    return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    return String(data: data, encoding: .utf8) ?? ""
                 } catch {
                     return ""
                 }
@@ -516,7 +530,7 @@ public final class NetGuardViewModel {
 
         let start = CFAbsoluteTimeGetCurrent()
         do {
-            let (data, response) = try await URLSession(configuration: .ephemeral).data(for: req)
+            let (data, response) = try await speedTestSession.data(for: req)
             let elapsed = max(CFAbsoluteTimeGetCurrent() - start, 0.001)
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty {
                 let mbps = (Double(data.count) * 8.0) / (elapsed * 1_000_000.0)
@@ -548,14 +562,15 @@ public final class NetGuardViewModel {
     }
 
     public func refreshCampusBlocklist() async {
-        let status = await campusProvider.fetchBlocklist()
+        let ipArg = localIPv4 == "—" ? nil : localIPv4
+        let status = await campusProvider.fetchBlocklist(targetIP: ipArg)
         blockStatus = status
         eventLog.insert(
             EventRecord(
                 id: UUID().uuidString,
                 timestamp: Date(),
                 category: .security,
-                reason: "計中鎖卡名單檢查：\(status.freshness.rawValue)\(status.isBlocked ? " (遭封鎖)" : "")",
+                reason: "Campus blocklist check: \(status.freshness.rawValue)\(status.isBlocked ? " (BLOCKED)" : "")",
                 outcome: status.freshness == .fresh ? .succeeded : .unknown
             ),
             at: 0
@@ -573,9 +588,11 @@ public final class NetGuardViewModel {
             proc.standardError = Pipe()
             do {
                 try proc.run()
+                // Read BEFORE waitUntilExit to avoid 64 KiB pipe buffer deadlock on large nettop output (P1-12)
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
                 guard proc.terminationStatus == 0 else { return "" }
-                return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                return String(data: data, encoding: .utf8) ?? ""
             } catch {
                 return ""
             }

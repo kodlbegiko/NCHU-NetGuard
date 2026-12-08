@@ -64,19 +64,47 @@ final class ObservabilityTests: XCTestCase {
         </table>
         """
 
-        // Must match exact IP 140.120.1.1 (rank 13), NOT substring of 140.120.1.10 (rank 12)
-        let exact = NCHUHTMLParser.parseTop1000(html: sampleTop100HTML, targetIP: "140.120.1.1")
-        XCTAssertEqual(exact?.rank, 13)
-        XCTAssertEqual(exact?.rxBytes, 1_073_741_824)
+        // Must match exact IP 140.120.1.1 (rank 13) with decimal 10^9 GB (P0-4)
+        let parsed = NCHUHTMLParser.parseTop1000WithStatus(html: sampleTop100HTML, targetIP: "140.120.1.1")
+        XCTAssertEqual(parsed.parsedRowCount, 2)
+        XCTAssertEqual(parsed.matchedEntry?.rank, 13)
+        XCTAssertEqual(parsed.matchedEntry?.rxBytes, 1_000_000_000)
 
-        let blockHTML = "<html><body><font color=red>P2P 違規鎖卡 6 小時</font></body></html>"
-        let blocked = NCHUHTMLParser.parseBlocklist(html: blockHTML, observedAt: Date(timeIntervalSince1970: 1_796_716_800))
-        XCTAssertTrue(blocked.isBlocked)
-        XCTAssertEqual(blocked.reason, "P2P 違規鎖卡 6 小時")
-        XCTAssertEqual(blocked.freshness, .fresh)
+        // P0-5: Malformed / layout-changed HTML reports 0 parsed rows (never treated as safe)
+        let broken = NCHUHTMLParser.parseTop1000WithStatus(html: "<html><body>maintenance</body></html>", targetIP: "140.120.1.1")
+        XCTAssertEqual(broken.parsedRowCount, 0)
+        XCTAssertNil(broken.matchedEntry)
 
-        let emptyResp = NCHUHTMLParser.parseBlocklist(html: "   ", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        // P1-13: Overflow byte string clamps safely without trapping
+        XCTAssertEqual(NCHUHTMLParser.parseByteUnit("1e30 GB"), UInt64.max)
+
+        // P0-3: Public blocklist with another host's IP must NOT flag our IP
+        let publicListHTML = "<html><body>140.120.1.99 <font color=red>P2P 違規鎖卡 6 小時</font></body></html>"
+        let notSelf = NCHUHTMLParser.parseBlocklist(html: publicListHTML, targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertFalse(notSelf.isBlocked)
+        XCTAssertEqual(notSelf.freshness, .fresh)
+
+        let matchedSelf = NCHUHTMLParser.parseBlocklist(html: publicListHTML, targetIP: "140.120.1.99", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertTrue(matchedSelf.isBlocked)
+        XCTAssertEqual(matchedSelf.reason, "P2P 違規鎖卡 6 小時")
+        XCTAssertEqual(matchedSelf.freshness, .fresh)
+
+        let emptyResp = NCHUHTMLParser.parseBlocklist(html: "   ", targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertEqual(emptyResp.freshness, .unknown)
+    }
+
+    func testFetchRecentDaysLimitsByDistinctDatesNotRowCount() async throws {
+        let store = try SQLiteTrafficStore(path: ":memory:")
+        // 2 distinct dates with 2 scopes each = 4 rows total
+        try await store.upsertDailyMonotonic(DailyTrafficRow(dateKey: "2026-12-07", scope: "dormWired", rxBytes: 100, txBytes: 50))
+        try await store.upsertDailyMonotonic(DailyTrafficRow(dateKey: "2026-12-07", scope: "campusWifi", rxBytes: 200, txBytes: 50))
+        try await store.upsertDailyMonotonic(DailyTrafficRow(dateKey: "2026-12-08", scope: "dormWired", rxBytes: 300, txBytes: 50))
+        try await store.upsertDailyMonotonic(DailyTrafficRow(dateKey: "2026-12-08", scope: "campusWifi", rxBytes: 400, txBytes: 50))
+
+        // Requesting 2 days must return all 4 rows across both distinct dates (not just 2 rows)
+        let rows = try await store.fetchRecentDays(limitDays: 2)
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertEqual(Set(rows.map(\.dateKey)), ["2026-12-07", "2026-12-08"])
     }
 
     func testNCHUCampusProviderRateLimitingAndCacheTTL() async {

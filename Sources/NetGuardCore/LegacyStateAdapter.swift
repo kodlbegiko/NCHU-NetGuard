@@ -50,6 +50,8 @@ public struct LegacyTrafficState: Codable, Sendable, Equatable {
     public func toSnapshots(capturedAt: Date, monotonicSeconds: Double) -> [TrafficSnapshot] {
         func clampUInt64(_ value: Double) -> UInt64 {
             guard value.isFinite, value > 0 else { return 0 }
+            let maxSafe = Double(UInt64.max)
+            if value >= maxSafe { return UInt64.max }
             return UInt64(value.rounded(.down))
         }
 

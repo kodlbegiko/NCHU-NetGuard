@@ -23,26 +23,35 @@ import traffic_monitor  # noqa: E402
 class TestStaticSafetyChecks(unittest.TestCase):
     """Ensure P0/P1 static hazards identified in R4.0 audit remain eliminated."""
 
-    def test_no_insecure_tls_bypass(self):
-        swift_src = SWIFT_MAIN.read_text(encoding="utf-8")
-        py_src = PY_CLI.read_text(encoding="utf-8")
+    def _all_swift_sources(self):
+        files = []
+        for root_name in ("src", "Sources", "Apps"):
+            root = REPO_ROOT / root_name
+            if root.exists():
+                files.extend(sorted(root.rglob("*.swift")))
+        return files
 
-        self.assertNotIn("InsecureCertDelegate", swift_src)
+    def test_no_insecure_tls_bypass(self):
+        py_src = PY_CLI.read_text(encoding="utf-8")
         self.assertNotIn("CERT_NONE", py_src)
         self.assertNotIn("check_hostname = False", py_src)
+        for sf in self._all_swift_sources():
+            text = sf.read_text(encoding="utf-8")
+            self.assertNotIn("InsecureCertDelegate", text, msg=f"Found in {sf}")
 
     def test_no_hardcoded_personal_paths_or_personal_ips(self):
-        swift_src = SWIFT_MAIN.read_text(encoding="utf-8")
         py_src = PY_CLI.read_text(encoding="utf-8")
-
-        self.assertNotRegex(swift_src, r"/Users/[A-Za-z0-9._-]+/")
         self.assertNotRegex(py_src, r"/Users/[A-Za-z0-9._-]+/")
         self.assertNotIn("140.120.251.121", py_src)
-        self.assertNotIn("140.120.251.126", swift_src)
+        for sf in self._all_swift_sources():
+            text = sf.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"/Users/[A-Za-z0-9._-]+/", msg=f"Found personal path in {sf}")
+            self.assertNotIn("140.120.251.126", text, msg=f"Found personal gateway in {sf}")
 
     def test_no_sigkill_process_termination(self):
-        swift_src = SWIFT_MAIN.read_text(encoding="utf-8")
-        self.assertNotRegex(swift_src, r"kill\([^)]*SIGKILL")
+        for sf in self._all_swift_sources():
+            text = sf.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"kill\([^)]*SIGKILL", msg=f"Found SIGKILL in {sf}")
 
     def test_destructive_automations_default_off(self):
         swift_src = SWIFT_MAIN.read_text(encoding="utf-8")

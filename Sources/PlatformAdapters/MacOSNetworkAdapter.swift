@@ -52,10 +52,13 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
     // MARK: - Deterministic Parsers (unit-testable without host mutation)
 
     public static func parseServiceList(_ output: String) -> [String] {
+        // Preserve disabled services (strip leading `*` marker) so rollback never drops them from service order (P0-6)
         output
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("An asterisk") && !$0.hasPrefix("*") }
+            .filter { !$0.isEmpty && !$0.hasPrefix("An asterisk") }
+            .map { $0.hasPrefix("*") ? String($0.dropFirst()).trimmingCharacters(in: .whitespaces) : $0 }
+            .filter { !$0.isEmpty }
     }
 
     public static func parseAdditionalRoutes(_ output: String) -> [String] {
@@ -82,7 +85,6 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             throw NetGuardError.commandFailed(
                 executable: networksetupPath,
@@ -91,8 +93,10 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
             )
         }
 
+        // Read pipes BEFORE waitUntilExit to avoid 64 KiB pipe buffer deadlock (P1-12)
         let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        process.waitUntilExit()
 
         guard process.terminationStatus == 0 else {
             throw NetGuardError.commandFailed(

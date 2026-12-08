@@ -127,6 +127,11 @@ final class NetGuardCoreTests: XCTestCase {
         let clamped = negative.toSnapshots(capturedAt: Date(timeIntervalSince1970: 0), monotonicSeconds: 0)
         XCTAssertEqual(clamped[0].rxBytes, 0)
         XCTAssertEqual(clamped[0].txBytes, 0)
+
+        let overflow = LegacyTrafficState(date: "2026-12-08", dormIn: 1e30, dormOut: .infinity)
+        let clampedOverflow = overflow.toSnapshots(capturedAt: Date(timeIntervalSince1970: 0), monotonicSeconds: 0)
+        XCTAssertEqual(clampedOverflow[0].rxBytes, UInt64.max)
+        XCTAssertEqual(clampedOverflow[0].txBytes, 0)
     }
 
     func testProtectedWorkflowDefaultsOffUntilOptIn() {

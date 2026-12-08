@@ -81,9 +81,7 @@ struct MenuBarContentView: View {
         let providerLabel = viewModel.reconciledQuota?.providerFreshness == .fresh
             ? viewModel.t("校方資料已同步", "Campus synced")
             : viewModel.t("校方資料未知（僅本機估計）", "Campus unknown (local estimate)")
-        let modeLabel = viewModel.dryRunOnly
-            ? viewModel.t("Dry-Run 觀察模式", "Dry-Run Observe")
-            : viewModel.t("自動防護啟用", "Guard Active")
+        let modeLabel = viewModel.t("僅觀察模式 (Observe-Only)", "Observe-Only Mode")
         return "\(modeLabel) • \(providerLabel)"
     }
 
