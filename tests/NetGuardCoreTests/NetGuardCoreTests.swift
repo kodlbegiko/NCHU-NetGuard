@@ -50,9 +50,9 @@ final class NetGuardCoreTests: XCTestCase {
 
         let quota = QuotaProfile.nchuDormWiredBaseline
         XCTAssertEqual(try decoder.decode(QuotaProfile.self, from: encoder.encode(quota)), quota)
-        XCTAssertEqual(quota.downloadLimitBytes, 7 * 1024 * 1024 * 1024)
-        XCTAssertEqual(quota.uploadLimitBytes, 4 * 1024 * 1024 * 1024)
-        XCTAssertEqual(quota.totalLimitBytes, 11 * 1024 * 1024 * 1024)
+        XCTAssertEqual(quota.downloadLimitBytes, 7_000_000_000)
+        XCTAssertEqual(quota.uploadLimitBytes, 4_000_000_000)
+        XCTAssertEqual(quota.totalLimitBytes, 11_000_000_000)
 
         let decision = PolicyDecision(
             id: "dec-001",

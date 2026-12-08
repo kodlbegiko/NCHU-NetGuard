@@ -103,6 +103,73 @@ public actor SQLiteTrafficStore {
         try Self.queryUserVersion(db: db)
     }
 
+    /// Monotonic upsert: never regresses an existing day's rx/tx down to 0 on app restart.
+    public func upsertDailyMonotonic(_ row: DailyTrafficRow, updatedAt: Date = Date()) throws {
+        let sql = """
+            INSERT INTO traffic_daily (date_key, scope, rx_bytes, tx_bytes, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(date_key, scope) DO UPDATE SET
+                rx_bytes = MAX(traffic_daily.rx_bytes, excluded.rx_bytes),
+                tx_bytes = MAX(traffic_daily.tx_bytes, excluded.tx_bytes),
+                updated_at = excluded.updated_at;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let iso = ISO8601DateFormatter().string(from: updatedAt)
+        sqlite3_bind_text(stmt, 1, row.dateKey, -1, transient)
+        sqlite3_bind_text(stmt, 2, row.scope, -1, transient)
+        sqlite3_bind_int64(stmt, 3, Int64(bitPattern: row.rxBytes))
+        sqlite3_bind_int64(stmt, 4, Int64(bitPattern: row.txBytes))
+        sqlite3_bind_text(stmt, 5, iso, -1, transient)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+    }
+
+    public func fetchDaily(dateKey: String, scope: String) throws -> DailyTrafficRow? {
+        let sql = "SELECT date_key, scope, rx_bytes, tx_bytes FROM traffic_daily WHERE date_key = ?1 AND scope = ?2 LIMIT 1;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, dateKey, -1, transient)
+        sqlite3_bind_text(stmt, 2, scope, -1, transient)
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            let dk = String(cString: sqlite3_column_text(stmt, 0))
+            let sc = String(cString: sqlite3_column_text(stmt, 1))
+            let rx = UInt64(bitPattern: sqlite3_column_int64(stmt, 2))
+            let tx = UInt64(bitPattern: sqlite3_column_int64(stmt, 3))
+            return DailyTrafficRow(dateKey: dk, scope: sc, rxBytes: rx, txBytes: tx)
+        }
+        return nil
+    }
+
+    public func fetchRowsForDate(_ dateKey: String) throws -> [DailyTrafficRow] {
+        let sql = "SELECT date_key, scope, rx_bytes, tx_bytes FROM traffic_daily WHERE date_key = ?1;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, dateKey, -1, transient)
+        var rows: [DailyTrafficRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let dk = String(cString: sqlite3_column_text(stmt, 0))
+            let sc = String(cString: sqlite3_column_text(stmt, 1))
+            let rx = UInt64(bitPattern: sqlite3_column_int64(stmt, 2))
+            let tx = UInt64(bitPattern: sqlite3_column_int64(stmt, 3))
+            rows.append(DailyTrafficRow(dateKey: dk, scope: sc, rxBytes: rx, txBytes: tx))
+        }
+        return rows
+    }
+
     public func upsertDaily(_ row: DailyTrafficRow, updatedAt: Date = Date()) throws {
         let sql = """
             INSERT INTO traffic_daily (date_key, scope, rx_bytes, tx_bytes, updated_at)

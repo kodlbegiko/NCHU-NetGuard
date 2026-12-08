@@ -156,13 +156,28 @@ public struct QuotaProfile: Codable, Sendable, Equatable {
         self.policyVerifiedAt = policyVerifiedAt
     }
 
+    /// Conservative SI decimal GB (10^9 bytes/GB) matching campus quota policy (NG-012).
+    public static let bytesPerDecimalGB: UInt64 = 1_000_000_000
+
     public static let nchuDormWiredBaseline = QuotaProfile(
         id: "nchu-dorm-wired",
-        name: "NCHU Dorm Wired (11 GiB total / 7 GiB DL / 4 GiB UL)",
+        name: "NCHU Dorm Wired (11 GB total / 7 GB DL / 4 GB UL)",
         scope: .dormWired,
-        downloadLimitBytes: 7 * 1024 * 1024 * 1024,
-        uploadLimitBytes: 4 * 1024 * 1024 * 1024,
-        totalLimitBytes: 11 * 1024 * 1024 * 1024,
+        downloadLimitBytes: 7 * bytesPerDecimalGB,
+        uploadLimitBytes: 4 * bytesPerDecimalGB,
+        totalLimitBytes: 11 * bytesPerDecimalGB,
+        resetHourLocal: 0,
+        policySourceURL: "https://top100.nchu.edu.tw/",
+        policyVerifiedAt: nil
+    )
+
+    public static let nchuCampusWifiBaseline = QuotaProfile(
+        id: "nchu-campus-wifi",
+        name: "NCHU Campus Wi-Fi (15 GB total / 10 GB DL / 5 GB UL)",
+        scope: .campusWifi,
+        downloadLimitBytes: 10 * bytesPerDecimalGB,
+        uploadLimitBytes: 5 * bytesPerDecimalGB,
+        totalLimitBytes: 15 * bytesPerDecimalGB,
         resetHourLocal: 0,
         policySourceURL: "https://top100.nchu.edu.tw/",
         policyVerifiedAt: nil

@@ -43,12 +43,21 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
         switch (self, lang) {
         case (.unclassified, .zhHant): return "網路歸屬未確認"
         case (.unclassified, .en): return "Unclassified Network"
-        case (.nchuDormWired, .zhHant): return "興大有線宿網 (11 GiB)"
-        case (.nchuDormWired, .en): return "NCHU Dorm Wired (11 GiB)"
-        case (.nchuCampusWifi, .zhHant): return "興大校園 Wi-Fi (15 GiB)"
-        case (.nchuCampusWifi, .en): return "NCHU Campus Wi-Fi (15 GiB)"
+        case (.nchuDormWired, .zhHant): return "興大有線宿網 (11 GB)"
+        case (.nchuDormWired, .en): return "NCHU Dorm Wired (11 GB)"
+        case (.nchuCampusWifi, .zhHant): return "興大校園 Wi-Fi (15 GB)"
+        case (.nchuCampusWifi, .en): return "NCHU Campus Wi-Fi (15 GB)"
         case (.externalUnmetered, .zhHant): return "外部網路 / 熱點 (無上限)"
         case (.externalUnmetered, .en): return "External / Hotspot (Unmetered)"
+        }
+    }
+
+    public var ledgerKey: String {
+        switch self {
+        case .unclassified: return "unclassified"
+        case .nchuDormWired: return QuotaScope.dormWired.rawValue
+        case .nchuCampusWifi: return QuotaScope.campusWifi.rawValue
+        case .externalUnmetered: return QuotaScope.externalUnmetered.rawValue
         }
     }
 
@@ -66,16 +75,7 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
         case .nchuDormWired:
             return .nchuDormWiredBaseline
         case .nchuCampusWifi:
-            return QuotaProfile(
-                id: "nchu-campus-wifi",
-                name: "興大校園 Wi-Fi (15 GiB 總額 / 10 GiB 下載 / 5 GiB 上傳)",
-                scope: .campusWifi,
-                downloadLimitBytes: 10 * 1024 * 1024 * 1024,
-                uploadLimitBytes: 5 * 1024 * 1024 * 1024,
-                totalLimitBytes: 15 * 1024 * 1024 * 1024,
-                resetHourLocal: 0,
-                policySourceURL: "https://top100.nchu.edu.tw/"
-            )
+            return .nchuCampusWifiBaseline
         case .externalUnmetered:
             return QuotaProfile(
                 id: "external-unmetered",
@@ -108,19 +108,33 @@ public final class NetGuardViewModel {
         language == .en ? en : zh
     }
 
-    public var selectedProfileChoice: NetworkProfileChoice = .nchuDormWired {
+    private var hasManualProfileOverride: Bool = false
+    private var hasLoadedTodayFromSQLite: Bool = false
+    private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
+    private var scopeLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
+
+    /// Active network profile: starts `.unclassified` until network probe identifies the link (or user overrides).
+    public var selectedProfileChoice: NetworkProfileChoice = .unclassified {
         didSet {
             quotaProfile = selectedProfileChoice.quotaProfile
+            if !isApplyingAutoClassification {
+                hasManualProfileOverride = true
+            }
             refreshNow()
         }
     }
-    public var quotaProfile: QuotaProfile = .nchuDormWiredBaseline
+    private var isApplyingAutoClassification: Bool = false
+    public var quotaProfile: QuotaProfile = NetworkProfileChoice.unclassified.quotaProfile
     public var requestedDashboardTab: String = "Overview"
 
     public var interfaceSummaries: [InterfaceDailySummary] = []
     public var dailyHistoryRows: [DailyTrafficRow] = []
+    /// Deduplicated totals across all physical NICs today (all scopes combined).
     public var physicalRxBytes: UInt64 = 0
     public var physicalTxBytes: UInt64 = 0
+    /// Isolated ledger totals for the currently active scope only (prevents wired/Wi-Fi mixing).
+    public var activeScopeRxBytes: UInt64 = 0
+    public var activeScopeTxBytes: UInt64 = 0
     public var physicalRxRate: Double = 0
     public var physicalTxRate: Double = 0
 
@@ -202,7 +216,13 @@ public final class NetGuardViewModel {
         let now = Date()
         let samples = SystemInterfaceReader.readAll(now: now)
         if let archived = tracker.ingest(samples) {
-            Task { await persistArchive(archived) }
+            // Day rolled over: reset per-scope ledgers & last observed baselines for the new day
+            let finishedLedgers = scopeLedgers
+            scopeLedgers.removeAll()
+            lastObservedTrackerTotals.removeAll()
+            Task {
+                await persistRolledOverLedgers(dateKey: archived.dateKey, ledgers: finishedLedgers)
+            }
         }
 
         let summaries = tracker.summaries().values.sorted { lhs, rhs in
@@ -213,9 +233,33 @@ public final class NetGuardViewModel {
         }
         interfaceSummaries = summaries
 
-        let totals = tracker.physicalTotals()
-        physicalRxBytes = totals.rxBytes
-        physicalTxBytes = totals.txBytes
+        // Attribute each physical interface's delta to its OWN scope ledger (prevents wired & Wi-Fi mixing)
+        for item in summaries where item.kind.isCountedInPhysicalTotal {
+            let prev = lastObservedTrackerTotals[item.interfaceName] ?? (0, 0)
+            let dRx = item.rxBytes >= prev.rx ? (item.rxBytes - prev.rx) : 0
+            let dTx = item.txBytes >= prev.tx ? (item.txBytes - prev.tx) : 0
+            lastObservedTrackerTotals[item.interfaceName] = (item.rxBytes, item.txBytes)
+
+            if dRx > 0 || dTx > 0 {
+                let targetKey = ledgerKey(forInterface: item.interfaceName)
+                var cur = scopeLedgers[targetKey] ?? (0, 0)
+                cur.rx &+= dRx
+                cur.tx &+= dTx
+                scopeLedgers[targetKey] = cur
+            }
+        }
+
+        let activeKey = selectedProfileChoice.ledgerKey
+        let activeTotals = scopeLedgers[activeKey] ?? (0, 0)
+        activeScopeRxBytes = activeTotals.rx
+        activeScopeTxBytes = activeTotals.tx
+
+        // Combined all-scope physical totals (includes restored SQLite totals from earlier sessions today)
+        let combinedAllScopes = scopeLedgers.values.reduce((rx: UInt64(0), tx: UInt64(0))) { acc, v in
+            (acc.rx &+ v.rx, acc.tx &+ v.tx)
+        }
+        physicalRxBytes = combinedAllScopes.rx
+        physicalTxBytes = combinedAllScopes.tx
         physicalRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
         physicalTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
 
@@ -239,10 +283,11 @@ public final class NetGuardViewModel {
             ? .stale
             : (summaries.isEmpty ? .unknown : .fresh)
 
+        // Evaluate quota against ONLY the active scope's isolated ledger (never mixed with secondary NICs)
         let reconciled = QuotaReconciler.reconcile(
             profile: quotaProfile,
-            localRxBytes: physicalRxBytes,
-            localTxBytes: physicalTxBytes,
+            localRxBytes: activeScopeRxBytes,
+            localTxBytes: activeScopeTxBytes,
             localFreshness: localFreshness,
             provider: providerObservation
         )
@@ -292,11 +337,42 @@ public final class NetGuardViewModel {
     }
 
     public func loadHistoryAndRefreshProviders() async {
-        await persistTodayToSQLite()
+        // CRITICAL: Load today's persisted SQLite totals BEFORE any write so restart never overwrites with (0, 0).
+        if !hasLoadedTodayFromSQLite {
+            await loadTodayLedgersFromSQLite()
+            hasLoadedTodayFromSQLite = true
+        }
+        await probeNetworkQualityAndIdentity()
         await reloadSQLiteHistory()
         await sampleAppTraffic()
-        await probeNetworkQualityAndIdentity()
         await refreshCampusBlocklist()
+    }
+
+    private func ledgerKey(forInterface iface: String) -> String {
+        if iface == primaryInterfaceName && primaryInterfaceName != "—" {
+            return selectedProfileChoice.ledgerKey
+        }
+        // Secondary physical interfaces stay isolated from dormWired quota
+        if iface == "en0" {
+            return QuotaScope.campusWifi.rawValue
+        }
+        return QuotaScope.externalUnmetered.rawValue
+    }
+
+    private func loadTodayLedgersFromSQLite() async {
+        guard let store else { return }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let todayKey = formatter.string(from: Date())
+        if let rows = try? await store.fetchRowsForDate(todayKey) {
+            for row in rows {
+                var cur = scopeLedgers[row.scope] ?? (0, 0)
+                cur.rx = max(cur.rx, row.rxBytes)
+                cur.tx = max(cur.tx, row.txBytes)
+                scopeLedgers[row.scope] = cur
+            }
+            refreshNow()
+        }
     }
 
     /// Probes default interface, IPv4, gateway, DNS, and Ping/Jitter/Loss (bounded ~200 bytes).
@@ -406,6 +482,26 @@ public final class NetGuardViewModel {
             sampledAt: Date()
         )
         linkQualityScore = qualityEvaluator.score(probeSample)
+
+        // Auto-classify network profile from real interface + IPv4 unless user manually overrode
+        if !hasManualProfileOverride {
+            let inferred: NetworkProfileChoice
+            if info.ip.hasPrefix("140.120.") && info.iface != "en0" && info.iface != "—" {
+                inferred = .nchuDormWired
+            } else if info.iface == "en0" && (info.ip.hasPrefix("10.10.") || info.ip.hasPrefix("140.120.")) {
+                inferred = .nchuCampusWifi
+            } else if info.ip != "—" {
+                inferred = .externalUnmetered
+            } else {
+                inferred = .unclassified
+            }
+            if selectedProfileChoice != inferred {
+                isApplyingAutoClassification = true
+                selectedProfileChoice = inferred
+                isApplyingAutoClassification = false
+            }
+        }
+        refreshNow()
     }
 
     /// On-demand bounded speed test (1 MiB Cloudflare download via standard TLS) — never runs automatically.
@@ -526,29 +622,33 @@ public final class NetGuardViewModel {
     }
 
     private func persistTodayToSQLite() async {
-        guard let store else { return }
+        guard hasLoadedTodayFromSQLite, let store else { return }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let todayKey = formatter.string(from: Date())
-        let row = DailyTrafficRow(
-            dateKey: todayKey,
-            scope: quotaProfile.scope.rawValue,
-            rxBytes: physicalRxBytes,
-            txBytes: physicalTxBytes
-        )
-        try? await store.upsertDaily(row)
+        for (scopeKey, totals) in scopeLedgers where (totals.rx > 0 || totals.tx > 0) {
+            let row = DailyTrafficRow(
+                dateKey: todayKey,
+                scope: scopeKey,
+                rxBytes: totals.rx,
+                txBytes: totals.tx
+            )
+            try? await store.upsertDailyMonotonic(row)
+        }
         await reloadSQLiteHistory()
     }
 
-    private func persistArchive(_ archive: DailyTrafficArchive) async {
+    private func persistRolledOverLedgers(dateKey: String, ledgers: [String: (rx: UInt64, tx: UInt64)]) async {
         guard let store else { return }
-        let row = DailyTrafficRow(
-            dateKey: archive.dateKey,
-            scope: quotaProfile.scope.rawValue,
-            rxBytes: archive.physicalRxBytes,
-            txBytes: archive.physicalTxBytes
-        )
-        try? await store.upsertDaily(row)
+        for (scopeKey, totals) in ledgers where (totals.rx > 0 || totals.tx > 0) {
+            let row = DailyTrafficRow(
+                dateKey: dateKey,
+                scope: scopeKey,
+                rxBytes: totals.rx,
+                txBytes: totals.tx
+            )
+            try? await store.upsertDailyMonotonic(row)
+        }
         await reloadSQLiteHistory()
     }
 
@@ -561,9 +661,9 @@ public final class NetGuardViewModel {
 
     public var menuBarTitle: String {
         if let dlRem = reconciledQuota?.download.conservativeRemainingBytes {
-            return String(format: "%.2fG", Double(dlRem) / 1_073_741_824.0)
+            return String(format: "%.2fG", Double(dlRem) / 1_000_000_000.0)
         }
-        return Self.formatBytes(physicalRxBytes &+ physicalTxBytes)
+        return Self.formatBytes(activeScopeRxBytes &+ activeScopeTxBytes)
     }
 
     public static func formatBytes(_ bytes: UInt64) -> String {

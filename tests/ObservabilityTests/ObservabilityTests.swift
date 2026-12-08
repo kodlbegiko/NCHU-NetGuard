@@ -35,6 +35,27 @@ final class ObservabilityTests: XCTestCase {
         XCTAssertTrue(afterDelete.isEmpty)
     }
 
+    func testMonotonicUpsertPreventsRestartZeroOverwrite() async throws {
+        let store = try SQLiteTrafficStore(path: ":memory:")
+        let existing = DailyTrafficRow(dateKey: "2026-12-08", scope: "dormWired", rxBytes: 1_500_000_000, txBytes: 250_000_000)
+        try await store.upsertDailyMonotonic(existing)
+
+        // Simulate app restart writing (0, 0) for the same day and scope
+        let coldRestartZero = DailyTrafficRow(dateKey: "2026-12-08", scope: "dormWired", rxBytes: 0, txBytes: 0)
+        try await store.upsertDailyMonotonic(coldRestartZero)
+
+        let loaded = try await store.fetchDaily(dateKey: "2026-12-08", scope: "dormWired")
+        XCTAssertEqual(loaded?.rxBytes, 1_500_000_000)
+        XCTAssertEqual(loaded?.txBytes, 250_000_000)
+
+        // Subsequent higher usage still advances cleanly
+        let higher = DailyTrafficRow(dateKey: "2026-12-08", scope: "dormWired", rxBytes: 1_800_000_000, txBytes: 300_000_000)
+        try await store.upsertDailyMonotonic(higher)
+        let loadedHigher = try await store.fetchDaily(dateKey: "2026-12-08", scope: "dormWired")
+        XCTAssertEqual(loadedHigher?.rxBytes, 1_800_000_000)
+        XCTAssertEqual(loadedHigher?.txBytes, 300_000_000)
+    }
+
     func testNCHUHTMLParserExactIPMatchAndBlocklist() {
         let sampleTop100HTML = """
         <table>

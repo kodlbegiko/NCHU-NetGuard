@@ -120,15 +120,15 @@ final class TrafficEngineTests: XCTestCase {
     }
 
     func testQuotaReconcilerHandlesSeparateBudgetsAndUnknownProvider() {
-        let profile = QuotaProfile.nchuDormWiredBaseline // 7 GiB DL / 4 GiB UL / 11 GiB total
-        let giB: UInt64 = 1024 * 1024 * 1024
+        let profile = QuotaProfile.nchuDormWiredBaseline // 7 GB DL / 4 GB UL / 11 GB total (decimal)
+        let gb: UInt64 = 1_000_000_000
 
-        // Local DL = 6.0 GiB (~85.7% -> strongWarning85), UL = 3.9 GiB (97.5% -> critical95)
+        // Local DL = 6.0 GB (~85.7% -> strongWarning85), UL = 3.9 GB (97.5% -> critical95)
         // Provider is unknown (e.g., TLS failure) -> must not overwrite local or claim safe
         let status = QuotaReconciler.reconcile(
             profile: profile,
-            localRxBytes: 6 * giB,
-            localTxBytes: UInt64(3.9 * Double(giB)),
+            localRxBytes: 6 * gb,
+            localTxBytes: UInt64(3.9 * Double(gb)),
             localFreshness: .fresh,
             provider: ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
         )

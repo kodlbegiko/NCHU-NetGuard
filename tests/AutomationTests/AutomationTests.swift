@@ -14,11 +14,11 @@ final class AutomationTests: XCTestCase {
         cal.timeZone = TimeZone(secondsFromGMT: 0)!
         let now = Date(timeIntervalSince1970: 1_796_716_800) // 08:00 UTC
 
-        let giB: UInt64 = 1024 * 1024 * 1024
+        let gb: UInt64 = 1_000_000_000
         let quota = QuotaReconciler.reconcile(
             profile: .nchuDormWiredBaseline,
-            localRxBytes: 6 * giB, // 85.7%
-            localTxBytes: 1 * giB,
+            localRxBytes: 6 * gb, // 85.7% of 7 GB
+            localTxBytes: 1 * gb,
             localFreshness: .fresh,
             provider: nil
         )
