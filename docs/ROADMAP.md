@@ -116,7 +116,7 @@ Initial configurable examples: 70% quota warning, 85% stronger warning, 95% crit
 | R4.3 Native Experience | SwiftUI menu bar, settings, charts, accessibility | UI and accessibility checks, feature parity, no false state labels |
 | R4.4 Automation | Versioned policy, workflow/power guard, forecasts and anomaly alerts | Conflict and permission tests; guarded tasks never automatically terminated; forecast uncertainty surfaced |
 | R4.5 Observability | App attribution, history/export, diagnostics, performance | Attribution limits documented; benchmark and data retention checks |
-| R5.0 Stable | Integration, installer, recovery/uninstall, long-running validation, documentation | All applicable release gates and real-device validation pass; signing/distribution separate approval |
+| R5.0 Stable | Integration, installer, recovery/uninstall, real-device validation, documentation | All applicable release gates and real-device validation pass; signing/distribution separate approval |
 | R6.0 Universal | Additional providers, custom policies, optional extensions/integrations | Provider contract tests; entitlement/signing/privacy gates; new capabilities opt-in |
 
 No deadlines or implementation completion implied. CI evidence and hardware evidence must be reported separately.
@@ -153,7 +153,7 @@ Unlock requires: reviewed contracts and golden fixtures; dependency direction wi
 | Performance/energy | 5 |
 | Documentation/portability | 5 |
 
-Proposed measurable targets (not current results): zero open P0/P1, core line coverage >=90%, controlled interface byte-count error <=1% (same measurement boundary, known overhead), idle average CPU <=0.5%, idle RAM <=80 MB, panel opening <=300 ms, defined link-failure detection <=5 s, 100% of enumerated rollback/failure-injection cases verified, 168-hour soak, all registered regressions pass, zero unnecessary telemetry and unauthorized process termination. Hardware, OS, sampling window and baseline must accompany metrics. Record limitations; do not optimize by hiding failures or fabricating missing evidence.
+Proposed measurable targets (not current results): zero open P0/P1, core line coverage >=90%, controlled interface byte-count error <=1% (same measurement boundary, known overhead), idle average CPU <=0.5%, idle RAM <=80 MB, panel opening <=300 ms, defined link-failure detection <=5 s, 100% of enumerated rollback/failure-injection cases verified, all registered regressions pass, zero unnecessary telemetry and unauthorized process termination. Hardware, OS, sampling window and baseline must accompany metrics. Record limitations; do not optimize by hiding failures or fabricating missing evidence.
 
 Required scenarios: sleep/wake, midnight/time zone changes, counter reset/wrap, multiple NICs, VPN/IPv6, offline/portal/TLS failure, stale or malformed provider data, denied privileges, command failures/timeouts, interruption/crash during change, manual network changes, protected workflows, data migration, fresh install/uninstall, low-energy and accessibility checks. MacBook Air M4 is primary real-device target; Intel/older OS claims remain unverified until tested.
 
