@@ -266,6 +266,84 @@ struct MainDashboardView: View {
                 }
             }
 
+            // Connection Quality, Ping, Jitter, Loss, IP/Gateway/DNS & On-Demand Speed Test
+            GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        HStack(spacing: 8) {
+                            IconBubble(systemName: "waveform.path.ecg", tint: safeEmerald)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("連線品質與即時測速")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("探測目標 1.1.1.1 • 點擊測速才會消耗 1 MiB 探測流量")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        if let score = viewModel.linkQualityScore {
+                            StatusPill(
+                                text: "品質 \(score.score) / 100",
+                                tint: score.score >= 80 ? safeEmerald : (score.score >= 50 ? warnAmber : dangerRed)
+                            )
+                        }
+                        Button {
+                            Task { await viewModel.runSpeedTestNow() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if viewModel.isRunningSpeedTest {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "speedometer")
+                                }
+                                Text(viewModel.isRunningSpeedTest ? "測速中..." : "一鍵測速")
+                            }
+                            .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(downloadBlue)
+                        .disabled(viewModel.isRunningSpeedTest)
+                    }
+
+                    HStack(spacing: 12) {
+                        qualityMiniMetric(
+                            title: "Ping 延遲",
+                            value: viewModel.pingLatencyMs.map { String(format: "%.1f ms", $0) } ?? "偵測中",
+                            tint: (viewModel.pingLatencyMs ?? 999) < 40 ? safeEmerald : ((viewModel.pingLatencyMs ?? 999) < 120 ? warnAmber : dangerRed)
+                        )
+                        qualityMiniMetric(
+                            title: "抖動 Jitter",
+                            value: viewModel.pingJitterMs.map { String(format: "%.1f ms", $0) } ?? "—",
+                            tint: downloadBlue
+                        )
+                        qualityMiniMetric(
+                            title: "封包遺失",
+                            value: viewModel.packetLossPercent.map { String(format: "%.0f%%", $0) } ?? "—",
+                            tint: (viewModel.packetLossPercent ?? 0) == 0 ? safeEmerald : dangerRed
+                        )
+                        qualityMiniMetric(
+                            title: "下載測速",
+                            value: viewModel.speedTestDownloadMbps.map { String(format: "%.1f Mbps", $0) } ?? "未測速",
+                            tint: totalIndigo
+                        )
+                    }
+
+                    Divider().overlay(Color.white.opacity(0.08))
+
+                    HStack(spacing: 18) {
+                        Label("網卡 \(viewModel.primaryInterfaceName)", systemImage: "cable.connector")
+                        Label("IP \(viewModel.localIPv4)", systemImage: "network")
+                        Label("閘道 \(viewModel.defaultGateway)", systemImage: "arrow.triangle.turn.up.right.diamond")
+                        if let firstDNS = viewModel.dnsServers.first {
+                            Label("DNS \(firstDNS)", systemImage: "server.rack")
+                        }
+                    }
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+            }
+
             // Live 60s Trend + Prediction Side-by-Side
             HStack(alignment: .top, spacing: 14) {
                 GlassCard {
@@ -331,7 +409,7 @@ struct MainDashboardView: View {
                         if let fc = viewModel.forecast {
                             metricRow(
                                 label: "耗盡預估",
-                                value: fc.estimatedSecondsToQuota.map { String(format: "約 %.1f 分鐘", $0 / 60.0) } ?? "未知",
+                                value: fc.estimatedSecondsToQuota.map { NetGuardViewModel.formatDuration($0) } ?? "未知",
                                 pillText: fc.confidence.rawValue.uppercased(),
                                 pillTint: fc.confidence == .unknown ? warnAmber : downloadBlue
                             )
@@ -404,6 +482,20 @@ struct MainDashboardView: View {
                 }
             }
         }
+    }
+
+    private func qualityMiniMetric(title: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundStyle(tint)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(colorScheme == .dark ? 0.04 : 0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func metricRow(label: String, value: String, pillText: String, pillTint: Color) -> some View {

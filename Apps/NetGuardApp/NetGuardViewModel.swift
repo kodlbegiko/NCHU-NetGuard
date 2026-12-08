@@ -5,6 +5,7 @@ import Diagnostics
 import Foundation
 import NCHUCampusProvider
 import NetGuardCore
+import NetworkEngine
 import Observation
 import PredictionEngine
 import RecoveryEngine
@@ -100,6 +101,20 @@ public final class NetGuardViewModel {
     public var statusBannerMessage: String?
     public var lastUpdatedAt: Date?
 
+    // Live network quality & identity metrics (Ping / Jitter / Loss / Speed Test / IP / Gateway / DNS)
+    public var primaryInterfaceName: String = "—"
+    public var localIPv4: String = "—"
+    public var defaultGateway: String = "—"
+    public var dnsServers: [String] = []
+    public var pingLatencyMs: Double?
+    public var pingJitterMs: Double?
+    public var packetLossPercent: Double?
+    public var linkQualityScore: LinkQualityScore?
+    public var speedTestDownloadMbps: Double?
+    public var isRunningSpeedTest: Bool = false
+    public var lastSpeedTestAt: Date?
+    private let qualityEvaluator = LinkQualityEvaluator()
+
     // Opt-in automation flags (all default OFF per R4.0/R4.3 safety invariants)
     public var dryRunOnly: Bool = true
     public var autoFailoverEnabled: Bool = false
@@ -140,6 +155,7 @@ public final class NetGuardViewModel {
                 if tickCount % 15 == 0 {
                     await self?.persistTodayToSQLite()
                     await self?.sampleAppTraffic()
+                    await self?.probeNetworkQualityAndIdentity()
                 }
             }
         }
@@ -210,15 +226,15 @@ public final class NetGuardViewModel {
         hasPendingRecoverySnapshot = FileManager.default.fileExists(atPath: snapPath)
 
         let hasVPN = summaries.contains(where: { $0.kind == .vpnTunnel && ($0.rxBytes > 0 || $0.txBytes > 0) })
-        let primaryIface = summaries.first(where: { $0.kind.isCountedInPhysicalTotal })?.interfaceName
+        let primaryIface = primaryInterfaceName != "—" ? primaryInterfaceName : summaries.first(where: { $0.kind.isCountedInPhysicalTotal })?.interfaceName
         let netSnap = NetworkSnapshot(
             capturedAt: now,
             primaryInterface: primaryIface,
             interfaces: [],
-            defaultGatewayIPv4: nil,
-            dnsServers: ["system"],
+            defaultGatewayIPv4: defaultGateway == "—" ? nil : defaultGateway,
+            dnsServers: dnsServers.isEmpty ? ["system"] : dnsServers,
             hasActiveVPN: hasVPN,
-            reachability: primaryIface == nil ? .offline : .reachable
+            reachability: linkQualityScore?.reachability ?? (primaryIface == nil ? .offline : .reachable)
         )
         diagnosticsReport = DiagnosticsEngine.evaluate(
             network: netSnap,
@@ -233,7 +249,148 @@ public final class NetGuardViewModel {
         await persistTodayToSQLite()
         await reloadSQLiteHistory()
         await sampleAppTraffic()
+        await probeNetworkQualityAndIdentity()
         await refreshCampusBlocklist()
+    }
+
+    /// Probes default interface, IPv4, gateway, DNS, and Ping/Jitter/Loss (bounded ~200 bytes).
+    public func probeNetworkQualityAndIdentity() async {
+        let info = await Task.detached(priority: .utility) { () -> (iface: String, ip: String, gw: String, dns: [String], ping: Double?, jitter: Double?, loss: Double?) in
+            func run(_ path: String, _ args: [String]) -> String {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: path)
+                p.arguments = args
+                let pipe = Pipe()
+                p.standardOutput = pipe
+                p.standardError = pipe
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                    return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                } catch {
+                    return ""
+                }
+            }
+
+            // 1. Default route -> interface & gateway
+            let routeOut = run("/sbin/route", ["-n", "get", "default"])
+            var iface = "—"
+            var gw = "—"
+            for line in routeOut.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("interface:") {
+                    iface = trimmed.replacingOccurrences(of: "interface:", with: "").trimmingCharacters(in: .whitespaces)
+                } else if trimmed.hasPrefix("gateway:") {
+                    gw = trimmed.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
+                }
+            }
+
+            // 2. Local IPv4
+            var ip = "—"
+            if iface != "—" {
+                let ipOut = run("/usr/sbin/ipconfig", ["getifaddr", iface]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ipOut.isEmpty { ip = ipOut }
+            }
+
+            // 3. DNS servers from /etc/resolv.conf
+            var dnsList: [String] = []
+            if let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
+                for line in resolv.components(separatedBy: .newlines) {
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    if t.hasPrefix("nameserver ") {
+                        let addr = t.replacingOccurrences(of: "nameserver ", with: "").trimmingCharacters(in: .whitespaces)
+                        if !addr.isEmpty && !dnsList.contains(addr) {
+                            dnsList.append(addr)
+                        }
+                    }
+                }
+            }
+
+            // 4. Bounded Ping probe (3 packets to 1.1.1.1) -> avg ms, jitter (stddev), loss %
+            let pingOut = run("/sbin/ping", ["-c", "3", "-i", "0.2", "-W", "1000", "1.1.1.1"])
+            var avgMs: Double?
+            var jitterMs: Double?
+            var lossPct: Double?
+            for line in pingOut.components(separatedBy: .newlines) {
+                if line.contains("packet loss") {
+                    if let range = line.range(of: #"(\d+(?:\.\d+)?)% packet loss"#, options: .regularExpression) {
+                        let matched = String(line[range]).replacingOccurrences(of: "% packet loss", with: "")
+                        lossPct = Double(matched)
+                    }
+                } else if line.contains("round-trip") || line.contains("rtt") {
+                    let parts = line.components(separatedBy: "=")
+                    if parts.count >= 2 {
+                        let metrics = parts[1]
+                            .trimmingCharacters(in: .whitespaces)
+                            .components(separatedBy: " ").first?
+                            .components(separatedBy: "/") ?? []
+                        if metrics.count >= 4 {
+                            avgMs = Double(metrics[1])
+                            jitterMs = Double(metrics[3])
+                        }
+                    }
+                }
+            }
+
+            return (iface, ip, gw, dnsList, avgMs, jitterMs, lossPct)
+        }.value
+
+        primaryInterfaceName = info.iface
+        localIPv4 = info.ip
+        defaultGateway = info.gw
+        dnsServers = info.dns
+        pingLatencyMs = info.ping
+        pingJitterMs = info.jitter
+        packetLossPercent = info.loss
+
+        let probeSample = LinkProbeSample(
+            interfaceName: info.iface,
+            reachable: info.ping != nil,
+            latencyMs: info.ping,
+            packetLossRatio: (info.loss ?? 100.0) / 100.0,
+            probeBytesUsed: 192,
+            sampledAt: Date()
+        )
+        linkQualityScore = qualityEvaluator.score(probeSample)
+    }
+
+    /// On-demand bounded speed test (1 MiB Cloudflare download via standard TLS) — never runs automatically.
+    public func runSpeedTestNow() async {
+        guard !isRunningSpeedTest else { return }
+        isRunningSpeedTest = true
+        defer { isRunningSpeedTest = false }
+
+        guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=1048576") else { return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 8.0)
+        req.setValue("NCHU-NetGuard/4.5", forHTTPHeaderField: "User-Agent")
+
+        let start = CFAbsoluteTimeGetCurrent()
+        do {
+            let (data, response) = try await URLSession(configuration: .ephemeral).data(for: req)
+            let elapsed = max(CFAbsoluteTimeGetCurrent() - start, 0.001)
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty {
+                let mbps = (Double(data.count) * 8.0) / (elapsed * 1_000_000.0)
+                speedTestDownloadMbps = mbps
+                lastSpeedTestAt = Date()
+                statusBannerMessage = String(format: "測速完成：下載 %.1f Mbps（消耗 1 MiB 探測流量）", mbps)
+            } else {
+                statusBannerMessage = "測速失敗：伺服器回應異常。"
+            }
+        } catch {
+            statusBannerMessage = "測速失敗：無法連線或 TLS 驗證失敗。"
+        }
+    }
+
+    public static func formatDuration(_ seconds: Double) -> String {
+        let mins = seconds / 60.0
+        if mins < 60 {
+            return String(format: "約 %.0f 分鐘", max(1, mins))
+        }
+        let hours = mins / 60.0
+        if hours < 24 {
+            return String(format: "約 %.1f 小時", hours)
+        }
+        return "> 24 小時（額度充裕）"
     }
 
     public func refreshCampusBlocklist() async {

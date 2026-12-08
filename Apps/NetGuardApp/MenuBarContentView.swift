@@ -193,8 +193,24 @@ struct MenuBarContentView: View {
     // MARK: - Card 3: 即時流量 + 近 60 秒雙線趨勢圖
     private var realtimeTrafficCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("即時流量")
-                .font(.subheadline.weight(.semibold))
+            HStack {
+                Text("即時流量")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if let ping = viewModel.pingLatencyMs {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(ping < 40 ? Color.green : (ping < 120 ? Color.orange : Color.red))
+                            .frame(width: 6, height: 6)
+                        Text(String(format: "%.1f ms", ping))
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                }
+            }
 
             HStack(spacing: 18) {
                 VStack(alignment: .leading, spacing: 3) {
