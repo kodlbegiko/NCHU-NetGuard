@@ -1,0 +1,189 @@
+import Foundation
+import NetGuardCore
+import SQLite3
+import TrafficEngine
+
+public struct DailyTrafficRow: Codable, Sendable, Equatable {
+    public let dateKey: String
+    public let scope: String
+    public let rxBytes: UInt64
+    public let txBytes: UInt64
+
+    public var totalBytes: UInt64 { rxBytes &+ txBytes }
+
+    public init(dateKey: String, scope: String, rxBytes: UInt64, txBytes: UInt64) {
+        self.dateKey = dateKey
+        self.scope = scope
+        self.rxBytes = rxBytes
+        self.txBytes = txBytes
+    }
+}
+
+private final class SQLiteHandle: @unchecked Sendable {
+    let pointer: OpaquePointer
+    init(_ pointer: OpaquePointer) { self.pointer = pointer }
+    deinit { sqlite3_close(pointer) }
+}
+
+/// SQLite-backed local traffic and audit store with schema migrations, range views (7/30/90/365d),
+/// CSV export, retention pruning, and full deletion (ROADMAP R4.5).
+public actor SQLiteTrafficStore {
+    public static let currentSchemaVersion: Int32 = 1
+
+    private let dbPath: String
+    private let handle: SQLiteHandle
+    private var db: OpaquePointer { handle.pointer }
+
+    public init(path: String) throws {
+        self.dbPath = path
+        if path != ":memory:" {
+            let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        var rawHandle: OpaquePointer?
+        let rc = sqlite3_open(path, &rawHandle)
+        guard rc == SQLITE_OK, let opened = rawHandle else {
+            let msg = rawHandle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite3_open failed"
+            if let h = rawHandle { sqlite3_close(h) }
+            throw NetGuardError.snapshotCorrupted(path: "\(path): \(msg)")
+        }
+        self.handle = SQLiteHandle(opened)
+        try Self.migrate(db: opened)
+    }
+
+    private static func migrate(db: OpaquePointer) throws {
+        try exec(db: db, sql: "PRAGMA journal_mode=WAL;")
+        let version = try queryUserVersion(db: db)
+        if version < 1 {
+            try exec(db: db, sql: """
+                CREATE TABLE IF NOT EXISTS traffic_daily (
+                    date_key TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (date_key, scope)
+                );
+                CREATE TABLE IF NOT EXISTS event_audit (
+                    id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    redacted INTEGER NOT NULL
+                );
+                PRAGMA user_version = 1;
+            """)
+        }
+    }
+
+    private static func queryUserVersion(db: OpaquePointer) throws -> Int32 {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: "PRAGMA user_version")
+        }
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return sqlite3_column_int(stmt, 0)
+        }
+        return 0
+    }
+
+    private static func exec(db: OpaquePointer, sql: String) throws {
+        var errMsg: UnsafeMutablePointer<CChar>?
+        let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
+        if rc != SQLITE_OK {
+            let detail = errMsg.map { String(cString: $0) } ?? "sqlite3_exec error"
+            sqlite3_free(errMsg)
+            throw NetGuardError.snapshotCorrupted(path: detail)
+        }
+    }
+
+    public func schemaVersion() throws -> Int32 {
+        try Self.queryUserVersion(db: db)
+    }
+
+    public func upsertDaily(_ row: DailyTrafficRow, updatedAt: Date = Date()) throws {
+        let sql = """
+            INSERT INTO traffic_daily (date_key, scope, rx_bytes, tx_bytes, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(date_key, scope) DO UPDATE SET
+                rx_bytes = excluded.rx_bytes,
+                tx_bytes = excluded.tx_bytes,
+                updated_at = excluded.updated_at;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let iso = ISO8601DateFormatter().string(from: updatedAt)
+        sqlite3_bind_text(stmt, 1, row.dateKey, -1, transient)
+        sqlite3_bind_text(stmt, 2, row.scope, -1, transient)
+        sqlite3_bind_int64(stmt, 3, Int64(bitPattern: row.rxBytes))
+        sqlite3_bind_int64(stmt, 4, Int64(bitPattern: row.txBytes))
+        sqlite3_bind_text(stmt, 5, iso, -1, transient)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+    }
+
+    public func fetchRecentDays(limitDays: Int, scope: String? = nil) throws -> [DailyTrafficRow] {
+        let sql: String
+        if scope != nil {
+            sql = "SELECT date_key, scope, rx_bytes, tx_bytes FROM traffic_daily WHERE scope = ?1 ORDER BY date_key DESC LIMIT ?2;"
+        } else {
+            sql = "SELECT date_key, scope, rx_bytes, tx_bytes FROM traffic_daily ORDER BY date_key DESC LIMIT ?1;"
+        }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        if let scope {
+            sqlite3_bind_text(stmt, 1, scope, -1, transient)
+            sqlite3_bind_int(stmt, 2, Int32(max(1, limitDays)))
+        } else {
+            sqlite3_bind_int(stmt, 1, Int32(max(1, limitDays)))
+        }
+
+        var rows: [DailyTrafficRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let dateKey = String(cString: sqlite3_column_text(stmt, 0))
+            let rowScope = String(cString: sqlite3_column_text(stmt, 1))
+            let rx = UInt64(bitPattern: sqlite3_column_int64(stmt, 2))
+            let tx = UInt64(bitPattern: sqlite3_column_int64(stmt, 3))
+            rows.append(DailyTrafficRow(dateKey: dateKey, scope: rowScope, rxBytes: rx, txBytes: tx))
+        }
+        return rows
+    }
+
+    public func exportDailyCSV(limitDays: Int = 365) throws -> String {
+        let rows = try fetchRecentDays(limitDays: limitDays)
+        var lines = ["date,scope,rx_bytes,tx_bytes,total_bytes"]
+        for r in rows {
+            lines.append("\(r.dateKey),\(r.scope),\(r.rxBytes),\(r.txBytes),\(r.totalBytes)")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    public func pruneOlderThan(cutoffDateKey: String) throws {
+        let sql = "DELETE FROM traffic_daily WHERE date_key < ?1;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, cutoffDateKey, -1, transient)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+    }
+
+    public func deleteAllData() throws {
+        try Self.exec(db: db, sql: "DELETE FROM traffic_daily; DELETE FROM event_audit;")
+    }
+}

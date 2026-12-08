@@ -1,0 +1,114 @@
+import AppMonitor
+import DataStore
+import Diagnostics
+import Foundation
+import NCHUCampusProvider
+import NetGuardCore
+import TrafficEngine
+import XCTest
+
+final class ObservabilityTests: XCTestCase {
+
+    func testSQLiteTrafficStoreMigrationsCRUDCSVAndRetention() async throws {
+        let store = try SQLiteTrafficStore(path: ":memory:")
+        let version = try await store.schemaVersion()
+        XCTAssertEqual(version, SQLiteTrafficStore.currentSchemaVersion)
+
+        try await store.upsertDaily(DailyTrafficRow(dateKey: "2026-11-01", scope: "dormWired", rxBytes: 1_000, txBytes: 500))
+        try await store.upsertDaily(DailyTrafficRow(dateKey: "2026-12-08", scope: "dormWired", rxBytes: 2_000, txBytes: 1_000))
+
+        let rows = try await store.fetchRecentDays(limitDays: 7, scope: "dormWired")
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[0].dateKey, "2026-12-08")
+        XCTAssertEqual(rows[0].totalBytes, 3_000)
+
+        let csv = try await store.exportDailyCSV(limitDays: 30)
+        XCTAssertTrue(csv.contains("date,scope,rx_bytes,tx_bytes,total_bytes"))
+        XCTAssertTrue(csv.contains("2026-12-08,dormWired,2000,1000,3000"))
+
+        try await store.pruneOlderThan(cutoffDateKey: "2026-12-01")
+        let afterPrune = try await store.fetchRecentDays(limitDays: 30)
+        XCTAssertEqual(afterPrune.map(\.dateKey), ["2026-12-08"])
+
+        try await store.deleteAllData()
+        let afterDelete = try await store.fetchRecentDays(limitDays: 30)
+        XCTAssertTrue(afterDelete.isEmpty)
+    }
+
+    func testNCHUHTMLParserExactIPMatchAndBlocklist() {
+        let sampleTop100HTML = """
+        <table>
+        <tr><td>12</td><td><nobr>男宿二村</nobr></td><td><nobr>140.120.1.10</nobr></td><td><nobr>5.50 GB</nobr></td><td><nobr>512 MB</nobr></td><td><nobr>6.00 GB</nobr></td></tr>
+        <tr><td>13</td><td><nobr>男宿二村</nobr></td><td><nobr>140.120.1.1</nobr></td><td><nobr>1.00 GB</nobr></td><td><nobr>100 MB</nobr></td><td><nobr>1.10 GB</nobr></td></tr>
+        </table>
+        """
+
+        // Must match exact IP 140.120.1.1 (rank 13), NOT substring of 140.120.1.10 (rank 12)
+        let exact = NCHUHTMLParser.parseTop1000(html: sampleTop100HTML, targetIP: "140.120.1.1")
+        XCTAssertEqual(exact?.rank, 13)
+        XCTAssertEqual(exact?.rxBytes, 1_073_741_824)
+
+        let blockHTML = "<html><body><font color=red>P2P 違規鎖卡 6 小時</font></body></html>"
+        let blocked = NCHUHTMLParser.parseBlocklist(html: blockHTML, observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertTrue(blocked.isBlocked)
+        XCTAssertEqual(blocked.reason, "P2P 違規鎖卡 6 小時")
+        XCTAssertEqual(blocked.freshness, .fresh)
+
+        let emptyResp = NCHUHTMLParser.parseBlocklist(html: "   ", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertEqual(emptyResp.freshness, .unknown)
+    }
+
+    func testNCHUCampusProviderRateLimitingAndCacheTTL() async {
+        let provider = NCHUCampusProvider(minIntervalSeconds: 60, cacheTTLSeconds: 300)
+        let t0 = Date(timeIntervalSince1970: 1_796_716_800)
+
+        let initialFreshness = await provider.freshness(at: t0)
+        XCTAssertEqual(initialFreshness, .unknown)
+
+        await provider.recordObservation(
+            ProviderUsageObservation(rxBytes: 1000, txBytes: 500, observedAt: t0, freshness: .fresh),
+            fetchedAt: t0
+        )
+        let canFetchSoon = await provider.canFetch(at: t0.addingTimeInterval(30))
+        XCTAssertFalse(canFetchSoon)
+        let freshAt100 = await provider.freshness(at: t0.addingTimeInterval(100))
+        XCTAssertEqual(freshAt100, .fresh)
+        let staleAt400 = await provider.freshness(at: t0.addingTimeInterval(400))
+        XCTAssertEqual(staleAt400, .stale)
+    }
+
+    func testAppTrafficAggregatorComputesUnattributedBucket() {
+        let csv = """
+        process,bytes_in,bytes_out
+        Google Chrome Helper.123,600000,100000
+        Google Chrome.100,400000,50000
+        git.555,200000,50000
+        """
+        let summary = AppTrafficAggregator.aggregate(nettopCSV: csv, physicalTotalBytes: 2_000_000)
+        XCTAssertEqual(summary.topApps.first?.appName, "Google Chrome")
+        XCTAssertEqual(summary.topApps.first?.totalBytes, 1_150_000)
+        XCTAssertEqual(summary.attributedTotalBytes, 1_400_000)
+        XCTAssertEqual(summary.unattributedBytes, 600_000)
+    }
+
+    func testDiagnosticsEngineFlagsIssuesAndRedactsSensitiveData() {
+        let net = NetworkSnapshot(
+            capturedAt: Date(timeIntervalSince1970: 1_796_716_800),
+            primaryInterface: "en5",
+            interfaces: [],
+            defaultGatewayIPv4: "140.120.1.254",
+            dnsServers: [],
+            hasActiveVPN: true,
+            reachability: .reachable
+        )
+        let report = DiagnosticsEngine.evaluate(network: net, safeModeActive: true, providerFreshness: .unknown)
+        let codes = Set(report.issues.map(\.code))
+        XCTAssertTrue(codes.contains("DIAG-SAFE-MODE"))
+        XCTAssertTrue(codes.contains("DIAG-NO-DNS"))
+        XCTAssertTrue(codes.contains("DIAG-VPN-ACTIVE"))
+        XCTAssertTrue(codes.contains("DIAG-PROVIDER-FRESHNESS"))
+
+        let redacted = DiagnosticsEngine.redactSensitiveText("User /Users/alice/app on 140.120.251.121 failed")
+        XCTAssertEqual(redacted, "User /Users/<REDACTED>/app on <REDACTED_IP> failed")
+    }
+}
