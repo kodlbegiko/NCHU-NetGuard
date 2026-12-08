@@ -33,8 +33,8 @@ public struct LiveTrendPoint: Identifiable, Sendable {
 
 public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
     case unclassified = "網路歸屬未確認"
-    case nchuDormWired = "興大有線宿網 (11 GiB)"
-    case nchuCampusWifi = "興大校園 Wi-Fi (15 GiB)"
+    case nchuDormWired = "興大有線宿網 (11 GB)"
+    case nchuCampusWifi = "興大校園 Wi-Fi (15 GB)"
     case externalUnmetered = "外部網路 / 熱點 (無上限)"
 
     public var id: String { rawValue }
@@ -118,6 +118,12 @@ public final class NetGuardViewModel {
     public var selectedProfileChoice: NetworkProfileChoice = .unclassified {
         didSet {
             quotaProfile = selectedProfileChoice.quotaProfile
+            // Clear provider observation on scope switch so previous scope's campus usage never pollutes new scope (R1)
+            if oldValue != selectedProfileChoice {
+                providerObservation = nil
+                providerObservationScope = nil
+                providerObservationIP = nil
+            }
             if !isApplyingAutoClassification {
                 hasManualProfileOverride = true
             }
@@ -149,8 +155,12 @@ public final class NetGuardViewModel {
     public var appTrafficSummary: AppTrafficSummary?
     public var blockStatus: NCHUBlockStatus?
     public var providerObservation: ProviderUsageObservation?
+    private var providerObservationScope: String?
+    private var providerObservationIP: String?
+    private let providerCacheTTLSeconds: TimeInterval = 300.0
     public var diagnosticsReport: RedactedDiagnosticsReport?
     public var statusBannerMessage: String?
+    public var statusBannerIsError: Bool = false
     public var lastUpdatedAt: Date?
 
     // Live network quality & identity metrics (Ping / Jitter / Loss / Speed Test / IP / Gateway / DNS)
@@ -208,6 +218,7 @@ public final class NetGuardViewModel {
                     await self?.persistTodayToSQLite()
                     await self?.sampleAppTraffic()
                     await self?.probeNetworkQualityAndIdentity()
+                    await self?.refreshCampusProviders()
                 }
             }
         }
@@ -217,10 +228,13 @@ public final class NetGuardViewModel {
         let now = Date()
         let samples = SystemInterfaceReader.readAll(now: now)
         if let archived = tracker.ingest(samples) {
-            // Day rolled over: reset per-scope ledgers & last observed baselines for the new day
+            // Day rolled over: reset per-scope ledgers, provider observation, and baselines for the new day (R1)
             let finishedLedgers = scopeLedgers
             scopeLedgers.removeAll()
             lastObservedTrackerTotals.removeAll()
+            providerObservation = nil
+            providerObservationScope = nil
+            providerObservationIP = nil
             Task {
                 await persistRolledOverLedgers(dateKey: archived.dateKey, ledgers: finishedLedgers)
             }
@@ -284,13 +298,28 @@ public final class NetGuardViewModel {
             ? .stale
             : (summaries.isEmpty ? .unknown : .fresh)
 
+        // Re-evaluate provider observation freshness against TTL + active scope/IP (R1)
+        let effectiveProvider: ProviderUsageObservation? = {
+            guard let obs = providerObservation,
+                  providerObservationScope == activeKey,
+                  providerObservationIP == localIPv4 else {
+                return nil
+            }
+            guard let observedAt = obs.observedAt else {
+                return ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
+            }
+            let age = now.timeIntervalSince(observedAt)
+            let effFreshness: DataFreshness = (obs.freshness == .fresh && age > providerCacheTTLSeconds) ? .stale : obs.freshness
+            return ProviderUsageObservation(rxBytes: obs.rxBytes, txBytes: obs.txBytes, observedAt: observedAt, freshness: effFreshness)
+        }()
+
         // Evaluate quota against ONLY the active scope's isolated ledger (never mixed with secondary NICs)
         let reconciled = QuotaReconciler.reconcile(
             profile: quotaProfile,
             localRxBytes: activeScopeRxBytes,
             localTxBytes: activeScopeTxBytes,
             localFreshness: localFreshness,
-            provider: providerObservation
+            provider: effectiveProvider
         )
         reconciledQuota = reconciled
 
@@ -349,25 +378,32 @@ public final class NetGuardViewModel {
         await refreshCampusProviders()
     }
 
-    /// Queries both NCHU Top 1000 (wired into `providerObservation` for P0-2) and IP Blocklist (P0-3).
+    /// Queries both NCHU Top 1000 (wired into `providerObservation` for P0-2 & R1) and IP Blocklist (P0-3 & R2).
     public func refreshCampusProviders() async {
         if localIPv4.hasPrefix("140.120.") {
             let result = await campusProvider.fetchTop1000(targetIP: localIPv4)
             providerObservation = result.observation
+            providerObservationScope = selectedProfileChoice.ledgerKey
+            providerObservationIP = localIPv4
+        } else {
+            providerObservation = nil
+            providerObservationScope = nil
+            providerObservationIP = nil
         }
         await refreshCampusBlocklist()
         refreshNow()
     }
 
     private func ledgerKey(forInterface iface: String) -> String {
-        if iface == primaryInterfaceName && primaryInterfaceName != "—" {
+        // Before first network probe completes, attribute to "unclassified" instead of externalUnmetered (R6)
+        guard primaryInterfaceName != "—" else {
+            return NetworkProfileChoice.unclassified.ledgerKey
+        }
+        if iface == primaryInterfaceName {
             return selectedProfileChoice.ledgerKey
         }
-        // Secondary physical interfaces stay isolated from dormWired quota
-        if iface == "en0" {
-            return QuotaScope.campusWifi.rawValue
-        }
-        return QuotaScope.externalUnmetered.rawValue
+        // Secondary physical interfaces stay isolated in "unclassified" so home Wi-Fi never pollutes campusWifi (R6)
+        return NetworkProfileChoice.unclassified.ledgerKey
     }
 
     private func loadTodayLedgersFromSQLite() async {
@@ -472,13 +508,15 @@ public final class NetGuardViewModel {
             }
 
             var pingRes = probePing(target: "1.1.1.1")
-            if pingRes.avg == nil {
-                pingRes = probePing(target: "140.120.1.2")
+            // Fallback to dynamically discovered default gateway (never hardcoded campus IP — R9)
+            if pingRes.avg == nil && gw != "—" {
+                pingRes = probePing(target: gw)
             }
 
             return (iface, ip, gw, dnsList, pingRes.avg, pingRes.jitter, pingRes.loss)
         }.value
 
+        let ipChanged = (localIPv4 != info.ip && localIPv4 != "—")
         primaryInterfaceName = info.iface
         localIPv4 = info.ip
         defaultGateway = info.gw
@@ -486,6 +524,12 @@ public final class NetGuardViewModel {
         pingLatencyMs = info.ping
         pingJitterMs = info.jitter
         packetLossPercent = info.loss
+
+        if ipChanged {
+            providerObservation = nil
+            providerObservationScope = nil
+            providerObservationIP = nil
+        }
 
         let probeSample = LinkProbeSample(
             interfaceName: info.iface,
@@ -536,12 +580,17 @@ public final class NetGuardViewModel {
                 let mbps = (Double(data.count) * 8.0) / (elapsed * 1_000_000.0)
                 speedTestDownloadMbps = mbps
                 lastSpeedTestAt = Date()
-                statusBannerMessage = String(format: "測速完成：下載 %.1f Mbps（消耗 1 MiB 探測流量）", mbps)
+                statusBannerIsError = false
+                statusBannerMessage = language == .en
+                    ? String(format: "Speed test complete: %.1f Mbps (1 MiB probe)", mbps)
+                    : String(format: "測速完成：下載 %.1f Mbps（消耗 1 MiB 探測流量）", mbps)
             } else {
-                statusBannerMessage = "測速失敗：伺服器回應異常。"
+                statusBannerIsError = true
+                statusBannerMessage = t("測速失敗：伺服器回應異常。", "Speed test failed: unexpected HTTP response.")
             }
         } catch {
-            statusBannerMessage = "測速失敗：無法連線或 TLS 驗證失敗。"
+            statusBannerIsError = true
+            statusBannerMessage = t("測速失敗：無法連線或 TLS 驗證失敗。", "Speed test failed: network or TLS verification error.")
         }
     }
 
@@ -608,7 +657,8 @@ public final class NetGuardViewModel {
         if let csv = try? await store.exportDailyCSV(limitDays: 365) {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(csv, forType: .string)
-            statusBannerMessage = "已複製近 365 日流量 CSV 至剪貼簿。"
+            statusBannerIsError = false
+            statusBannerMessage = t("已複製近 365 日流量 CSV 至剪貼簿。", "Copied 365-day traffic CSV to clipboard.")
         }
     }
 
@@ -621,7 +671,8 @@ public final class NetGuardViewModel {
             let safe = DiagnosticsEngine.redactSensitiveText(raw)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(safe, forType: .string)
-            statusBannerMessage = "已複製去識別化診斷報告 JSON 至剪貼簿。"
+            statusBannerIsError = false
+            statusBannerMessage = t("已複製去識別化診斷報告 JSON 至剪貼簿。", "Copied redacted diagnostics JSON to clipboard.")
         }
     }
 

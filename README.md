@@ -74,12 +74,12 @@ NCHU-NetGuard/
 make
 ```
 
-編譯完成後，應用程式將生成於：
-`build/NCHUTraffic.app`
-
-目前 Makefile 尚未提供 install 目標；可先手動啟動編譯產物。自動安裝與解除安裝列入 R4.0 藍圖。
+編譯完成後，可依需求建置或安裝：
 ```bash
-open build/NCHUTraffic.app
+make build       # 編譯舊版狀態列 App -> build/NCHUTraffic.app
+make build-app   # 編譯 R4.5 原生 SwiftUI App -> build/NCHU-NetGuard.app
+make install-app # 安裝原生 SwiftUI App 至 ~/Applications/NCHU-NetGuard.app
+make test        # 執行靜態安全、CLI 契約與全部 SwiftPM 單元測試
 ```
 
 ---

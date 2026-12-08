@@ -273,6 +273,8 @@ public struct RecoverySnapshot: Codable, Sendable, Equatable {
     public let owner: String
     public let serviceOrder: [String]
     public let additionalRoutesByService: [String: [String]]
+    /// Network services that were disabled (`*`-prefixed) before mutation so rollback restores enabled/disabled state (R4).
+    public let disabledServices: [String]
     public let verified: Bool
 
     public init(
@@ -282,6 +284,7 @@ public struct RecoverySnapshot: Codable, Sendable, Equatable {
         owner: String,
         serviceOrder: [String],
         additionalRoutesByService: [String: [String]],
+        disabledServices: [String] = [],
         verified: Bool = false
     ) {
         self.schemaVersion = schemaVersion
@@ -290,6 +293,7 @@ public struct RecoverySnapshot: Codable, Sendable, Equatable {
         self.owner = owner
         self.serviceOrder = serviceOrder
         self.additionalRoutesByService = additionalRoutesByService
+        self.disabledServices = disabledServices
         self.verified = verified
     }
 }

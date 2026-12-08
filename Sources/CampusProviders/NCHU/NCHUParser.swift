@@ -98,32 +98,63 @@ public enum NCHUHTMLParser {
         parseTop1000WithStatus(html: html, targetIP: targetIP).matchedEntry
     }
 
-    /// Parses NCHU blocklist HTML. When `targetIP` is provided and the page contains IP entries,
-    /// requires an exact IP match so another host's block does not falsely flag this Mac (P0-3).
-    public static func parseBlocklist(html: String, targetIP: String? = nil, observedAt: Date) -> NCHUBlockStatus {
-        guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    /// Parses NCHU blocklist HTML with row-level IP correlation (R2).
+    /// Requires non-empty `targetIP`; if the page lists IPs, the exact `targetIP` and `<font color=red>`
+    /// MUST appear in the same `<tr>` row (or same line when no table rows exist) so a header showing
+    /// "Your IP" plus another host's block row cannot trigger a false positive.
+    public static func parseBlocklist(html: String, targetIP: String?, observedAt: Date) -> NCHUBlockStatus {
+        guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let targetIP, !targetIP.isEmpty else {
             return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: observedAt, freshness: .unknown)
         }
 
-        let ipRegex = try? NSRegularExpression(pattern: #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#)
-        let nsHTML = html as NSString
-        let pageContainsIPs = (ipRegex?.firstMatch(in: html, range: NSRange(location: 0, length: nsHTML.length)) != nil)
+        let escapedIP = NSRegularExpression.escapedPattern(for: targetIP)
+        let exactIPPattern = "(?<![0-9.])\(escapedIP)(?![0-9.])"
 
-        if let targetIP, !targetIP.isEmpty, pageContainsIPs {
-            let escapedIP = NSRegularExpression.escapedPattern(for: targetIP)
-            let exactPattern = "(?<![0-9.])\(escapedIP)(?![0-9.])"
-            let matchesSelf = html.range(of: exactPattern, options: .regularExpression) != nil
-            guard matchesSelf else {
+        func extractRedText(in segment: String) -> String? {
+            guard let start = segment.range(of: "<font color=red>", options: .caseInsensitive),
+                  let end = segment[start.upperBound...].range(of: "</font>", options: .caseInsensitive) else {
+                return nil
+            }
+            let content = String(segment[start.upperBound..<end.lowerBound])
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return content.isEmpty ? nil : content
+        }
+
+        // 1. If HTML contains <tr> rows, require exact IP + red text inside the SAME <tr> row.
+        if let trRegex = try? NSRegularExpression(pattern: #"<tr\b[^>]*>.*?</tr>"#, options: [.dotMatchesLineSeparators, .caseInsensitive]) {
+            let nsHTML = html as NSString
+            let rows = trRegex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+            if !rows.isEmpty {
+                for match in rows {
+                    let rowHTML = nsHTML.substring(with: match.range)
+                    if rowHTML.range(of: exactIPPattern, options: .regularExpression) != nil,
+                       let reason = extractRedText(in: rowHTML) {
+                        return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+                    }
+                }
                 return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: observedAt, freshness: .fresh)
             }
         }
 
-        if let start = html.range(of: "<font color=red>", options: .caseInsensitive),
-           let end = html[start.upperBound...].range(of: "</font>", options: .caseInsensitive) {
-            let content = String(html[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !content.isEmpty {
-                return NCHUBlockStatus(isBlocked: true, reason: content, observedAt: observedAt, freshness: .fresh)
+        // 2. Line-level correlation fallback when page has no <tr> table markup.
+        let ipRegex = try? NSRegularExpression(pattern: #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#)
+        let nsHTML = html as NSString
+        let pageContainsIPs = (ipRegex?.firstMatch(in: html, range: NSRange(location: 0, length: nsHTML.length)) != nil)
+        if pageContainsIPs {
+            for line in html.components(separatedBy: .newlines) {
+                if line.range(of: exactIPPattern, options: .regularExpression) != nil,
+                   let reason = extractRedText(in: line) {
+                    return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+                }
             }
+            return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: observedAt, freshness: .fresh)
+        }
+
+        // 3. Personalized page without any IP literals: check red text directly.
+        if let reason = extractRedText(in: html) {
+            return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
         }
         return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: observedAt, freshness: .fresh)
     }

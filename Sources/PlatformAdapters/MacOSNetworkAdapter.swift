@@ -16,6 +16,11 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
         return Self.parseServiceList(out)
     }
 
+    public func currentDisabledServices() async throws -> [String] {
+        let out = try runChecked(arguments: ["-listallnetworkservices"])
+        return Self.parseDisabledServices(out)
+    }
+
     public func currentAdditionalRoutes(service: String) async throws -> [String] {
         let out = try runChecked(arguments: ["-getadditionalroutes", service])
         return Self.parseAdditionalRoutes(out)
@@ -49,6 +54,10 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
         _ = try runChecked(arguments: ["-setnetworkserviceenabled", service, "on"])
     }
 
+    public func disableService(_ service: String) async throws {
+        _ = try runChecked(arguments: ["-setnetworkserviceenabled", service, "off"])
+    }
+
     // MARK: - Deterministic Parsers (unit-testable without host mutation)
 
     public static func parseServiceList(_ output: String) -> [String] {
@@ -58,6 +67,15 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !$0.hasPrefix("An asterisk") }
             .map { $0.hasPrefix("*") ? String($0.dropFirst()).trimmingCharacters(in: .whitespaces) : $0 }
+            .filter { !$0.isEmpty }
+    }
+
+    public static func parseDisabledServices(_ output: String) -> [String] {
+        output
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.hasPrefix("*") }
+            .map { String($0.dropFirst()).trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
     }
 

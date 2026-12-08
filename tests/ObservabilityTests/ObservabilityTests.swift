@@ -78,16 +78,26 @@ final class ObservabilityTests: XCTestCase {
         // P1-13: Overflow byte string clamps safely without trapping
         XCTAssertEqual(NCHUHTMLParser.parseByteUnit("1e30 GB"), UInt64.max)
 
-        // P0-3: Public blocklist with another host's IP must NOT flag our IP
-        let publicListHTML = "<html><body>140.120.1.99 <font color=red>P2P 違規鎖卡 6 小時</font></body></html>"
-        let notSelf = NCHUHTMLParser.parseBlocklist(html: publicListHTML, targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        // P0-3 & R2: Public blocklist with "Your IP" header + another host's red row must NOT flag self
+        let headerPlusOtherRowHTML = """
+        <html><body>
+        <p>您的 IP: 140.120.1.1</p>
+        <table>
+          <tr><td>140.120.1.99</td><td><font color=red>P2P 違規鎖卡 6 小時</font></td></tr>
+        </table>
+        </body></html>
+        """
+        let notSelf = NCHUHTMLParser.parseBlocklist(html: headerPlusOtherRowHTML, targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertFalse(notSelf.isBlocked)
         XCTAssertEqual(notSelf.freshness, .fresh)
 
-        let matchedSelf = NCHUHTMLParser.parseBlocklist(html: publicListHTML, targetIP: "140.120.1.99", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        let matchedSelf = NCHUHTMLParser.parseBlocklist(html: headerPlusOtherRowHTML, targetIP: "140.120.1.99", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertTrue(matchedSelf.isBlocked)
         XCTAssertEqual(matchedSelf.reason, "P2P 違規鎖卡 6 小時")
         XCTAssertEqual(matchedSelf.freshness, .fresh)
+
+        let missingIP = NCHUHTMLParser.parseBlocklist(html: headerPlusOtherRowHTML, targetIP: nil, observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertEqual(missingIP.freshness, .unknown)
 
         let emptyResp = NCHUHTMLParser.parseBlocklist(html: "   ", targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertEqual(emptyResp.freshness, .unknown)

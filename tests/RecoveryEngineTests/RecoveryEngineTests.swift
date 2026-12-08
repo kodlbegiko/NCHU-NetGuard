@@ -172,6 +172,7 @@ final class RecoveryEngineTests: XCTestCase {
         *Thunderbolt Bridge
         """
         XCTAssertEqual(MacOSNetworkAdapter.parseServiceList(servicesOutput), ["USB 10/100/1000 LAN", "Wi-Fi", "Thunderbolt Bridge"])
+        XCTAssertEqual(MacOSNetworkAdapter.parseDisabledServices(servicesOutput), ["Thunderbolt Bridge"])
 
         XCTAssertEqual(
             MacOSNetworkAdapter.parseAdditionalRoutes("There are no additional IP routes on Wi-Fi."),

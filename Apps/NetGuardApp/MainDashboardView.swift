@@ -147,8 +147,10 @@ struct MainDashboardView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         if let banner = viewModel.statusBannerMessage {
+                            let bannerTint = viewModel.statusBannerIsError ? dangerRed : safeEmerald
                             HStack(spacing: 8) {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(safeEmerald)
+                                Image(systemName: viewModel.statusBannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                    .foregroundStyle(bannerTint)
                                 Text(banner).font(.caption)
                                 Spacer()
                                 Button(viewModel.t("關閉", "Dismiss")) { viewModel.statusBannerMessage = nil }
@@ -156,7 +158,7 @@ struct MainDashboardView: View {
                                     .font(.caption)
                             }
                             .padding(10)
-                            .background(safeEmerald.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(bannerTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
 
                         switch selectedSection {
@@ -434,11 +436,18 @@ struct MainDashboardView: View {
                         }
 
                         if let quota = viewModel.reconciledQuota {
+                            let localStale = (quota.localFreshness == .stale)
+                            let pillText: String = localStale
+                                ? "LOCAL STALE"
+                                : (quota.providerFreshness == .fresh ? "SYNCED" : quota.providerFreshness.rawValue.uppercased())
+                            let pillTint: Color = localStale
+                                ? warnAmber
+                                : (quota.providerFreshness == .fresh ? safeEmerald : warnAmber)
                             metricRow(
                                 label: viewModel.t("本機 / 校方資料", "Local / Campus Data"),
-                                value: "\(viewModel.t("本機", "Local")) \(quota.localFreshness.rawValue) • \(viewModel.t("校方", "Campus")) \(quota.providerFreshness.rawValue)",
-                                pillText: quota.providerFreshness == .fresh ? "SYNCED" : "UNKNOWN",
-                                pillTint: quota.providerFreshness == .fresh ? safeEmerald : warnAmber
+                                value: "\(viewModel.t("本機", "Local")) \(quota.localFreshness.rawValue)\(localStale ? viewModel.t(" (估計下限)", " (lower bound)") : "") • \(viewModel.t("校方", "Campus")) \(quota.providerFreshness.rawValue)",
+                                pillText: pillText,
+                                pillTint: pillTint
                             )
                         }
 
@@ -468,7 +477,8 @@ struct MainDashboardView: View {
                     Spacer()
                     if let ratio = dimension.usageRatio {
                         StatusPill(text: String(format: "%.1f%%", ratio * 100), tint: tintForAlert(dimension.alertLevel, fallback: accent))
-                    } else if viewModel.selectedProfileChoice == .unclassified {
+                    } else if dimension.limitBytes != nil || dimension.alertLevel == .unknown || viewModel.selectedProfileChoice == .unclassified {
+                        // R5: Metered profile with unknown usage MUST show Unknown, never green Unmetered
                         StatusPill(text: viewModel.t("未確認", "Unknown"), tint: warnAmber)
                     } else {
                         StatusPill(text: viewModel.t("無上限", "Unmetered"), tint: safeEmerald)
@@ -650,7 +660,7 @@ struct MainDashboardView: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text(viewModel.t("應用程式耗流排行（nettop 歸因）", "Top App Traffic (nettop Attribution)"))
+                        Text(viewModel.t("應用程式耗流排行（自程序啟動累計，nettop）", "Top App Traffic (Since Process Launch, nettop)"))
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Button(viewModel.t("立即採樣", "Sample Now")) {

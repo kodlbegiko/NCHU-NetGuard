@@ -81,6 +81,20 @@ public actor TransactionalRecoveryCoordinator {
 
     /// Explicitly restores the pending snapshot from disk and exits Safe Mode on verified recovery.
     public func recoverFromPendingSnapshot() async throws -> TransactionResult {
+        if isTransactionInFlight {
+            let evt = EventRecord(
+                id: UUID().uuidString,
+                timestamp: nowProvider(),
+                category: .recovery,
+                reason: "Deferred crash recovery: another transaction is in flight",
+                outcome: .deferred
+            )
+            eventLog.append(evt)
+            return TransactionResult(outcome: .deferred, snapshot: nil, event: evt, enteredSafeMode: isInSafeMode)
+        }
+        isTransactionInFlight = true
+        defer { isTransactionInFlight = false }
+
         guard let pending = try await snapshotStore.loadPending() else {
             let evt = EventRecord(
                 id: UUID().uuidString,
@@ -122,7 +136,9 @@ public actor TransactionalRecoveryCoordinator {
         }
     }
 
-    public func exitSafeModeManually() {
+    @discardableResult
+    public func exitSafeModeManually() -> Bool {
+        guard !isTransactionInFlight else { return false }
         isInSafeMode = false
         eventLog.append(
             EventRecord(
@@ -133,6 +149,7 @@ public actor TransactionalRecoveryCoordinator {
                 outcome: .observed
             )
         )
+        return true
     }
 
     public func execute(_ request: MutationRequest) async -> TransactionResult {
@@ -276,6 +293,7 @@ public actor TransactionalRecoveryCoordinator {
 
     private func captureSnapshot(transactionID: String, targetService: String?) async throws -> RecoverySnapshot {
         let services = try await adapter.currentServiceOrder()
+        let disabled = try await adapter.currentDisabledServices()
         var routesMap: [String: [String]] = [:]
         var servicesToInspect = Set(services)
         if let targetService, !targetService.isEmpty {
@@ -290,6 +308,7 @@ public actor TransactionalRecoveryCoordinator {
             owner: "TransactionalRecoveryCoordinator",
             serviceOrder: services,
             additionalRoutesByService: routesMap,
+            disabledServices: disabled,
             verified: true
         )
     }
@@ -364,6 +383,10 @@ public actor TransactionalRecoveryCoordinator {
             } else {
                 try await adapter.setAdditionalRoutes(service: service, routes: routes)
             }
+        }
+        // Restore previously disabled services so `enableService` rollback never leaves unrelated services enabled (R4)
+        for disabledSvc in snapshot.disabledServices {
+            try await adapter.disableService(disabledSvc)
         }
     }
 }

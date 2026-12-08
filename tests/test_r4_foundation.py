@@ -66,6 +66,16 @@ class TestStaticSafetyChecks(unittest.TestCase):
         for line in expected_defaults:
             self.assertIn(line, swift_src)
 
+        vm_src = (REPO_ROOT / "Apps" / "NetGuardApp" / "NetGuardViewModel.swift").read_text(encoding="utf-8")
+        for line in (
+            "public var autoFailoverEnabled: Bool = false",
+            "public var splitRoutingEnabled: Bool = false",
+            "public var lidGuardEnabled: Bool = false",
+            "public var p2pAutoTerminateEnabled: Bool = false",
+        ):
+            self.assertIn(line, vm_src)
+        self.assertNotIn('"140.120.1.2"', vm_src)
+
     def test_makefile_has_install_uninstall_test_targets(self):
         mk = MAKEFILE.read_text(encoding="utf-8")
         for target in ("build:", "install:", "uninstall:", "test:"):
