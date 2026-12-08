@@ -57,18 +57,16 @@ private struct GlassCard<Content: View>: View {
     }
 
     var body: some View {
-        content
+        let fillColor: Color = colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.88)
+        let strokeColor: Color = colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.07)
+        let shadowColor: Color = Color.black.opacity(colorScheme == .dark ? 0.22 : 0.05)
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return content
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.88))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.07), lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 10, x: 0, y: 4)
+            .background(shape.fill(fillColor))
+            .overlay(shape.stroke(strokeColor, lineWidth: 1))
+            .shadow(color: shadowColor, radius: 10, x: 0, y: 4)
     }
 }
 
@@ -211,16 +209,21 @@ struct MainDashboardView: View {
     }
 
     private var ambientBackground: some View {
-        ZStack {
-            (colorScheme == .dark ? Color(red: 0.05, green: 0.07, blue: 0.10) : Color(red: 0.94, green: 0.96, blue: 0.98))
+        let baseColor: Color = colorScheme == .dark
+            ? Color(red: 0.05, green: 0.07, blue: 0.10)
+            : Color(red: 0.94, green: 0.96, blue: 0.98)
+        let topGlow: Color = downloadBlue.opacity(colorScheme == .dark ? 0.11 : 0.08)
+        let bottomGlow: Color = uploadMagenta.opacity(colorScheme == .dark ? 0.07 : 0.04)
+        return ZStack {
+            baseColor
             RadialGradient(
-                colors: [downloadBlue.opacity(colorScheme == .dark ? 0.11 : 0.08), .clear],
+                colors: [topGlow, .clear],
                 center: .top,
                 startRadius: 20,
                 endRadius: 420
             )
             RadialGradient(
-                colors: [uploadMagenta.opacity(colorScheme == .dark ? 0.07 : 0.04), .clear],
+                colors: [bottomGlow, .clear],
                 center: .bottomTrailing,
                 startRadius: 20,
                 endRadius: 360
