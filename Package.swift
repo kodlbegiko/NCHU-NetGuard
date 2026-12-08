@@ -22,6 +22,14 @@ let package = Package(
         .library(
             name: "NetworkEngine",
             targets: ["NetworkEngine"]
+        ),
+        .executable(
+            name: "netguard-cli",
+            targets: ["NetGuardCLI"]
+        ),
+        .executable(
+            name: "NetGuardApp",
+            targets: ["NetGuardApp"]
         )
     ],
     targets: [
@@ -43,6 +51,16 @@ let package = Package(
             name: "NetworkEngine",
             dependencies: ["NetGuardCore", "RecoveryEngine"],
             path: "Sources/NetworkEngine"
+        ),
+        .executableTarget(
+            name: "NetGuardCLI",
+            dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine"],
+            path: "Apps/NetGuardCLI"
+        ),
+        .executableTarget(
+            name: "NetGuardApp",
+            dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine", "NetworkEngine"],
+            path: "Apps/NetGuardApp"
         ),
         .testTarget(
             name: "NetGuardCoreTests",
