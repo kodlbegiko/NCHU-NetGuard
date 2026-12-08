@@ -11,6 +11,20 @@ import PredictionEngine
 import RecoveryEngine
 import TrafficEngine
 
+public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
+    case zhHant = "zh-Hant"
+    case en = "en"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .zhHant: return "繁體中文"
+        case .en: return "English"
+        }
+    }
+}
+
 public struct LiveTrendPoint: Identifiable, Sendable {
     public let id: Int
     public let rxBytesPerSec: Double
@@ -24,6 +38,19 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
     case externalUnmetered = "外部網路 / 熱點 (無上限)"
 
     public var id: String { rawValue }
+
+    public func title(for lang: AppLanguage) -> String {
+        switch (self, lang) {
+        case (.unclassified, .zhHant): return "網路歸屬未確認"
+        case (.unclassified, .en): return "Unclassified Network"
+        case (.nchuDormWired, .zhHant): return "興大有線宿網 (11 GiB)"
+        case (.nchuDormWired, .en): return "NCHU Dorm Wired (11 GiB)"
+        case (.nchuCampusWifi, .zhHant): return "興大校園 Wi-Fi (15 GiB)"
+        case (.nchuCampusWifi, .en): return "NCHU Campus Wi-Fi (15 GiB)"
+        case (.externalUnmetered, .zhHant): return "外部網路 / 熱點 (無上限)"
+        case (.externalUnmetered, .en): return "External / Hotspot (Unmetered)"
+        }
+    }
 
     public var quotaProfile: QuotaProfile {
         switch self {
@@ -70,6 +97,16 @@ public final class NetGuardViewModel {
     private var store: SQLiteTrafficStore?
     private var timerTask: Task<Void, Never>?
     private var throughputHistory: [ThroughputSample] = []
+
+    public var language: AppLanguage = AppLanguage(rawValue: UserDefaults.standard.string(forKey: "netguard_language") ?? "") ?? .zhHant {
+        didSet {
+            UserDefaults.standard.set(language.rawValue, forKey: "netguard_language")
+        }
+    }
+
+    public func t(_ zh: String, _ en: String) -> String {
+        language == .en ? en : zh
+    }
 
     public var selectedProfileChoice: NetworkProfileChoice = .nchuDormWired {
         didSet {
@@ -381,16 +418,20 @@ public final class NetGuardViewModel {
         }
     }
 
-    public static func formatDuration(_ seconds: Double) -> String {
+    public static func formatDuration(_ seconds: Double, language: AppLanguage = .zhHant) -> String {
         let mins = seconds / 60.0
         if mins < 60 {
-            return String(format: "約 %.0f 分鐘", max(1, mins))
+            return language == .en
+                ? String(format: "~%.0f min", max(1, mins))
+                : String(format: "約 %.0f 分鐘", max(1, mins))
         }
         let hours = mins / 60.0
         if hours < 24 {
-            return String(format: "約 %.1f 小時", hours)
+            return language == .en
+                ? String(format: "~%.1f hr", hours)
+                : String(format: "約 %.1f 小時", hours)
         }
-        return "> 24 小時（額度充裕）"
+        return language == .en ? "> 24 hr (Ample)" : "> 24 小時（額度充裕）"
     }
 
     public func refreshCampusBlocklist() async {

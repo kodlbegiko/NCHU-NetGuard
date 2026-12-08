@@ -41,7 +41,7 @@ struct MenuBarContentView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("NetGuard")
                         .font(.system(size: 16, weight: .bold))
-                    Text(viewModel.selectedProfileChoice.rawValue)
+                    Text(viewModel.selectedProfileChoice.title(for: viewModel.language))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -58,8 +58,8 @@ struct MenuBarContentView: View {
                         .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("重新整理流量與校方狀態")
-                .accessibilityLabel("重新整理")
+                .help(viewModel.t("重新整理流量與校方狀態", "Refresh traffic and campus status"))
+                .accessibilityLabel(viewModel.t("重新整理", "Refresh"))
             }
 
             HStack(spacing: 6) {
@@ -76,10 +76,14 @@ struct MenuBarContentView: View {
 
     private var headerNoticeText: String {
         if viewModel.selectedProfileChoice == .unclassified {
-            return "網路歸屬未確認，暫不判定剩餘配額。"
+            return viewModel.t("網路歸屬未確認，暫不判定剩餘配額。", "Network unclassified; quota not evaluated yet.")
         }
-        let providerLabel = viewModel.reconciledQuota?.providerFreshness == .fresh ? "校方資料已同步" : "校方資料未知（僅本機估計）"
-        let modeLabel = viewModel.dryRunOnly ? "Dry-Run 觀察模式" : "自動防護啟用"
+        let providerLabel = viewModel.reconciledQuota?.providerFreshness == .fresh
+            ? viewModel.t("校方資料已同步", "Campus synced")
+            : viewModel.t("校方資料未知（僅本機估計）", "Campus unknown (local estimate)")
+        let modeLabel = viewModel.dryRunOnly
+            ? viewModel.t("Dry-Run 觀察模式", "Dry-Run Observe")
+            : viewModel.t("自動防護啟用", "Guard Active")
         return "\(modeLabel) • \(providerLabel)"
     }
 
@@ -95,10 +99,10 @@ struct MenuBarContentView: View {
                     Image(systemName: isNetworkCardExpanded ? "chevron.down" : "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    Text("網路名稱與分類")
+                    Text(viewModel.t("網路名稱與分類", "Network & Classification"))
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text(isNetworkCardExpanded ? "完成" : "編輯")
+                    Text(isNetworkCardExpanded ? viewModel.t("完成", "Done") : viewModel.t("編輯", "Edit"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -108,9 +112,9 @@ struct MenuBarContentView: View {
 
             if isNetworkCardExpanded {
                 Divider().overlay(Color.white.opacity(0.08))
-                Picker("網路分類", selection: $viewModel.selectedProfileChoice) {
+                Picker(viewModel.t("網路分類", "Network Profile"), selection: $viewModel.selectedProfileChoice) {
                     ForEach(NetworkProfileChoice.allCases) { choice in
-                        Text(choice.rawValue).tag(choice)
+                        Text(choice.title(for: viewModel.language)).tag(choice)
                     }
                 }
                 .pickerStyle(.menu)
@@ -119,7 +123,7 @@ struct MenuBarContentView: View {
 
                 let activePhysical = viewModel.interfaceSummaries.filter { $0.kind.isCountedInPhysicalTotal && ($0.rxBytes > 0 || $0.txBytes > 0) }
                 if !activePhysical.isEmpty {
-                    Text("活躍實體網卡：" + activePhysical.map(\.interfaceName).joined(separator: "、"))
+                    Text(viewModel.t("活躍實體網卡：", "Active Physical NICs: ") + activePhysical.map(\.interfaceName).joined(separator: ", "))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -136,12 +140,12 @@ struct MenuBarContentView: View {
     // MARK: - Card 2: 今日全部網路用量（本機觀測）
     private var dailyUsageCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("今日全部網路用量（本機觀測）")
+            Text(viewModel.t("今日全部網路用量（本機觀測）", "Today's Total Usage (Local)"))
                 .font(.subheadline.weight(.semibold))
 
             HStack(alignment: .firstTextBaseline, spacing: 18) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("下載合計")
+                    Text(viewModel.t("下載合計", "Download"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(NetGuardViewModel.formatBytes(viewModel.physicalRxBytes))
@@ -151,7 +155,7 @@ struct MenuBarContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("上傳合計")
+                    Text(viewModel.t("上傳合計", "Upload"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(NetGuardViewModel.formatBytes(viewModel.physicalTxBytes))
@@ -168,15 +172,15 @@ struct MenuBarContentView: View {
                     ProgressView(value: min(max(quota.download.usageRatio ?? 0, 0), 1))
                         .tint(downloadBlue)
                     HStack {
-                        Text("下載剩餘 \(NetGuardViewModel.formatBytes(dlRem))")
+                        Text("\(viewModel.t("下載剩餘", "DL Left")) \(NetGuardViewModel.formatBytes(dlRem))")
                         Spacer()
-                        Text("上傳剩餘 \(NetGuardViewModel.formatBytes(ulRem))")
+                        Text("\(viewModel.t("上傳剩餘", "UL Left")) \(NetGuardViewModel.formatBytes(ulRem))")
                     }
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                 }
             } else {
-                Text("包含今日實體網卡去重觀測（已排除 VPN/虛擬介面）；目前未套用配額上限。")
+                Text(viewModel.t("包含今日實體網卡去重觀測（已排除 VPN/虛擬介面）；目前未套用配額上限。", "Deduplicated physical NIC totals (VPN/virtual excluded); no quota cap applied."))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -194,7 +198,7 @@ struct MenuBarContentView: View {
     private var realtimeTrafficCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("即時流量")
+                Text(viewModel.t("即時流量", "Live Traffic"))
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 if let ping = viewModel.pingLatencyMs {
@@ -214,7 +218,7 @@ struct MenuBarContentView: View {
 
             HStack(spacing: 18) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Label("下載", systemImage: "arrow.down")
+                    Label(viewModel.t("下載", "Download"), systemImage: "arrow.down")
                         .font(.caption)
                         .foregroundStyle(downloadBlue)
                     Text(NetGuardViewModel.formatBitsPerSec(viewModel.physicalRxRate))
@@ -223,7 +227,7 @@ struct MenuBarContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Label("上傳", systemImage: "arrow.up")
+                    Label(viewModel.t("上傳", "Upload"), systemImage: "arrow.up")
                         .font(.caption)
                         .foregroundStyle(uploadMagenta)
                     Text(NetGuardViewModel.formatBitsPerSec(viewModel.physicalTxRate))
@@ -233,11 +237,11 @@ struct MenuBarContentView: View {
             }
 
             HStack {
-                Text("目前網卡・即時趨勢")
+                Text(viewModel.t("目前網卡・即時趨勢", "Active NIC • Live Trend"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("峰值 \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
+                Text("\(viewModel.t("峰值", "Peak")) \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -287,14 +291,14 @@ struct MenuBarContentView: View {
             HStack(spacing: 12) {
                 HStack(spacing: 4) {
                     Rectangle().fill(downloadBlue).frame(width: 10, height: 2)
-                    Text("下載（實線）").foregroundStyle(downloadBlue)
+                    Text(viewModel.t("下載（實線）", "Download (Solid)")).foregroundStyle(downloadBlue)
                 }
                 HStack(spacing: 4) {
                     Rectangle().fill(uploadMagenta).frame(width: 10, height: 2)
-                    Text("上傳（虛線）").foregroundStyle(uploadMagenta)
+                    Text(viewModel.t("上傳（虛線）", "Upload (Dashed)")).foregroundStyle(uploadMagenta)
                 }
                 Spacer()
-                Text("近 60 秒").foregroundStyle(.secondary)
+                Text(viewModel.t("近 60 秒", "Last 60s")).foregroundStyle(.secondary)
             }
             .font(.caption2)
         }
@@ -309,13 +313,13 @@ struct MenuBarContentView: View {
     // MARK: - Bottom 3-Button Action Bar
     private var bottomActionBar: some View {
         HStack(spacing: 8) {
-            bottomBarButton(title: "歷史", systemImage: "chart.bar.xaxis") {
+            bottomBarButton(title: viewModel.t("歷史", "History"), systemImage: "chart.bar.xaxis") {
                 openDashboard(tab: "Analytics")
             }
-            bottomBarButton(title: "管理中心", systemImage: "square.grid.2x2") {
+            bottomBarButton(title: viewModel.t("管理中心", "Dashboard"), systemImage: "square.grid.2x2") {
                 openDashboard(tab: "Overview")
             }
-            bottomBarButton(title: "設定", systemImage: "gearshape") {
+            bottomBarButton(title: viewModel.t("設定", "Settings"), systemImage: "gearshape") {
                 openDashboard(tab: "Automation")
             }
         }

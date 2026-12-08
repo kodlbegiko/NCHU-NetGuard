@@ -17,14 +17,20 @@ enum DashboardSection: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var localizedTitle: String {
-        switch self {
-        case .overview: return "總覽"
-        case .analytics: return "歷史統計"
-        case .connections: return "網卡連線"
-        case .applications: return "應用程式"
-        case .automation: return "自動化與設定"
-        case .diagnostics: return "診斷與復原"
+    func title(for lang: AppLanguage) -> String {
+        switch (self, lang) {
+        case (.overview, .zhHant): return "總覽"
+        case (.overview, .en): return "Overview"
+        case (.analytics, .zhHant): return "歷史統計"
+        case (.analytics, .en): return "Analytics"
+        case (.connections, .zhHant): return "網卡連線"
+        case (.connections, .en): return "Connections"
+        case (.applications, .zhHant): return "應用程式"
+        case (.applications, .en): return "Applications"
+        case (.automation, .zhHant): return "自動化與設定"
+        case (.automation, .en): return "Settings"
+        case (.diagnostics, .zhHant): return "診斷與復原"
+        case (.diagnostics, .en): return "Diagnostics"
         }
     }
 
@@ -119,7 +125,7 @@ struct MainDashboardView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("NetGuard")
                             .font(.system(size: 15, weight: .bold))
-                        Text("管理中心 v4.5")
+                        Text(viewModel.t("管理中心 v4.5", "Dashboard v4.5"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -129,7 +135,7 @@ struct MainDashboardView: View {
                 .padding(.vertical, 12)
 
                 List(DashboardSection.allCases, selection: $selectedSection) { section in
-                    Label(section.localizedTitle, systemImage: section.systemImage)
+                    Label(section.title(for: viewModel.language), systemImage: section.systemImage)
                         .font(.subheadline.weight(.medium))
                         .padding(.vertical, 3)
                         .tag(section)
@@ -147,7 +153,7 @@ struct MainDashboardView: View {
                                 Image(systemName: "checkmark.circle.fill").foregroundStyle(safeEmerald)
                                 Text(banner).font(.caption)
                                 Spacer()
-                                Button("關閉") { viewModel.statusBannerMessage = nil }
+                                Button(viewModel.t("關閉", "Dismiss")) { viewModel.statusBannerMessage = nil }
                                     .buttonStyle(.borderless)
                                     .font(.caption)
                             }
@@ -173,21 +179,21 @@ struct MainDashboardView: View {
                     .padding(22)
                 }
             }
-            .navigationTitle(selectedSection.localizedTitle)
+            .navigationTitle(selectedSection.title(for: viewModel.language))
             .toolbar {
                 ToolbarItemGroup {
                     Button {
                         viewModel.refreshNow()
                         Task { await viewModel.loadHistoryAndRefreshProviders() }
                     } label: {
-                        Label("重新整理", systemImage: "arrow.clockwise")
+                        Label(viewModel.t("重新整理", "Refresh"), systemImage: "arrow.clockwise")
                     }
                     Button {
                         NSApp.terminate(nil)
                     } label: {
-                        Label("退出", systemImage: "power")
+                        Label(viewModel.t("退出", "Quit"), systemImage: "power")
                     }
-                    .help("退出 NCHU-NetGuard")
+                    .help(viewModel.t("退出 NCHU-NetGuard", "Quit NCHU-NetGuard"))
                 }
             }
         }
@@ -232,37 +238,37 @@ struct MainDashboardView: View {
                     IconBubble(systemName: "shield.lefthalf.filled", tint: downloadBlue)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
-                            Text(viewModel.selectedProfileChoice.rawValue)
+                            Text(viewModel.selectedProfileChoice.title(for: viewModel.language))
                                 .font(.title3.weight(.bold))
                             StatusPill(
-                                text: viewModel.dryRunOnly ? "Dry-Run 觀察模式" : "自動防護啟用",
+                                text: viewModel.dryRunOnly ? viewModel.t("Dry-Run 觀察模式", "Dry-Run Observe") : viewModel.t("自動防護啟用", "Guard Active"),
                                 tint: viewModel.dryRunOnly ? downloadBlue : safeEmerald
                             )
                             if viewModel.hasPendingRecoverySnapshot {
-                                StatusPill(text: "Safe Mode 建議", tint: dangerRed)
+                                StatusPill(text: viewModel.t("Safe Mode 建議", "Safe Mode Advised"), tint: dangerRed)
                             }
                         }
-                        Text("64-bit 實體網卡去重統計（自動排除 VPN / 虛擬介面）")
+                        Text(viewModel.t("64-bit 實體網卡去重統計（自動排除 VPN / 虛擬介面）", "64-bit physical NIC accounting (VPN & virtual tunnels deduplicated)"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Picker("網路分類", selection: $viewModel.selectedProfileChoice) {
+                    Picker(viewModel.t("網路分類", "Network"), selection: $viewModel.selectedProfileChoice) {
                         ForEach(NetworkProfileChoice.allCases) { choice in
-                            Text(choice.rawValue).tag(choice)
+                            Text(choice.title(for: viewModel.language)).tag(choice)
                         }
                     }
                     .pickerStyle(.menu)
-                    .frame(width: 200)
+                    .frame(width: 210)
                 }
             }
 
             // 3 Hero Quota KPI Cards
             if let quota = viewModel.reconciledQuota {
                 HStack(spacing: 14) {
-                    quotaKPICard(title: "下載配額", icon: "arrow.down.circle.fill", accent: downloadBlue, dimension: quota.download)
-                    quotaKPICard(title: "上傳配額", icon: "arrow.up.circle.fill", accent: uploadMagenta, dimension: quota.upload)
-                    quotaKPICard(title: "今日總計", icon: "chart.pie.fill", accent: totalIndigo, dimension: quota.total)
+                    quotaKPICard(title: viewModel.t("下載配額", "Download Quota"), icon: "arrow.down.circle.fill", accent: downloadBlue, dimension: quota.download)
+                    quotaKPICard(title: viewModel.t("上傳配額", "Upload Quota"), icon: "arrow.up.circle.fill", accent: uploadMagenta, dimension: quota.upload)
+                    quotaKPICard(title: viewModel.t("今日總計", "Today's Total"), icon: "chart.pie.fill", accent: totalIndigo, dimension: quota.total)
                 }
             }
 
@@ -273,9 +279,9 @@ struct MainDashboardView: View {
                         HStack(spacing: 8) {
                             IconBubble(systemName: "waveform.path.ecg", tint: safeEmerald)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("連線品質與即時測速")
+                                Text(viewModel.t("連線品質與即時測速", "Connection Quality & Speed Test"))
                                     .font(.subheadline.weight(.semibold))
-                                Text("探測目標 1.1.1.1 • 點擊測速才會消耗 1 MiB 探測流量")
+                                Text(viewModel.t("探測目標 1.1.1.1 • 點擊測速才會消耗 1 MiB 探測流量", "Target 1.1.1.1 • Speed test runs on demand only (1 MiB)"))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -283,7 +289,7 @@ struct MainDashboardView: View {
                         Spacer()
                         if let score = viewModel.linkQualityScore {
                             StatusPill(
-                                text: "品質 \(score.score) / 100",
+                                text: "\(viewModel.t("品質", "Score")) \(score.score) / 100",
                                 tint: score.score >= 80 ? safeEmerald : (score.score >= 50 ? warnAmber : dangerRed)
                             )
                         }
@@ -296,7 +302,7 @@ struct MainDashboardView: View {
                                 } else {
                                     Image(systemName: "speedometer")
                                 }
-                                Text(viewModel.isRunningSpeedTest ? "測速中..." : "一鍵測速")
+                                Text(viewModel.isRunningSpeedTest ? viewModel.t("測速中...", "Testing...") : viewModel.t("一鍵測速", "Speed Test"))
                             }
                             .font(.caption.weight(.medium))
                         }
@@ -307,23 +313,23 @@ struct MainDashboardView: View {
 
                     HStack(spacing: 12) {
                         qualityMiniMetric(
-                            title: "Ping 延遲",
-                            value: viewModel.pingLatencyMs.map { String(format: "%.1f ms", $0) } ?? "偵測中",
+                            title: viewModel.t("Ping 延遲", "Ping Latency"),
+                            value: viewModel.pingLatencyMs.map { String(format: "%.1f ms", $0) } ?? viewModel.t("偵測中", "Probing"),
                             tint: (viewModel.pingLatencyMs ?? 999) < 40 ? safeEmerald : ((viewModel.pingLatencyMs ?? 999) < 120 ? warnAmber : dangerRed)
                         )
                         qualityMiniMetric(
-                            title: "抖動 Jitter",
+                            title: viewModel.t("抖動 Jitter", "Jitter"),
                             value: viewModel.pingJitterMs.map { String(format: "%.1f ms", $0) } ?? "—",
                             tint: downloadBlue
                         )
                         qualityMiniMetric(
-                            title: "封包遺失",
+                            title: viewModel.t("封包遺失", "Packet Loss"),
                             value: viewModel.packetLossPercent.map { String(format: "%.0f%%", $0) } ?? "—",
                             tint: (viewModel.packetLossPercent ?? 0) == 0 ? safeEmerald : dangerRed
                         )
                         qualityMiniMetric(
-                            title: "下載測速",
-                            value: viewModel.speedTestDownloadMbps.map { String(format: "%.1f Mbps", $0) } ?? "未測速",
+                            title: viewModel.t("下載測速", "Download Speed"),
+                            value: viewModel.speedTestDownloadMbps.map { String(format: "%.1f Mbps", $0) } ?? viewModel.t("未測速", "Not Run"),
                             tint: totalIndigo
                         )
                     }
@@ -331,9 +337,9 @@ struct MainDashboardView: View {
                     Divider().overlay(Color.white.opacity(0.08))
 
                     HStack(spacing: 18) {
-                        Label("網卡 \(viewModel.primaryInterfaceName)", systemImage: "cable.connector")
+                        Label("\(viewModel.t("網卡", "NIC")) \(viewModel.primaryInterfaceName)", systemImage: "cable.connector")
                         Label("IP \(viewModel.localIPv4)", systemImage: "network")
-                        Label("閘道 \(viewModel.defaultGateway)", systemImage: "arrow.triangle.turn.up.right.diamond")
+                        Label("\(viewModel.t("閘道", "Gateway")) \(viewModel.defaultGateway)", systemImage: "arrow.triangle.turn.up.right.diamond")
                         if let firstDNS = viewModel.dnsServers.first {
                             Label("DNS \(firstDNS)", systemImage: "server.rack")
                         }
@@ -349,10 +355,10 @@ struct MainDashboardView: View {
                 GlassCard {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("即時流量趨勢（近 60 秒）")
+                            Text(viewModel.t("即時流量趨勢（近 60 秒）", "Live Traffic Trend (Last 60s)"))
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Text("峰值 \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
+                            Text("\(viewModel.t("峰值", "Peak")) \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -403,13 +409,13 @@ struct MainDashboardView: View {
 
                 GlassCard {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("智慧預測與校方同步狀態")
+                        Text(viewModel.t("智慧預測與校方同步狀態", "Forecast & Campus Sync"))
                             .font(.subheadline.weight(.semibold))
 
                         if let fc = viewModel.forecast {
                             metricRow(
-                                label: "耗盡預估",
-                                value: fc.estimatedSecondsToQuota.map { NetGuardViewModel.formatDuration($0) } ?? "未知",
+                                label: viewModel.t("耗盡預估", "Estimated Depletion"),
+                                value: fc.estimatedSecondsToQuota.map { NetGuardViewModel.formatDuration($0, language: viewModel.language) } ?? viewModel.t("未知", "Unknown"),
                                 pillText: fc.confidence.rawValue.uppercased(),
                                 pillTint: fc.confidence == .unknown ? warnAmber : downloadBlue
                             )
@@ -417,8 +423,8 @@ struct MainDashboardView: View {
 
                         if let an = viewModel.anomaly {
                             metricRow(
-                                label: "突波異常偵測",
-                                value: an.isAnomaly ? "偵測到高耗流突波" : "正常平穩",
+                                label: viewModel.t("突波異常偵測", "Spike Anomaly"),
+                                value: an.isAnomaly ? viewModel.t("偵測到高耗流突波", "Traffic spike detected") : viewModel.t("正常平穩", "Normal"),
                                 pillText: an.isAnomaly ? "ALERT" : "NORMAL",
                                 pillTint: an.isAnomaly ? dangerRed : safeEmerald
                             )
@@ -426,20 +432,20 @@ struct MainDashboardView: View {
 
                         if let quota = viewModel.reconciledQuota {
                             metricRow(
-                                label: "本機 / 校方資料",
-                                value: "本機 \(quota.localFreshness.rawValue) • 校方 \(quota.providerFreshness.rawValue)",
+                                label: viewModel.t("本機 / 校方資料", "Local / Campus Data"),
+                                value: "\(viewModel.t("本機", "Local")) \(quota.localFreshness.rawValue) • \(viewModel.t("校方", "Campus")) \(quota.providerFreshness.rawValue)",
                                 pillText: quota.providerFreshness == .fresh ? "SYNCED" : "UNKNOWN",
                                 pillTint: quota.providerFreshness == .fresh ? safeEmerald : warnAmber
                             )
                         }
 
                         let blockLabel: String = {
-                            guard let b = viewModel.blockStatus else { return "尚未檢測" }
-                            if b.freshness != .fresh { return "狀態未知（TLS/連線失敗）" }
-                            return b.isBlocked ? "遭校方封鎖：\(b.reason ?? "")" : "未見鎖卡紀錄"
+                            guard let b = viewModel.blockStatus else { return viewModel.t("尚未檢測", "Not checked") }
+                            if b.freshness != .fresh { return viewModel.t("狀態未知（TLS/連線失敗）", "Unknown (TLS / Network error)") }
+                            return b.isBlocked ? "\(viewModel.t("遭校方封鎖：", "Blocked: "))\(b.reason ?? "")" : viewModel.t("未見鎖卡紀錄", "Not listed")
                         }()
                         metricRow(
-                            label: "計中鎖卡名單",
+                            label: viewModel.t("計中鎖卡名單", "Campus Blocklist"),
                             value: blockLabel,
                             pillText: (viewModel.blockStatus?.isBlocked == true) ? "BLOCKED" : (viewModel.blockStatus?.freshness == .fresh ? "OK" : "UNKNOWN"),
                             pillTint: (viewModel.blockStatus?.isBlocked == true) ? dangerRed : (viewModel.blockStatus?.freshness == .fresh ? safeEmerald : warnAmber)
@@ -460,7 +466,7 @@ struct MainDashboardView: View {
                     if let ratio = dimension.usageRatio {
                         StatusPill(text: String(format: "%.1f%%", ratio * 100), tint: tintForAlert(dimension.alertLevel, fallback: accent))
                     } else {
-                        StatusPill(text: "無上限", tint: safeEmerald)
+                        StatusPill(text: viewModel.t("無上限", "Unmetered"), tint: safeEmerald)
                     }
                 }
 
@@ -472,11 +478,11 @@ struct MainDashboardView: View {
                     .tint(tintForAlert(dimension.alertLevel, fallback: accent))
 
                 if let rem = dimension.conservativeRemainingBytes {
-                    Text("剩餘 \(NetGuardViewModel.formatBytes(rem))")
+                    Text("\(viewModel.t("剩餘", "Remaining")) \(NetGuardViewModel.formatBytes(rem))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("目前網路未設定配額限制")
+                    Text(viewModel.t("目前網路未設定配額限制", "No quota limit for this profile"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -525,7 +531,7 @@ struct MainDashboardView: View {
             HStack(spacing: 14) {
                 GlassCard {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("今日下載").font(.caption).foregroundStyle(.secondary)
+                        Text(viewModel.t("今日下載", "Today's Download")).font(.caption).foregroundStyle(.secondary)
                         Text(NetGuardViewModel.formatBytes(viewModel.physicalRxBytes))
                             .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(downloadBlue)
@@ -533,7 +539,7 @@ struct MainDashboardView: View {
                 }
                 GlassCard {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("今日上傳").font(.caption).foregroundStyle(.secondary)
+                        Text(viewModel.t("今日上傳", "Today's Upload")).font(.caption).foregroundStyle(.secondary)
                         Text(NetGuardViewModel.formatBytes(viewModel.physicalTxBytes))
                             .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(uploadMagenta)
@@ -541,8 +547,8 @@ struct MainDashboardView: View {
                 }
                 GlassCard {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("已保存天數 (SQLite)").font(.caption).foregroundStyle(.secondary)
-                        Text("\(viewModel.dailyHistoryRows.count) 天")
+                        Text(viewModel.t("已保存天數 (SQLite)", "Days Recorded (SQLite)")).font(.caption).foregroundStyle(.secondary)
+                        Text("\(viewModel.dailyHistoryRows.count) \(viewModel.t("天", "days"))")
                             .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(totalIndigo)
                     }
@@ -552,20 +558,20 @@ struct MainDashboardView: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("每日實體流量趨勢（MiB）")
+                        Text(viewModel.t("每日實體流量趨勢（MiB）", "Daily Physical Traffic Trend (MiB)"))
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Button {
                             Task { await viewModel.copyCSVToClipboard() }
                         } label: {
-                            Label("複製 365 日 CSV", systemImage: "doc.on.doc")
+                            Label(viewModel.t("複製 365 日 CSV", "Copy 365-Day CSV"), systemImage: "doc.on.doc")
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
                     }
 
                     if viewModel.dailyHistoryRows.isEmpty {
-                        Text("目前 SQLite 尚無歷史紀錄，持續運行後將自動累計。")
+                        Text(viewModel.t("目前 SQLite 尚無歷史紀錄，持續運行後將自動累計。", "No SQLite history rows yet."))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 24)
                     } else {
@@ -592,7 +598,7 @@ struct MainDashboardView: View {
         GlassCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("各網卡 64-bit 即時計數（VPN 與虛擬介面自動去重）")
+                    Text(viewModel.t("各網卡 64-bit 即時計數（VPN 與虛擬介面自動去重）", "Per-Interface 64-bit Counters (VPN & Virtual Deduplicated)"))
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     StatusPill(text: "NET_RT_IFLIST2", tint: downloadBlue)
@@ -610,7 +616,7 @@ struct MainDashboardView: View {
                             .font(.body.monospaced().weight(.semibold))
                             .frame(width: 72, alignment: .leading)
                         StatusPill(
-                            text: item.kind == .physical ? "實體計入" : (item.kind == .vpnTunnel ? "VPN 去重" : item.kind.rawValue),
+                            text: item.kind == .physical ? viewModel.t("實體計入", "Physical") : (item.kind == .vpnTunnel ? viewModel.t("VPN 去重", "VPN Dedup") : item.kind.rawValue),
                             tint: item.kind.isCountedInPhysicalTotal ? safeEmerald : .secondary
                         )
                         Spacer()
@@ -634,10 +640,10 @@ struct MainDashboardView: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("應用程式耗流排行（nettop 歸因）")
+                        Text(viewModel.t("應用程式耗流排行（nettop 歸因）", "Top App Traffic (nettop Attribution)"))
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Button("立即採樣") {
+                        Button(viewModel.t("立即採樣", "Sample Now")) {
                             Task { await viewModel.sampleAppTraffic() }
                         }
                         .buttonStyle(.bordered)
@@ -650,7 +656,7 @@ struct MainDashboardView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(app.appName).font(.subheadline.weight(.medium))
-                                    StatusPill(text: "信心：\(app.confidence.rawValue)", tint: app.confidence == .high ? safeEmerald : warnAmber)
+                                    StatusPill(text: "\(viewModel.t("信心：", "Conf: "))\(app.confidence.rawValue)", tint: app.confidence == .high ? safeEmerald : warnAmber)
                                     Spacer()
                                     Text(NetGuardViewModel.formatBytes(app.totalBytes))
                                         .font(.caption.monospacedDigit().weight(.semibold))
@@ -662,7 +668,7 @@ struct MainDashboardView: View {
                         }
                         Divider().overlay(Color.white.opacity(0.08))
                         HStack {
-                            Text("未歸因系統流量桶（Unattributed Bucket）")
+                            Text(viewModel.t("未歸因系統流量桶（Unattributed Bucket）", "Unattributed Traffic Bucket"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -671,7 +677,7 @@ struct MainDashboardView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text("尚無應用程式流量樣本，點擊右上角「立即採樣」即可讀取。")
+                        Text(viewModel.t("尚無應用程式流量樣本，點擊右上角「立即採樣」即可讀取。", "No app traffic sample yet. Click Sample Now to read nettop."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
@@ -681,7 +687,7 @@ struct MainDashboardView: View {
 
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("受保護工作流（Opt-In 豁免清單）")
+                    Text(viewModel.t("受保護工作流（Opt-In 豁免清單）", "Protected Workflows (Opt-In)"))
                         .font(.subheadline.weight(.semibold))
                     ForEach(viewModel.protectedWorkflows, id: \.id) { wf in
                         Toggle(isOn: Binding(
@@ -690,7 +696,7 @@ struct MainDashboardView: View {
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(wf.name).font(.subheadline.weight(.medium))
-                                Text("比對關鍵字：\(wf.matchKeywords.joined(separator: ", "))")
+                                Text("\(viewModel.t("比對關鍵字：", "Keywords: "))\(wf.matchKeywords.joined(separator: ", "))")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -702,16 +708,37 @@ struct MainDashboardView: View {
         }
     }
 
-    // MARK: - 5. 自動化與設定 (Automation)
+    // MARK: - 5. 自動化與設定 (Automation & Settings)
     private var automationSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             GlassCard {
                 HStack(spacing: 12) {
+                    IconBubble(systemName: "globe", tint: totalIndigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(viewModel.t("介面語言 / Language", "Language / 介面語言"))
+                            .font(.subheadline.weight(.semibold))
+                        Text(viewModel.t("即時切換選單列與管理中心顯示語言。", "Switch Menu Bar and Dashboard language immediately."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: $viewModel.language) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 170)
+                }
+            }
+
+            GlassCard {
+                HStack(spacing: 12) {
                     IconBubble(systemName: "shield.checkered", tint: viewModel.dryRunOnly ? downloadBlue : warnAmber)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Dry-Run 安全觀察模式")
+                        Text(viewModel.t("Dry-Run 安全觀察模式", "Dry-Run Observe Mode"))
                             .font(.subheadline.weight(.semibold))
-                        Text("開啟時僅記錄決策與提醒，絕不修改 macOS 路由或網路服務順序。")
+                        Text(viewModel.t("開啟時僅記錄決策與提醒，絕不修改 macOS 路由或網路服務順序。", "Observes and logs decisions only; never modifies macOS routes or service order."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -724,35 +751,35 @@ struct MainDashboardView: View {
 
             GlassCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("進階防護開關（預設關閉，需明確授權）")
+                    Text(viewModel.t("進階防護開關（預設關閉，需明確授權）", "Advanced Guards (Default Off, Opt-In Required)"))
                         .font(.subheadline.weight(.semibold))
                     Divider().overlay(Color.white.opacity(0.08))
                     automationToggleRow(
                         icon: "wifi",
                         tint: downloadBlue,
-                        title: "配額將盡時自動切換 Wi-Fi",
-                        subtitle: "執行前自動建立網路快照，失敗自動回滾。",
+                        title: viewModel.t("配額將盡時自動切換 Wi-Fi", "Auto Wi-Fi Failover on Quota Exhaustion"),
+                        subtitle: viewModel.t("執行前自動建立網路快照，失敗自動回滾。", "Captures a pre-action snapshot and rolls back automatically on failure."),
                         isOn: $viewModel.autoFailoverEnabled
                     )
                     automationToggleRow(
                         icon: "arrow.triangle.branch",
                         tint: totalIndigo,
-                        title: "雙網卡智慧分流（Split Routing）",
-                        subtitle: "僅在偵測到有效閘道時套用白名單路由。",
+                        title: viewModel.t("雙網卡智慧分流（Split Routing）", "Dual-Interface Split Routing"),
+                        subtitle: viewModel.t("僅在偵測到有效閘道時套用白名單路由。", "Applies allowlisted routes only when a valid gateway is discovered."),
                         isOn: $viewModel.splitRoutingEnabled
                     )
                     automationToggleRow(
                         icon: "moon.zzz.fill",
                         tint: uploadMagenta,
-                        title: "闔蓋與離座閒置守護",
-                        subtitle: "區分外接螢幕桌面模式，避免誤判休眠。",
+                        title: viewModel.t("闔蓋與離座閒置守護", "Lid & Idle Traffic Guard"),
+                        subtitle: viewModel.t("區分外接螢幕桌面模式，避免誤判休眠。", "Distinguishes clamshell desktop mode from unattended sleep."),
                         isOn: $viewModel.lidGuardEnabled
                     )
                     automationToggleRow(
                         icon: "hand.raised.fill",
                         tint: dangerRed,
-                        title: "P2P 違規軟體溫和結束提醒",
-                        subtitle: "僅發送安全關閉訊號，絕不使用 SIGKILL。",
+                        title: viewModel.t("P2P 違規軟體溫和結束提醒", "P2P Graceful Terminate Guard"),
+                        subtitle: viewModel.t("僅發送安全關閉訊號，絕不使用 SIGKILL。", "Sends graceful terminate requests only; never uses SIGKILL."),
                         isOn: $viewModel.p2pAutoTerminateEnabled
                     )
                 }
@@ -780,13 +807,13 @@ struct MainDashboardView: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("系統與網路即時診斷")
+                        Text(viewModel.t("系統與網路即時診斷", "Live System & Network Diagnostics"))
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Button {
                             viewModel.copyRedactedDiagnosticsToClipboard()
                         } label: {
-                            Label("複製去識別化診斷 JSON", systemImage: "doc.on.doc")
+                            Label(viewModel.t("複製去識別化診斷 JSON", "Copy Redacted Diagnostics JSON"), systemImage: "doc.on.doc")
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
@@ -806,7 +833,7 @@ struct MainDashboardView: View {
                                         StatusPill(text: issue.severity.rawValue.uppercased(), tint: tint)
                                     }
                                     Text(issue.summary).font(.caption)
-                                    Text("建議處理：\(issue.remediation)")
+                                    Text("\(viewModel.t("建議處理：", "Remediation: "))\(issue.remediation)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -820,10 +847,10 @@ struct MainDashboardView: View {
 
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("近期去識別化事件紀錄")
+                    Text(viewModel.t("近期去識別化事件紀錄", "Recent Redacted Events"))
                         .font(.subheadline.weight(.semibold))
                     if viewModel.eventLog.isEmpty {
-                        Text("尚無事件紀錄。")
+                        Text(viewModel.t("尚無事件紀錄。", "No events recorded yet."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
