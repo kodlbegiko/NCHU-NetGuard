@@ -23,6 +23,18 @@ public struct ForecastResult: Codable, Sendable, Equatable {
     public let meanBytesPerSecond: Double?
     public let confidence: ForecastConfidence
     public let reason: String
+
+    public init(
+        estimatedSecondsToQuota: Double?,
+        meanBytesPerSecond: Double?,
+        confidence: ForecastConfidence,
+        reason: String
+    ) {
+        self.estimatedSecondsToQuota = estimatedSecondsToQuota
+        self.meanBytesPerSecond = meanBytesPerSecond
+        self.confidence = confidence
+        self.reason = reason
+    }
 }
 
 public struct AnomalyReport: Codable, Sendable, Equatable {

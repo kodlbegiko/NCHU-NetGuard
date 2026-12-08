@@ -1,4 +1,9 @@
+import AppMonitor
+import Charts
+import DataStore
+import Diagnostics
 import NetGuardCore
+import PredictionEngine
 import SwiftUI
 import TrafficEngine
 
@@ -38,6 +43,19 @@ struct MainDashboardView: View {
         } detail: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let banner = viewModel.statusBannerMessage {
+                        HStack {
+                            Image(systemName: "info.circle")
+                            Text(banner).font(.caption)
+                            Spacer()
+                            Button("Dismiss") { viewModel.statusBannerMessage = nil }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                        }
+                        .padding(8)
+                        .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
                     switch selectedSection {
                     case .overview:
                         overviewSection
@@ -60,13 +78,14 @@ struct MainDashboardView: View {
                 ToolbarItem {
                     Button {
                         viewModel.refreshNow()
+                        Task { await viewModel.loadHistoryAndRefreshProviders() }
                     } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
                 }
             }
         }
-        .frame(minWidth: 720, minHeight: 480)
+        .frame(minWidth: 740, minHeight: 500)
     }
 
     // MARK: - 1. Overview
@@ -84,11 +103,27 @@ struct MainDashboardView: View {
                     }
                 }
 
-                GroupBox("Data Freshness & Confidence") {
+                GroupBox("Forecast & Anomaly Detection (Local Statistics)") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let fc = viewModel.forecast {
+                            if let secs = fc.estimatedSecondsToQuota {
+                                LabeledContent("Estimated Depletion", value: String(format: "%.1f min (%@)", secs / 60.0, fc.confidence.rawValue))
+                            } else {
+                                LabeledContent("Estimated Depletion", value: "Unknown (\(fc.reason))")
+                            }
+                        }
+                        if let an = viewModel.anomaly {
+                            LabeledContent("Traffic Anomaly", value: an.isAnomaly ? "Spike Detected (\(an.reason))" : "Normal (\(an.reason))")
+                        }
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("Data Freshness & Campus Status") {
                     HStack(spacing: 24) {
                         LabeledContent("Local Counters", value: quota.localFreshness.rawValue)
                         LabeledContent("Campus Provider", value: quota.providerFreshness.rawValue)
-                        LabeledContent("Overall Alert", value: quota.overallAlertLevel.rawValue)
+                        LabeledContent("Blocklist", value: viewModel.blockStatus.map { $0.freshness == .fresh ? ($0.isBlocked ? "BLOCKED" : "Not Listed") : "Unknown" } ?? "Unknown")
                     }
                     .padding(6)
                 }
@@ -117,33 +152,34 @@ struct MainDashboardView: View {
         }
     }
 
-    // MARK: - 2. Analytics
+    // MARK: - 2. Analytics (Swift Charts + SQLite History)
     private var analyticsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GroupBox("Today (Physical Interfaces Deduplicated)") {
-                HStack(spacing: 24) {
-                    LabeledContent("RX", value: NetGuardViewModel.formatBytes(viewModel.physicalRxBytes))
-                    LabeledContent("TX", value: NetGuardViewModel.formatBytes(viewModel.physicalTxBytes))
-                    LabeledContent("Total", value: NetGuardViewModel.formatBytes(viewModel.physicalRxBytes &+ viewModel.physicalTxBytes))
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("Daily Physical Traffic Trend (SQLite)") {
+                if viewModel.dailyHistoryRows.isEmpty {
+                    Text("No persisted SQLite traffic rows yet.")
+                        .foregroundStyle(.secondary)
+                        .padding(12)
+                } else {
+                    Chart(viewModel.dailyHistoryRows, id: \.dateKey) { row in
+                        BarMark(
+                            x: .value("Date", String(row.dateKey.suffix(5))),
+                            y: .value("MiB", Double(row.totalBytes) / 1_048_576.0)
+                        )
+                        .foregroundStyle(.blue.gradient)
+                    }
+                    .frame(height: 190)
+                    .padding(8)
+                    .accessibilityLabel("Daily traffic bar chart in mebibytes")
                 }
-                .padding(6)
             }
 
-            GroupBox("Archived Days") {
-                if viewModel.archivedDays.isEmpty {
-                    Text("No completed daily archives yet in this session.")
-                        .foregroundStyle(.secondary)
-                        .padding(6)
-                } else {
-                    ForEach(viewModel.archivedDays, id: \.dateKey) { day in
-                        HStack {
-                            Text(day.dateKey).font(.body.monospaced())
-                            Spacer()
-                            Text("RX \(NetGuardViewModel.formatBytes(day.physicalRxBytes)) / TX \(NetGuardViewModel.formatBytes(day.physicalTxBytes))")
-                                .font(.caption.monospacedDigit())
-                        }
-                        .padding(.vertical, 4)
-                    }
+            HStack {
+                Text("Today RX: \(NetGuardViewModel.formatBytes(viewModel.physicalRxBytes)) • TX: \(NetGuardViewModel.formatBytes(viewModel.physicalTxBytes))")
+                    .font(.caption.monospacedDigit())
+                Spacer()
+                Button("Copy 365-day CSV") {
+                    Task { await viewModel.copyCSVToClipboard() }
                 }
             }
         }
@@ -174,25 +210,61 @@ struct MainDashboardView: View {
         }
     }
 
-    // MARK: - 4. Applications
+    // MARK: - 4. Applications (AppMonitor + ProtectedWorkflow)
     private var applicationsSection: some View {
-        GroupBox("Protected Workflows (Opt-In)") {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(viewModel.protectedWorkflows, id: \.id) { wf in
-                    Toggle(isOn: Binding(
-                        get: { wf.optIn },
-                        set: { _ in viewModel.toggleWorkflow(id: wf.id) }
-                    )) {
-                        VStack(alignment: .leading) {
-                            Text(wf.name)
-                            Text("Keywords: \(wf.matchKeywords.joined(separator: ", "))")
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("Top Application Traffic (nettop Attribution)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let summary = viewModel.appTrafficSummary, !summary.topApps.isEmpty {
+                        ForEach(summary.topApps, id: \.appName) { app in
+                            HStack {
+                                Text(app.appName).font(.body.weight(.medium))
+                                Text(app.confidence.rawValue)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(.secondary.opacity(0.15), in: Capsule())
+                                Spacer()
+                                Text(NetGuardViewModel.formatBytes(app.totalBytes))
+                                    .font(.caption.monospacedDigit())
+                            }
+                        }
+                        Divider()
+                        HStack {
+                            Text("Unattributed Traffic Bucket")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(NetGuardViewModel.formatBytes(summary.unattributedBytes))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("No app traffic sample yet. Click Refresh to sample nettop.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(6)
+            }
+
+            GroupBox("Protected Workflows (Opt-In)") {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(viewModel.protectedWorkflows, id: \.id) { wf in
+                        Toggle(isOn: Binding(
+                            get: { wf.optIn },
+                            set: { _ in viewModel.toggleWorkflow(id: wf.id) }
+                        )) {
+                            VStack(alignment: .leading) {
+                                Text(wf.name)
+                                Text("Keywords: \(wf.matchKeywords.joined(separator: ", "))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
+                .padding(6)
             }
-            .padding(6)
         }
     }
 
@@ -214,11 +286,30 @@ struct MainDashboardView: View {
     // MARK: - 6. Diagnostics
     private var diagnosticsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            GroupBox("Recovery & Safe Mode") {
+            GroupBox("Live Diagnostics") {
                 VStack(alignment: .leading, spacing: 8) {
-                    LabeledContent("Pending Recovery Snapshot", value: viewModel.hasPendingRecoverySnapshot ? "Present (Safe Mode Recommended)" : "None")
-                    if let updated = viewModel.lastUpdatedAt {
-                        LabeledContent("Last Sample", value: updated.formatted(date: .abbreviated, time: .standard))
+                    if let report = viewModel.diagnosticsReport {
+                        ForEach(report.issues, id: \.code) { issue in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(issue.code).font(.caption.monospaced().bold())
+                                    Text(issue.severity.rawValue.uppercased())
+                                        .font(.caption2)
+                                        .foregroundStyle(issue.severity == .error ? .red : (issue.severity == .warning ? .orange : .green))
+                                }
+                                Text(issue.summary).font(.caption)
+                                Text("Remediation: \(issue.remediation)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Copy Redacted Diagnostics JSON") {
+                            viewModel.copyRedactedDiagnosticsToClipboard()
+                        }
                     }
                 }
                 .padding(6)

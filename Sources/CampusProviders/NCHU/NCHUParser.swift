@@ -121,4 +121,72 @@ public actor NCHUCampusProvider {
         lastFetchAt = now
         cachedObservation = observation
     }
+
+    /// Fetches NCHU Top 1000 using standard OS TLS validation (NG-001).
+    /// Rate-limited and never treats TLS/network/HTTP failures as "safe".
+    public func fetchTop1000(targetIP: String, now: Date = Date()) async -> (entry: NCHUTop100Entry?, observation: ProviderUsageObservation) {
+        guard targetIP.hasPrefix("140.120.") else {
+            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
+        }
+        if !canFetch(at: now) {
+            if let cached = cachedObservation {
+                return (nil, ProviderUsageObservation(rxBytes: cached.rxBytes, txBytes: cached.txBytes, observedAt: cached.observedAt, freshness: freshness(at: now)))
+            }
+            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let dateStr = formatter.string(from: now)
+        guard let url = URL(string: "https://top100.nchu.edu.tw/nchubody2.php?date=\(dateStr)") else {
+            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5.0)
+        request.setValue("NCHU-NetGuard/4.5", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
+                recordObservation(unknown, fetchedAt: now)
+                return (nil, unknown)
+            }
+            let big5Encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue)))
+            let html = String(data: data, encoding: big5Encoding) ?? String(data: data, encoding: .utf8) ?? ""
+            if let entry = NCHUHTMLParser.parseTop1000(html: html, targetIP: targetIP) {
+                let obs = ProviderUsageObservation(rxBytes: entry.rxBytes, txBytes: entry.txBytes, observedAt: now, freshness: .fresh)
+                recordObservation(obs, fetchedAt: now)
+                return (entry, obs)
+            } else {
+                let obs = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: now, freshness: .fresh)
+                recordObservation(obs, fetchedAt: now)
+                return (nil, obs)
+            }
+        } catch {
+            let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
+            recordObservation(unknown, fetchedAt: now)
+            return (nil, unknown)
+        }
+    }
+
+    /// Fetches NCHU IP blocklist status using standard OS TLS validation (NG-001).
+    public func fetchBlocklist(now: Date = Date()) async -> NCHUBlockStatus {
+        guard let url = URL(string: "https://ipblock.nchu.edu.tw/cblocklist_public.php") else {
+            return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5.0)
+        request.setValue("NCHU-NetGuard/4.5", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)
+            }
+            let big5Encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue)))
+            let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: big5Encoding) ?? ""
+            return NCHUHTMLParser.parseBlocklist(html: html, observedAt: now)
+        } catch {
+            return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)
+        }
+    }
 }

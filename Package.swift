@@ -54,7 +54,20 @@ let package = Package(
         ),
         .executableTarget(
             name: "NetGuardApp",
-            dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine", "NetworkEngine", "PredictionEngine", "Diagnostics"],
+            dependencies: [
+                "NetGuardCore",
+                "TrafficEngine",
+                "RecoveryEngine",
+                "NetworkEngine",
+                "PolicyEngine",
+                "PredictionEngine",
+                "WorkflowGuard",
+                "PowerGuard",
+                "DataStore",
+                "NCHUCampusProvider",
+                "AppMonitor",
+                "Diagnostics"
+            ],
             path: "Apps/NetGuardApp"
         ),
 
