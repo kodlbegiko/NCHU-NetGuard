@@ -1,0 +1,25 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          swift --version
+          python3 --version
+
+      - name: Build legacy macOS app bundle
+        run: make build
+
+      - name: Run R4.0 static safety, CLI contract, and SwiftPM tests
+        run: make test

@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-08",
+  "dorm_in": 3221225472.0,
+  "dorm_out": 536870912.0,
+  "wifi_in": 1073741824.0,
+  "wifi_out": 134217728.0,
+  "ext_in": 0.0,
+  "ext_out": 0.0,
+  "active_interface": "en5",
+  "current_ip": "140.120.1.10"
+}

@@ -25,6 +25,10 @@ uninstall:
 
 test:
 	python3 -m unittest discover -s tests -v
+	@case "$(CURDIR)" in \
+		*:*) swift test --build-system native ;; \
+		*) swift test ;; \
+	esac
 
 clean:
 	rm -rf $(BUILD_DIR)
