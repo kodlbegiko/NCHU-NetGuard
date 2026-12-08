@@ -40,49 +40,138 @@ enum DashboardSection: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Reusable Glassmorphic Components
+
+private struct GlassCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.88))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.07), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 10, x: 0, y: 4)
+    }
+}
+
+private struct IconBubble: View {
+    let systemName: String
+    let tint: Color
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(tint.opacity(0.16))
+                .frame(width: 34, height: 34)
+            Image(systemName: systemName)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(tint)
+        }
+    }
+}
+
+private struct StatusPill: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.16), in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.28), lineWidth: 0.8))
+    }
+}
+
+// MARK: - Main Dashboard View
+
 struct MainDashboardView: View {
     @Bindable var viewModel: NetGuardViewModel
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSection: DashboardSection = .overview
+
+    private let downloadBlue = Color(red: 0.14, green: 0.62, blue: 1.0)
+    private let uploadMagenta = Color(red: 0.88, green: 0.28, blue: 0.96)
+    private let totalIndigo = Color(red: 0.48, green: 0.52, blue: 0.98)
+    private let safeEmerald = Color(red: 0.16, green: 0.80, blue: 0.55)
+    private let warnAmber = Color(red: 0.96, green: 0.68, blue: 0.14)
+    private let dangerRed = Color(red: 0.95, green: 0.30, blue: 0.34)
 
     var body: some View {
         NavigationSplitView {
-            List(DashboardSection.allCases, selection: $selectedSection) { section in
-                Label(section.localizedTitle, systemImage: section.systemImage)
-                    .tag(section)
-            }
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190)
-        } detail: {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let banner = viewModel.statusBannerMessage {
-                        HStack {
-                            Image(systemName: "info.circle")
-                            Text(banner).font(.caption)
-                            Spacer()
-                            Button("關閉") { viewModel.statusBannerMessage = nil }
-                                .buttonStyle(.borderless)
-                                .font(.caption)
-                        }
-                        .padding(8)
-                        .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    IconBubble(systemName: "shield.lefthalf.filled", tint: downloadBlue)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("NetGuard")
+                            .font(.system(size: 15, weight: .bold))
+                        Text("管理中心 v4.5")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-
-                    switch selectedSection {
-                    case .overview:
-                        overviewSection
-                    case .analytics:
-                        analyticsSection
-                    case .connections:
-                        connectionsSection
-                    case .applications:
-                        applicationsSection
-                    case .automation:
-                        automationSection
-                    case .diagnostics:
-                        diagnosticsSection
-                    }
+                    Spacer()
                 }
-                .padding(20)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+
+                List(DashboardSection.allCases, selection: $selectedSection) { section in
+                    Label(section.localizedTitle, systemImage: section.systemImage)
+                        .font(.subheadline.weight(.medium))
+                        .padding(.vertical, 3)
+                        .tag(section)
+                }
+                .listStyle(.sidebar)
+            }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 210)
+        } detail: {
+            ZStack {
+                ambientBackground
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if let banner = viewModel.statusBannerMessage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(safeEmerald)
+                                Text(banner).font(.caption)
+                                Spacer()
+                                Button("關閉") { viewModel.statusBannerMessage = nil }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption)
+                            }
+                            .padding(10)
+                            .background(safeEmerald.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        switch selectedSection {
+                        case .overview:
+                            overviewSection
+                        case .analytics:
+                            analyticsSection
+                        case .connections:
+                            connectionsSection
+                        case .applications:
+                            applicationsSection
+                        case .automation:
+                            automationSection
+                        case .diagnostics:
+                            diagnosticsSection
+                        }
+                    }
+                    .padding(22)
+                }
             }
             .navigationTitle(selectedSection.localizedTitle)
             .toolbar {
@@ -102,7 +191,7 @@ struct MainDashboardView: View {
                 }
             }
         }
-        .frame(minWidth: 740, minHeight: 500)
+        .frame(minWidth: 820, minHeight: 560)
         .onAppear {
             if let target = DashboardSection(rawValue: viewModel.requestedDashboardTab) {
                 selectedSection = target
@@ -115,150 +204,373 @@ struct MainDashboardView: View {
         }
     }
 
-    // MARK: - 1. Overview
+    private var ambientBackground: some View {
+        ZStack {
+            (colorScheme == .dark ? Color(red: 0.05, green: 0.07, blue: 0.10) : Color(red: 0.94, green: 0.96, blue: 0.98))
+            RadialGradient(
+                colors: [downloadBlue.opacity(colorScheme == .dark ? 0.11 : 0.08), .clear],
+                center: .top,
+                startRadius: 20,
+                endRadius: 420
+            )
+            RadialGradient(
+                colors: [uploadMagenta.opacity(colorScheme == .dark ? 0.07 : 0.04), .clear],
+                center: .bottomTrailing,
+                startRadius: 20,
+                endRadius: 360
+            )
+        }
+        .ignoresSafeArea()
+    }
+
+    // MARK: - 1. 總覽 (Overview)
     private var overviewSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(viewModel.quotaProfile.name)
-                .font(.title3.weight(.semibold))
-
-            if let quota = viewModel.reconciledQuota {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
-                    GridRow {
-                        quotaCard(title: "Download Budget", dimension: quota.download)
-                        quotaCard(title: "Upload Budget", dimension: quota.upload)
-                        quotaCard(title: "Total Budget", dimension: quota.total)
-                    }
-                }
-
-                GroupBox("Forecast & Anomaly Detection (Local Statistics)") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let fc = viewModel.forecast {
-                            if let secs = fc.estimatedSecondsToQuota {
-                                LabeledContent("Estimated Depletion", value: String(format: "%.1f min (%@)", secs / 60.0, fc.confidence.rawValue))
-                            } else {
-                                LabeledContent("Estimated Depletion", value: "Unknown (\(fc.reason))")
+        VStack(alignment: .leading, spacing: 16) {
+            // Hero Header Card
+            GlassCard {
+                HStack(spacing: 14) {
+                    IconBubble(systemName: "shield.lefthalf.filled", tint: downloadBlue)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(viewModel.selectedProfileChoice.rawValue)
+                                .font(.title3.weight(.bold))
+                            StatusPill(
+                                text: viewModel.dryRunOnly ? "Dry-Run 觀察模式" : "自動防護啟用",
+                                tint: viewModel.dryRunOnly ? downloadBlue : safeEmerald
+                            )
+                            if viewModel.hasPendingRecoverySnapshot {
+                                StatusPill(text: "Safe Mode 建議", tint: dangerRed)
                             }
                         }
-                        if let an = viewModel.anomaly {
-                            LabeledContent("Traffic Anomaly", value: an.isAnomaly ? "Spike Detected (\(an.reason))" : "Normal (\(an.reason))")
+                        Text("64-bit 實體網卡去重統計（自動排除 VPN / 虛擬介面）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("網路分類", selection: $viewModel.selectedProfileChoice) {
+                        ForEach(NetworkProfileChoice.allCases) { choice in
+                            Text(choice.rawValue).tag(choice)
                         }
                     }
-                    .padding(6)
+                    .pickerStyle(.menu)
+                    .frame(width: 200)
+                }
+            }
+
+            // 3 Hero Quota KPI Cards
+            if let quota = viewModel.reconciledQuota {
+                HStack(spacing: 14) {
+                    quotaKPICard(title: "下載配額", icon: "arrow.down.circle.fill", accent: downloadBlue, dimension: quota.download)
+                    quotaKPICard(title: "上傳配額", icon: "arrow.up.circle.fill", accent: uploadMagenta, dimension: quota.upload)
+                    quotaKPICard(title: "今日總計", icon: "chart.pie.fill", accent: totalIndigo, dimension: quota.total)
+                }
+            }
+
+            // Live 60s Trend + Prediction Side-by-Side
+            HStack(alignment: .top, spacing: 14) {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("即時流量趨勢（近 60 秒）")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text("峰值 \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: 20) {
+                            Label(NetGuardViewModel.formatBitsPerSec(viewModel.physicalRxRate), systemImage: "arrow.down")
+                                .font(.headline.monospacedDigit())
+                                .foregroundStyle(downloadBlue)
+                            Label(NetGuardViewModel.formatBitsPerSec(viewModel.physicalTxRate), systemImage: "arrow.up")
+                                .font(.headline.monospacedDigit())
+                                .foregroundStyle(uploadMagenta)
+                        }
+
+                        Chart {
+                            ForEach(viewModel.liveTrendPoints) { pt in
+                                AreaMark(
+                                    x: .value("T", pt.id),
+                                    y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0)
+                                )
+                                .foregroundStyle(LinearGradient(colors: [downloadBlue.opacity(0.28), .clear], startPoint: .top, endPoint: .bottom))
+                                .interpolationMethod(.catmullRom)
+
+                                LineMark(
+                                    x: .value("T", pt.id),
+                                    y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0),
+                                    series: .value("S", "DL")
+                                )
+                                .foregroundStyle(downloadBlue)
+                                .lineStyle(StrokeStyle(lineWidth: 2))
+                                .interpolationMethod(.catmullRom)
+
+                                LineMark(
+                                    x: .value("T", pt.id),
+                                    y: .value("UL", pt.txBytesPerSec * 8.0 / 1000.0),
+                                    series: .value("S", "UL")
+                                )
+                                .foregroundStyle(uploadMagenta)
+                                .lineStyle(StrokeStyle(lineWidth: 2, dash: [4, 3]))
+                                .interpolationMethod(.catmullRom)
+                            }
+                        }
+                        .chartXAxis(.hidden)
+                        .chartYAxis(.hidden)
+                        .chartLegend(.hidden)
+                        .frame(height: 110)
+                    }
                 }
 
-                GroupBox("Data Freshness & Campus Status") {
-                    HStack(spacing: 24) {
-                        LabeledContent("Local Counters", value: quota.localFreshness.rawValue)
-                        LabeledContent("Campus Provider", value: quota.providerFreshness.rawValue)
-                        LabeledContent("Blocklist", value: viewModel.blockStatus.map { $0.freshness == .fresh ? ($0.isBlocked ? "BLOCKED" : "Not Listed") : "Unknown" } ?? "Unknown")
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("智慧預測與校方同步狀態")
+                            .font(.subheadline.weight(.semibold))
+
+                        if let fc = viewModel.forecast {
+                            metricRow(
+                                label: "耗盡預估",
+                                value: fc.estimatedSecondsToQuota.map { String(format: "約 %.1f 分鐘", $0 / 60.0) } ?? "未知",
+                                pillText: fc.confidence.rawValue.uppercased(),
+                                pillTint: fc.confidence == .unknown ? warnAmber : downloadBlue
+                            )
+                        }
+
+                        if let an = viewModel.anomaly {
+                            metricRow(
+                                label: "突波異常偵測",
+                                value: an.isAnomaly ? "偵測到高耗流突波" : "正常平穩",
+                                pillText: an.isAnomaly ? "ALERT" : "NORMAL",
+                                pillTint: an.isAnomaly ? dangerRed : safeEmerald
+                            )
+                        }
+
+                        if let quota = viewModel.reconciledQuota {
+                            metricRow(
+                                label: "本機 / 校方資料",
+                                value: "本機 \(quota.localFreshness.rawValue) • 校方 \(quota.providerFreshness.rawValue)",
+                                pillText: quota.providerFreshness == .fresh ? "SYNCED" : "UNKNOWN",
+                                pillTint: quota.providerFreshness == .fresh ? safeEmerald : warnAmber
+                            )
+                        }
+
+                        let blockLabel: String = {
+                            guard let b = viewModel.blockStatus else { return "尚未檢測" }
+                            if b.freshness != .fresh { return "狀態未知（TLS/連線失敗）" }
+                            return b.isBlocked ? "遭校方封鎖：\(b.reason ?? "")" : "未見鎖卡紀錄"
+                        }()
+                        metricRow(
+                            label: "計中鎖卡名單",
+                            value: blockLabel,
+                            pillText: (viewModel.blockStatus?.isBlocked == true) ? "BLOCKED" : (viewModel.blockStatus?.freshness == .fresh ? "OK" : "UNKNOWN"),
+                            pillTint: (viewModel.blockStatus?.isBlocked == true) ? dangerRed : (viewModel.blockStatus?.freshness == .fresh ? safeEmerald : warnAmber)
+                        )
                     }
-                    .padding(6)
                 }
             }
         }
     }
 
-    private func quotaCard(title: String, dimension: DimensionQuotaStatus) -> some View {
-        GroupBox(title) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Used: \(NetGuardViewModel.formatBytes(dimension.localUsedBytes))")
-                    .font(.headline.monospacedDigit())
+    private func quotaKPICard(title: String, icon: String, accent: Color, dimension: DimensionQuotaStatus) -> some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: icon).foregroundStyle(accent)
+                    Text(title).font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if let ratio = dimension.usageRatio {
+                        StatusPill(text: String(format: "%.1f%%", ratio * 100), tint: tintForAlert(dimension.alertLevel, fallback: accent))
+                    } else {
+                        StatusPill(text: "無上限", tint: safeEmerald)
+                    }
+                }
+
+                Text(NetGuardViewModel.formatBytes(dimension.localUsedBytes))
+                    .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(accent)
+
+                ProgressView(value: min(max(dimension.usageRatio ?? 0, 0), 1))
+                    .tint(tintForAlert(dimension.alertLevel, fallback: accent))
+
                 if let rem = dimension.conservativeRemainingBytes {
-                    Text("Remaining: \(NetGuardViewModel.formatBytes(rem))")
+                    Text("剩餘 \(NetGuardViewModel.formatBytes(rem))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Remaining: Unknown")
+                    Text("目前網路未設定配額限制")
                         .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                ProgressView(value: min(max(dimension.usageRatio ?? 0, 0), 1))
-            }
-            .padding(6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    // MARK: - 2. Analytics (Swift Charts + SQLite History)
-    private var analyticsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            GroupBox("Daily Physical Traffic Trend (SQLite)") {
-                if viewModel.dailyHistoryRows.isEmpty {
-                    Text("No persisted SQLite traffic rows yet.")
                         .foregroundStyle(.secondary)
-                        .padding(12)
-                } else {
-                    Chart(viewModel.dailyHistoryRows, id: \.dateKey) { row in
-                        BarMark(
-                            x: .value("Date", String(row.dateKey.suffix(5))),
-                            y: .value("MiB", Double(row.totalBytes) / 1_048_576.0)
-                        )
-                        .foregroundStyle(.blue.gradient)
-                    }
-                    .frame(height: 190)
-                    .padding(8)
-                    .accessibilityLabel("Daily traffic bar chart in mebibytes")
-                }
-            }
-
-            HStack {
-                Text("Today RX: \(NetGuardViewModel.formatBytes(viewModel.physicalRxBytes)) • TX: \(NetGuardViewModel.formatBytes(viewModel.physicalTxBytes))")
-                    .font(.caption.monospacedDigit())
-                Spacer()
-                Button("Copy 365-day CSV") {
-                    Task { await viewModel.copyCSVToClipboard() }
                 }
             }
         }
     }
 
-    // MARK: - 3. Connections
-    private var connectionsSection: some View {
-        GroupBox("Per-Interface 64-bit Counters (VPN & Virtual Deduplicated)") {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(viewModel.interfaceSummaries, id: \.interfaceName) { item in
+    private func metricRow(label: String, value: String, pillText: String, pillTint: Color) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Text(value).font(.caption.weight(.medium)).lineLimit(1)
+            }
+            Spacer()
+            StatusPill(text: pillText, tint: pillTint)
+        }
+    }
+
+    private func tintForAlert(_ level: QuotaAlertLevel, fallback: Color) -> Color {
+        switch level {
+        case .normal: return fallback
+        case .warning70: return warnAmber
+        case .strongWarning85: return .orange
+        case .critical95: return dangerRed
+        case .unknown: return .gray
+        }
+    }
+
+    // MARK: - 2. 歷史統計 (Analytics)
+    private var analyticsSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("今日下載").font(.caption).foregroundStyle(.secondary)
+                        Text(NetGuardViewModel.formatBytes(viewModel.physicalRxBytes))
+                            .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(downloadBlue)
+                    }
+                }
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("今日上傳").font(.caption).foregroundStyle(.secondary)
+                        Text(NetGuardViewModel.formatBytes(viewModel.physicalTxBytes))
+                            .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(uploadMagenta)
+                    }
+                }
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("已保存天數 (SQLite)").font(.caption).foregroundStyle(.secondary)
+                        Text("\(viewModel.dailyHistoryRows.count) 天")
+                            .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(totalIndigo)
+                    }
+                }
+            }
+
+            GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text(item.interfaceName)
-                            .font(.body.monospaced().weight(.medium))
-                            .frame(width: 80, alignment: .leading)
-                        Text(item.kind.rawValue)
-                            .font(.caption)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(item.kind.isCountedInPhysicalTotal ? Color.blue.opacity(0.18) : Color.secondary.opacity(0.15), in: Capsule())
+                        Text("每日實體流量趨勢（MiB）")
+                            .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Text("RX \(NetGuardViewModel.formatBytes(item.rxBytes))  TX \(NetGuardViewModel.formatBytes(item.txBytes))")
-                            .font(.caption.monospacedDigit())
+                        Button {
+                            Task { await viewModel.copyCSVToClipboard() }
+                        } label: {
+                            Label("複製 365 日 CSV", systemImage: "doc.on.doc")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .padding(.vertical, 2)
+
+                    if viewModel.dailyHistoryRows.isEmpty {
+                        Text("目前 SQLite 尚無歷史紀錄，持續運行後將自動累計。")
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 24)
+                    } else {
+                        Chart(viewModel.dailyHistoryRows, id: \.dateKey) { row in
+                            BarMark(
+                                x: .value("日期", String(row.dateKey.suffix(5))),
+                                y: .value("MiB", Double(row.totalBytes) / 1_048_576.0)
+                            )
+                            .foregroundStyle(
+                                LinearGradient(colors: [downloadBlue, totalIndigo], startPoint: .top, endPoint: .bottom)
+                            )
+                            .cornerRadius(6)
+                        }
+                        .frame(height: 220)
+                        .accessibilityLabel("每日流量趨勢柱狀圖")
+                    }
                 }
             }
-            .padding(6)
         }
     }
 
-    // MARK: - 4. Applications (AppMonitor + ProtectedWorkflow)
-    private var applicationsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            GroupBox("Top Application Traffic (nettop Attribution)") {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let summary = viewModel.appTrafficSummary, !summary.topApps.isEmpty {
-                        ForEach(summary.topApps, id: \.appName) { app in
-                            HStack {
-                                Text(app.appName).font(.body.weight(.medium))
-                                Text(app.confidence.rawValue)
-                                    .font(.caption2)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(.secondary.opacity(0.15), in: Capsule())
-                                Spacer()
-                                Text(NetGuardViewModel.formatBytes(app.totalBytes))
-                                    .font(.caption.monospacedDigit())
-                            }
+    // MARK: - 3. 網卡連線 (Connections)
+    private var connectionsSection: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("各網卡 64-bit 即時計數（VPN 與虛擬介面自動去重）")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    StatusPill(text: "NET_RT_IFLIST2", tint: downloadBlue)
+                }
+
+                Divider().overlay(Color.white.opacity(0.08))
+
+                ForEach(viewModel.interfaceSummaries, id: \.interfaceName) { item in
+                    HStack(spacing: 12) {
+                        IconBubble(
+                            systemName: item.kind == .physical ? "cable.connector" : (item.kind == .vpnTunnel ? "lock.shield" : "cpu"),
+                            tint: item.kind.isCountedInPhysicalTotal ? downloadBlue : .secondary
+                        )
+                        Text(item.interfaceName)
+                            .font(.body.monospaced().weight(.semibold))
+                            .frame(width: 72, alignment: .leading)
+                        StatusPill(
+                            text: item.kind == .physical ? "實體計入" : (item.kind == .vpnTunnel ? "VPN 去重" : item.kind.rawValue),
+                            tint: item.kind.isCountedInPhysicalTotal ? safeEmerald : .secondary
+                        )
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("↓ \(NetGuardViewModel.formatBytes(item.rxBytes))   ↑ \(NetGuardViewModel.formatBytes(item.txBytes))")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                            Text("\(NetGuardViewModel.formatBitsPerSec(item.rxBytesPerSec)) / \(NetGuardViewModel.formatBitsPerSec(item.txBytesPerSec))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                        Divider()
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    // MARK: - 4. 應用程式 (Applications)
+    private var applicationsSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("應用程式耗流排行（nettop 歸因）")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button("立即採樣") {
+                            Task { await viewModel.sampleAppTraffic() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if let summary = viewModel.appTrafficSummary, !summary.topApps.isEmpty {
+                        let maxVal = max(Double(summary.topApps.first?.totalBytes ?? 1), 1.0)
+                        ForEach(summary.topApps, id: \.appName) { app in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(app.appName).font(.subheadline.weight(.medium))
+                                    StatusPill(text: "信心：\(app.confidence.rawValue)", tint: app.confidence == .high ? safeEmerald : warnAmber)
+                                    Spacer()
+                                    Text(NetGuardViewModel.formatBytes(app.totalBytes))
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                }
+                                ProgressView(value: min(Double(app.totalBytes) / maxVal, 1.0))
+                                    .tint(downloadBlue)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                        Divider().overlay(Color.white.opacity(0.08))
                         HStack {
-                            Text("Unattributed Traffic Bucket")
+                            Text("未歸因系統流量桶（Unattributed Bucket）")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -267,99 +579,173 @@ struct MainDashboardView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text("No app traffic sample yet. Click Refresh to sample nettop.")
+                        Text("尚無應用程式流量樣本，點擊右上角「立即採樣」即可讀取。")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
                     }
                 }
-                .padding(6)
             }
 
-            GroupBox("Protected Workflows (Opt-In)") {
+            GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
+                    Text("受保護工作流（Opt-In 豁免清單）")
+                        .font(.subheadline.weight(.semibold))
                     ForEach(viewModel.protectedWorkflows, id: \.id) { wf in
                         Toggle(isOn: Binding(
                             get: { wf.optIn },
                             set: { _ in viewModel.toggleWorkflow(id: wf.id) }
                         )) {
-                            VStack(alignment: .leading) {
-                                Text(wf.name)
-                                Text("Keywords: \(wf.matchKeywords.joined(separator: ", "))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-                .padding(6)
-            }
-        }
-    }
-
-    // MARK: - 5. Automation
-    private var automationSection: some View {
-        GroupBox("Automation & Safety Controls (All Mutations Default Off)") {
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("Dry-Run Mode (observe only, never mutate network)", isOn: $viewModel.dryRunOnly)
-                Divider()
-                Toggle("Auto Wi-Fi Failover on Quota Exhaustion", isOn: $viewModel.autoFailoverEnabled)
-                Toggle("Dual-Interface Split Routing", isOn: $viewModel.splitRoutingEnabled)
-                Toggle("Lid / Idle Traffic Guard", isOn: $viewModel.lidGuardEnabled)
-                Toggle("P2P Graceful Terminate Guard (no SIGKILL)", isOn: $viewModel.p2pAutoTerminateEnabled)
-            }
-            .padding(6)
-        }
-    }
-
-    // MARK: - 6. Diagnostics
-    private var diagnosticsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GroupBox("Live Diagnostics") {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let report = viewModel.diagnosticsReport {
-                        ForEach(report.issues, id: \.code) { issue in
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack {
-                                    Text(issue.code).font(.caption.monospaced().bold())
-                                    Text(issue.severity.rawValue.uppercased())
-                                        .font(.caption2)
-                                        .foregroundStyle(issue.severity == .error ? .red : (issue.severity == .warning ? .orange : .green))
-                                }
-                                Text(issue.summary).font(.caption)
-                                Text("Remediation: \(issue.remediation)")
+                                Text(wf.name).font(.subheadline.weight(.medium))
+                                Text("比對關鍵字：\(wf.matchKeywords.joined(separator: ", "))")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(.vertical, 3)
                         }
+                        .toggleStyle(.switch)
                     }
+                }
+            }
+        }
+    }
+
+    // MARK: - 5. 自動化與設定 (Automation)
+    private var automationSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GlassCard {
+                HStack(spacing: 12) {
+                    IconBubble(systemName: "shield.checkered", tint: viewModel.dryRunOnly ? downloadBlue : warnAmber)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dry-Run 安全觀察模式")
+                            .font(.subheadline.weight(.semibold))
+                        Text("開啟時僅記錄決策與提醒，絕不修改 macOS 路由或網路服務順序。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $viewModel.dryRunOnly)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+            }
+
+            GlassCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("進階防護開關（預設關閉，需明確授權）")
+                        .font(.subheadline.weight(.semibold))
+                    Divider().overlay(Color.white.opacity(0.08))
+                    automationToggleRow(
+                        icon: "wifi",
+                        tint: downloadBlue,
+                        title: "配額將盡時自動切換 Wi-Fi",
+                        subtitle: "執行前自動建立網路快照，失敗自動回滾。",
+                        isOn: $viewModel.autoFailoverEnabled
+                    )
+                    automationToggleRow(
+                        icon: "arrow.triangle.branch",
+                        tint: totalIndigo,
+                        title: "雙網卡智慧分流（Split Routing）",
+                        subtitle: "僅在偵測到有效閘道時套用白名單路由。",
+                        isOn: $viewModel.splitRoutingEnabled
+                    )
+                    automationToggleRow(
+                        icon: "moon.zzz.fill",
+                        tint: uploadMagenta,
+                        title: "闔蓋與離座閒置守護",
+                        subtitle: "區分外接螢幕桌面模式，避免誤判休眠。",
+                        isOn: $viewModel.lidGuardEnabled
+                    )
+                    automationToggleRow(
+                        icon: "hand.raised.fill",
+                        tint: dangerRed,
+                        title: "P2P 違規軟體溫和結束提醒",
+                        subtitle: "僅發送安全關閉訊號，絕不使用 SIGKILL。",
+                        isOn: $viewModel.p2pAutoTerminateEnabled
+                    )
+                }
+            }
+        }
+    }
+
+    private func automationToggleRow(icon: String, tint: Color, title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 12) {
+            IconBubble(systemName: icon, tint: tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.medium))
+                Text(subtitle).font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+        }
+    }
+
+    // MARK: - 6. 診斷與復原 (Diagnostics)
+    private var diagnosticsSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack {
+                        Text("系統與網路即時診斷")
+                            .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Button("Copy Redacted Diagnostics JSON") {
+                        Button {
                             viewModel.copyRedactedDiagnosticsToClipboard()
+                        } label: {
+                            Label("複製去識別化診斷 JSON", systemImage: "doc.on.doc")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    if let report = viewModel.diagnosticsReport {
+                        ForEach(report.issues, id: \.code) { issue in
+                            let tint: Color = issue.severity == .error ? dangerRed : (issue.severity == .warning ? warnAmber : safeEmerald)
+                            HStack(alignment: .top, spacing: 10) {
+                                IconBubble(
+                                    systemName: issue.severity == .ok ? "checkmark.shield" : "exclamationmark.triangle",
+                                    tint: tint
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(issue.code).font(.caption.monospaced().bold())
+                                        StatusPill(text: issue.severity.rawValue.uppercased(), tint: tint)
+                                    }
+                                    Text(issue.summary).font(.caption)
+                                    Text("建議處理：\(issue.remediation)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(.vertical, 4)
                         }
                     }
                 }
-                .padding(6)
             }
 
-            GroupBox("Recent Redacted Events") {
-                if viewModel.eventLog.isEmpty {
-                    Text("No events recorded yet.")
-                        .foregroundStyle(.secondary)
-                        .padding(6)
-                } else {
-                    ForEach(viewModel.eventLog, id: \.id) { evt in
-                        HStack {
-                            Text(evt.category.rawValue.uppercased())
-                                .font(.caption2.monospaced())
-                            Text(evt.reason)
-                                .font(.caption)
-                            Spacer()
-                            Text(evt.outcome.rawValue)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+            GlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("近期去識別化事件紀錄")
+                        .font(.subheadline.weight(.semibold))
+                    if viewModel.eventLog.isEmpty {
+                        Text("尚無事件紀錄。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(viewModel.eventLog, id: \.id) { evt in
+                            HStack {
+                                StatusPill(text: evt.category.rawValue.uppercased(), tint: downloadBlue)
+                                Text(evt.reason).font(.caption)
+                                Spacer()
+                                Text(evt.outcome.rawValue)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
                         }
-                        .padding(.vertical, 2)
                     }
                 }
             }
