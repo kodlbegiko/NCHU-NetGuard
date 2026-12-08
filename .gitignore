@@ -2,3 +2,5 @@
 build/
 *.app
 *.swp
+__pycache__/
+*.pyc

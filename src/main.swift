@@ -53,19 +53,49 @@ class TrafficHistoryManager {
         }
         
         if let data = try? JSONSerialization.data(withJSONObject: saveDict, options: [.prettyPrinted]) {
-            try? data.write(to: URL(fileURLWithPath: historyFilePath))
+            try? data.write(to: URL(fileURLWithPath: historyFilePath), options: [.atomic])
         }
     }
 }
 
-// MARK: - HTTPS 憑證處理器 (支援校園內網伺服器安全存取)
-class InsecureCertDelegate: NSObject, URLSessionDelegate {
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
-        }
+// MARK: - 受控系統指令執行器與網路狀態快照 (R4.0 Foundation)
+struct CommandResult {
+    let exitCode: Int32
+    let stdout: String
+    let stderr: String
+    var succeeded: Bool { exitCode == 0 }
+}
+
+func runSystemCommand(_ executablePath: String, arguments: [String]) -> CommandResult {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executablePath)
+    process.arguments = arguments
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = errPipe
+    do {
+        try process.run()
+        process.waitUntilExit()
+    } catch {
+        return CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
+    }
+    let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    return CommandResult(exitCode: process.terminationStatus, stdout: stdout, stderr: stderr)
+}
+
+func saveNetworkPreMutationSnapshot(services: [String], additionalRoutesByService: [String: String]) {
+    let snapshotURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".nchu_network_snapshot.json")
+    let payload: [String: Any] = [
+        "schema_version": "1.0",
+        "captured_at": ISO8601DateFormatter().string(from: Date()),
+        "services": services,
+        "additional_routes": additionalRoutesByService
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
+        try? data.write(to: snapshotURL, options: [.atomic])
     }
 }
 
@@ -219,9 +249,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
     
     // 實時狀態與網速計算
     var activeInterface: String = "en0"
-    var currentIP: String = "172.20.10.2"
-    var isConnected: Bool = true
-    var pingLatencyMs: Double = 2.1
+    var currentIP: String = ""
+    var isConnected: Bool = false
+    var pingLatencyMs: Double = 0.0
     var consecutivePingFailures: Int = 0
     
     var lastRawIBytes: UInt64 = 0
@@ -235,41 +265,41 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
     var top100Data: [String: Any]?
     var displayMode: Int = 0
     
-    // 盒蓋與離座防偷跑流量守護 (Lid & Idle Traffic Guard)
-    var isLidGuardEnabled: Bool = true
-    var isIdleGuardEnabled: Bool = true
+    // 盒蓋與離座防偷跑流量守護 (預設關閉，需使用者明確授權啟用)
+    var isLidGuardEnabled: Bool = false
+    var isIdleGuardEnabled: Bool = false
     var isLidCurrentlyClosed: Bool = false
     var isUserCurrentlyIdle: Bool = false
     var isEmergencyBrakeActive: Bool = false
     var pausedPIDs: [pid_t] = []
     
-    // 宿網避難與自動切換 Wi-Fi 守護 (Auto Wi-Fi Failover Guard)
-    var isAutoWifiFailoverEnabled: Bool = true
+    // 宿網避難與自動切換 Wi-Fi 守護 (預設關閉，需使用者明確授權啟用)
+    var isAutoWifiFailoverEnabled: Bool = false
     var isWiredTemporarilyDisabled: Bool = false
-    var disabledWiredServiceName: String = "USB 10/100/1000 LAN"
+    var disabledWiredServiceName: String = ""
     var isSwitchingNetwork: Bool = false
     var failoverCooldownUntil: TimeInterval = 0
     
-    // 方向 1: 智慧網路調度與雙軌分流 (Smart Dual-Interface Routing & Split Tunneling)
+    // 方向 1: 智慧網路調度與雙軌分流 (預設關閉，需使用者明確授權啟用)
     var isSplitRoutingEnabled: Bool = false
     var isMidnightScheduleEnabled: Bool = false
     var hasTriggeredMidnightToday: Bool = false
     
-    // 雙網卡即時競速與慢速自動切換引擎 (Smart Speed Race & Auto-Switch Engine)
-    var isSpeedAutoSwitchEnabled: Bool = true
-    var wiredPingMs: Double = 4.0
-    var wifiPingMs: Double = 46.3
-    var wiredSpeedMbps: Double = 22.8
-    var wifiSpeedMbps: Double = 1.0
-    var wiredReachable: Bool = true
-    var wifiReachable: Bool = true
+    // 雙網卡即時競速與慢速自動切換引擎 (預設關閉，需使用者明確授權啟用)
+    var isSpeedAutoSwitchEnabled: Bool = false
+    var wiredPingMs: Double = 0.0
+    var wifiPingMs: Double = 0.0
+    var wiredSpeedMbps: Double = 0.0
+    var wifiSpeedMbps: Double = 0.0
+    var wiredReachable: Bool = false
+    var wifiReachable: Bool = false
     var isRunningSpeedRace: Bool = false
     var slowNetworkStreak: Int = 0
     var lastSpeedSwitchTime: TimeInterval = 0
     var speedGuardTimer: Timer?
     
-    // 方向 2: 違規風險防禦與計中黑名單主動預警 (NCHU Security & Blacklist Early Warning)
-    var isP2PShieldAutoKillEnabled: Bool = true
+    // 方向 2: 違規風險防禦與計中黑名單主動預警 (預設僅通知，不自動終止進程)
+    var isP2PShieldAutoKillEnabled: Bool = false
     var isP2PDetected: Bool = false
     var p2pAppName: String = ""
     var hasAlertedCurrentP2P: Bool = false
@@ -371,10 +401,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
     }
 
     // 設定 Codex 與受控開發工具的「有線宿網 VIP 豁免靜態路由」
-    func applyCodexWiredExemptionRoutes(wiredService: String, gateway: String) {
-        let pRoute = Process()
-        pRoute.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        pRoute.arguments = [
+    @discardableResult
+    func applyCodexWiredExemptionRoutes(wiredService: String, gateway: String) -> Bool {
+        guard !wiredService.isEmpty, !gateway.isEmpty else { return false }
+        let res = runSystemCommand("/usr/sbin/networksetup", arguments: [
             "-setadditionalroutes", wiredService,
             "104.18.0.0", "255.254.0.0", gateway,    // OpenAI / ChatGPT / Codex / Cloudflare API
             "172.64.0.0", "255.248.0.0", gateway,    // OpenAI / Codex WebSockets & CUA
@@ -383,9 +413,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             "185.199.108.0", "255.255.252.0", gateway,// GitHub Raw & Pages
             "151.101.0.0", "255.255.0.0", gateway,   // NPM / PyPI / Python / Fastly Dev Registry
             "140.120.0.0", "255.255.0.0", gateway    // 興大校內高速學術網段
-        ]
-        try? pRoute.run()
-        pRoute.waitUntilExit()
+        ])
+        return res.succeeded
     }
 
     func activateLidGuard(reason: String, freezeRenderers: Bool = false) {
@@ -502,50 +531,76 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         deactivateLidGuard(reason: reason)
     }
 
-    // 動態解析有線網卡對應的 macOS 網路服務名稱 (例如: "USB 10/100/1000 LAN")
-    func getWiredServiceName() -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        process.arguments = ["-listnetworkserviceorder"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        try? process.run()
-        process.waitUntilExit()
-        
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let targetDev = self.activeInterface.hasPrefix("en") ? self.activeInterface : "en6"
-        
-        // 解析格式: (1) USB 10/100/1000 LAN \n (Hardware Port: ..., Device: en6)
-        let lines = out.components(separatedBy: .newlines)
+    // 動態解析有線網卡與 Wi-Fi 對應的 macOS 網路服務與裝置名稱 (不寫死 en6 / 網卡名稱)
+    func discoverNetworkServices() -> [(service: String, device: String, isWifi: Bool)] {
+        let res = runSystemCommand("/usr/sbin/networksetup", arguments: ["-listnetworkserviceorder"])
+        guard res.succeeded else { return [] }
+        let lines = res.stdout.components(separatedBy: .newlines)
+        var results: [(service: String, device: String, isWifi: Bool)] = []
         for i in 0..<lines.count {
-            if lines[i].contains("Device: \(targetDev)") || lines[i].contains("Device: en6") {
-                if i > 0 {
-                    let prevLine = lines[i - 1]
-                    if let parenIdx = prevLine.range(of: ") ") {
-                        let name = String(prevLine[parenIdx.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !name.isEmpty && !name.contains("Wi-Fi") {
-                            return name
-                        }
-                    }
-                }
+            let line = lines[i]
+            guard line.contains("Device: "), i > 0 else { continue }
+            let prevLine = lines[i - 1]
+            guard let parenIdx = prevLine.range(of: ") ") else { continue }
+            let serviceName = String(prevLine[parenIdx.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let devRange = line.range(of: "Device: ") else { continue }
+            let devPart = String(line[devRange.upperBound...])
+            let device = devPart.replacingOccurrences(of: ")", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !serviceName.isEmpty && !device.isEmpty {
+                let isWifi = serviceName.lowercased().contains("wi-fi") || line.lowercased().contains("wi-fi")
+                results.append((service: serviceName, device: device, isWifi: isWifi))
             }
+        }
+        return results
+    }
+
+    func getWifiDeviceName() -> String {
+        if let wifi = discoverNetworkServices().first(where: { $0.isWifi }) {
+            return wifi.device
+        }
+        return "en0"
+    }
+
+    func getWiredDeviceName() -> String? {
+        let services = discoverNetworkServices()
+        if let active = services.first(where: { !$0.isWifi && $0.device == self.activeInterface }) {
+            return active.device
+        }
+        if let wired = services.first(where: { !$0.isWifi && $0.device.hasPrefix("en") }) {
+            return wired.device
+        }
+        return nil
+    }
+
+    func getWiredServiceName() -> String {
+        let services = discoverNetworkServices()
+        if let active = services.first(where: { !$0.isWifi && $0.device == self.activeInterface }) {
+            return active.service
+        }
+        if let wired = services.first(where: { !$0.isWifi && $0.device.hasPrefix("en") }) {
+            return wired.service
         }
         return self.disabledWiredServiceName
     }
 
+    func captureCurrentNetworkSnapshot(servicesToInspect: [String]) {
+        let allServices = getAllNetworkServices()
+        var routesMap: [String: String] = [:]
+        for svc in servicesToInspect where !svc.isEmpty {
+            let res = runSystemCommand("/usr/sbin/networksetup", arguments: ["-getadditionalroutes", svc])
+            if res.succeeded {
+                routesMap[svc] = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        saveNetworkPreMutationSnapshot(services: allServices, additionalRoutesByService: routesMap)
+    }
+
     // 取得所有網路服務名稱清單
     func getAllNetworkServices() -> [String] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        process.arguments = ["-listallnetworkservices"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        try? process.run()
-        process.waitUntilExit()
-        
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let res = runSystemCommand("/usr/sbin/networksetup", arguments: ["-listallnetworkservices"])
+        guard res.succeeded else { return [] }
         var services: [String] = []
-        for line in out.components(separatedBy: .newlines) {
+        for line in res.stdout.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty && !trimmed.starts(with: "An asterisk") {
                 services.append(trimmed)
@@ -562,41 +617,38 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             
-            // 1. 確保 Wi-Fi 與有線網卡皆為開啟狀態（保持有線網卡開啟以維持 Codex 有線 VIP 豁免路由與雙網測速）
             let wiredService = self.getWiredServiceName()
+            guard !wiredService.isEmpty else {
+                DispatchQueue.main.async { self.isSwitchingNetwork = false }
+                return
+            }
             self.disabledWiredServiceName = wiredService
+            self.captureCurrentNetworkSnapshot(servicesToInspect: [wiredService, "Wi-Fi"])
             
-            let pPower = Process()
-            pPower.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            pPower.arguments = ["-setairportpower", "en0", "on"]
-            try? pPower.run()
-            pPower.waitUntilExit()
+            let wifiDev = self.getWifiDeviceName()
+            let rPower = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setairportpower", wifiDev, "on"])
+            let rEnableWired = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setnetworkserviceenabled", wiredService, "on"])
             
-            let pEnableWired = Process()
-            pEnableWired.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            pEnableWired.arguments = ["-setnetworkserviceenabled", wiredService, "on"]
-            try? pEnableWired.run()
-            pEnableWired.waitUntilExit()
-            
-            // 2. 調整服務順序，將 Wi-Fi 移至第一優先序位（使一般大流量網頁預設走 Wi-Fi）
+            // 2. 調整服務順序，將 Wi-Fi 移至第一優先序位
             var services = self.getAllNetworkServices()
+            var orderOk = false
             if let wifiIdx = services.firstIndex(of: "Wi-Fi") {
                 services.remove(at: wifiIdx)
                 services.insert("Wi-Fi", at: 0)
-                let pOrder = Process()
-                pOrder.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                pOrder.arguments = ["-ordernetworkservices"] + services
-                try? pOrder.run()
-                pOrder.waitUntilExit()
+                orderOk = runSystemCommand("/usr/sbin/networksetup", arguments: ["-ordernetworkservices"] + services).succeeded
             }
             
-            // 3. 為 Codex 與其操控的開發工具 (OpenAI / GitHub / NPM / PyPI / 校內) 綁定有線 4ms VIP 豁免路由！
-            let gateway = self.getWiredGatewayIP(service: wiredService)
-            self.applyCodexWiredExemptionRoutes(wiredService: wiredService, gateway: gateway)
+            // 3. 僅在動態偵測到有效有線閘道時套用豁免路由
+            if let gateway = self.getWiredGatewayIP(service: wiredService) {
+                self.applyCodexWiredExemptionRoutes(wiredService: wiredService, gateway: gateway)
+            }
             
+            let succeeded = rPower.succeeded && rEnableWired.succeeded && orderOk
             DispatchQueue.main.async {
-                self.isWiredTemporarilyDisabled = true
-                self.savePersistedState()
+                if succeeded {
+                    self.isWiredTemporarilyDisabled = true
+                    self.savePersistedState()
+                }
                 
                 self.detectActiveNetwork {
                     self.isSwitchingNetwork = false
@@ -604,10 +656,12 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
                     self.pushDataToWebUI()
                 }
                 
-                self.sendSystemNotification(
-                    title: "🔀 已切換至校園 Wi-Fi（Codex 享有線豁免權）！",
-                    body: "原因：\(reason)。一般網頁已改走 Wi-Fi，Codex 與開發工具仍獨享 4ms 有線極速通道！"
-                )
+                if succeeded {
+                    self.sendSystemNotification(
+                        title: "🔀 已切換至校園 Wi-Fi（Codex 享有線豁免權）！",
+                        body: "原因：\(reason)。一般網頁已改走 Wi-Fi，Codex 與開發工具仍優先走有線通道。"
+                    )
+                }
             }
         }
     }
@@ -619,50 +673,33 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let wiredService = self.disabledWiredServiceName
+            let wiredService = self.disabledWiredServiceName.isEmpty ? self.getWiredServiceName() : self.disabledWiredServiceName
+            guard !wiredService.isEmpty else {
+                DispatchQueue.main.async { self.isSwitchingNetwork = false }
+                return
+            }
+            self.captureCurrentNetworkSnapshot(servicesToInspect: [wiredService, "Wi-Fi"])
             
-            // 1. 啟用有線網路服務
-            let pEnable = Process()
-            pEnable.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            pEnable.arguments = ["-setnetworkserviceenabled", wiredService, "on"]
-            try? pEnable.run()
-            pEnable.waitUntilExit()
+            let rEnable = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setnetworkserviceenabled", wiredService, "on"])
+            let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setadditionalroutes", wiredService])
+            let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setadditionalroutes", "Wi-Fi"])
             
-            // 2. 清除有線與 Wi-Fi 附加路由並關閉 Wi-Fi 電源（確保有線額度用完前 100% 走有線，0 流量消耗 Wi-Fi，且路由完全純淨）
-            let pClearWired = Process()
-            pClearWired.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            pClearWired.arguments = ["-setadditionalroutes", wiredService]
-            try? pClearWired.run()
-            pClearWired.waitUntilExit()
-            
-            let pClearWifi = Process()
-            pClearWifi.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            pClearWifi.arguments = ["-setadditionalroutes", "Wi-Fi"]
-            try? pClearWifi.run()
-            pClearWifi.waitUntilExit()
-            
-            let pWifiOff = Process()
-            pWifiOff.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            pWifiOff.arguments = ["-setairportpower", "en0", "off"]
-            try? pWifiOff.run()
-            pWifiOff.waitUntilExit()
-            
-            // 3. 將有線服務順位調回第一
+            // 3. 將有線服務順位調回第一 (不強制關閉使用者 Wi-Fi 電源，避免中斷其他連線)
             var services = self.getAllNetworkServices()
+            var orderOk = false
             if let wiredIdx = services.firstIndex(of: wiredService) {
                 services.remove(at: wiredIdx)
                 services.insert(wiredService, at: 0)
-                let pOrder = Process()
-                pOrder.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                pOrder.arguments = ["-ordernetworkservices"] + services
-                try? pOrder.run()
-                pOrder.waitUntilExit()
+                orderOk = runSystemCommand("/usr/sbin/networksetup", arguments: ["-ordernetworkservices"] + services).succeeded
             }
             
+            let succeeded = rEnable.succeeded && orderOk
             DispatchQueue.main.async {
-                self.isWiredTemporarilyDisabled = false
-                self.isSplitRoutingEnabled = false
-                self.savePersistedState()
+                if succeeded {
+                    self.isWiredTemporarilyDisabled = false
+                    self.isSplitRoutingEnabled = false
+                    self.savePersistedState()
+                }
                 
                 // 等候 2 秒 DHCP 重新配置 IP
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -680,81 +717,54 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
     func applySplitRouting() {
         let wiredService = getWiredServiceName()
         let wifiService = "Wi-Fi"
+        guard !wiredService.isEmpty else { return }
         
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            self.captureCurrentNetworkSnapshot(servicesToInspect: [wiredService, wifiService])
+            
             if self.isSplitRoutingEnabled {
-                // 1. 確保有線網卡開啟
-                let pEnable = Process()
-                pEnable.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                pEnable.arguments = ["-setnetworkserviceenabled", wiredService, "on"]
-                try? pEnable.run()
-                pEnable.waitUntilExit()
+                let rEnable = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setnetworkserviceenabled", wiredService, "on"])
+                guard rEnable.succeeded else { return }
                 
                 if !self.isWiredTemporarilyDisabled {
-                    // 【有線優先模式】：清除有線額外附加路由，讓預設閘道完全承載所有連線（保證 ChatGPT 與校內網站暢通）
-                    let pClearWired = Process()
-                    pClearWired.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                    pClearWired.arguments = ["-setadditionalroutes", wiredService]
-                    try? pClearWired.run()
-                    pClearWired.waitUntilExit()
+                    let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setadditionalroutes", wiredService])
                     
                     var services = self.getAllNetworkServices()
                     if let wiredIdx = services.firstIndex(of: wiredService) {
                         services.remove(at: wiredIdx)
                         services.insert(wiredService, at: 0)
-                        let pOrder = Process()
-                        pOrder.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                        pOrder.arguments = ["-ordernetworkservices"] + services
-                        try? pOrder.run()
-                        pOrder.waitUntilExit()
+                        let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-ordernetworkservices"] + services)
                     }
                     
-                    // 僅將純大流量影音快取伺服器 (YouTube Video CDN 74.125/216.58) 與 Apple 背景更新 (17.253/17.248) 分流至 Wi-Fi
-                    // 保留 Google 搜尋/API (142.250.*) 與所有網站給有線網路，確保 Codex 操作 Chrome/其他軟體時極速載入！
-                    let wifiGw = self.getServiceGatewayIP(service: wifiService, fallback: "10.10.0.254")
-                    let pWifiRoute = Process()
-                    pWifiRoute.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                    pWifiRoute.arguments = [
-                        "-setadditionalroutes", wifiService,
-                        "74.125.0.0", "255.255.0.0", wifiGw,
-                        "216.58.192.0", "255.255.224.0", wifiGw,
-                        "17.253.0.0", "255.255.0.0", wifiGw,
-                        "17.248.128.0", "255.255.192.0", wifiGw
-                    ]
-                    try? pWifiRoute.run()
-                    pWifiRoute.waitUntilExit()
+                    if let wifiGw = self.getServiceGatewayIP(service: wifiService) {
+                        let _ = runSystemCommand("/usr/sbin/networksetup", arguments: [
+                            "-setadditionalroutes", wifiService,
+                            "74.125.0.0", "255.255.0.0", wifiGw,
+                            "216.58.192.0", "255.255.224.0", wifiGw,
+                            "17.253.0.0", "255.255.0.0", wifiGw,
+                            "17.248.128.0", "255.255.192.0", wifiGw
+                        ])
+                    }
                     
                     DispatchQueue.main.async {
-                        self.sendSystemNotification(
-                            title: "🛡️ Codex 及受控軟體有線豁免已生效！",
-                            body: "Codex 與其操控的瀏覽器/開發工具全面獨享 4ms 有線宿網；純影音快取與系統更新自動分流至 Wi-Fi。"
-                        )
                         self.detectActiveNetwork {
                             self.pushDataToWebUI()
                         }
                     }
                 } else {
-                    // 【Wi-Fi 備援 + Codex/校內千兆 VIP 豁免分流模式】
                     var services = self.getAllNetworkServices()
                     if let wifiIdx = services.firstIndex(of: wifiService) {
                         services.remove(at: wifiIdx)
                         services.insert(wifiService, at: 0)
-                        let pOrder = Process()
-                        pOrder.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                        pOrder.arguments = ["-ordernetworkservices"] + services
-                        try? pOrder.run()
-                        pOrder.waitUntilExit()
+                        let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-ordernetworkservices"] + services)
                     }
                     
-                    let wiredGw = self.getWiredGatewayIP(service: wiredService)
-                    self.applyCodexWiredExemptionRoutes(wiredService: wiredService, gateway: wiredGw)
+                    if let wiredGw = self.getWiredGatewayIP(service: wiredService) {
+                        self.applyCodexWiredExemptionRoutes(wiredService: wiredService, gateway: wiredGw)
+                    }
                     
                     DispatchQueue.main.async {
-                        self.sendSystemNotification(
-                            title: "🔀 雙軌智慧分流（含 Codex 有線豁免）已啟動！",
-                            body: "Codex/GitHub/校內服務強制走 4ms 千兆有線，其餘流量走 Wi-Fi。"
-                        )
                         self.detectActiveNetwork {
                             self.pushDataToWebUI()
                         }
@@ -763,11 +773,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             } else {
                 // 關閉分流：清除附加路由
                 for svc in [wiredService, wifiService] {
-                    let pClear = Process()
-                    pClear.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                    pClear.arguments = ["-setadditionalroutes", svc]
-                    try? pClear.run()
-                    pClear.waitUntilExit()
+                    let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setadditionalroutes", svc])
                 }
                 
                 // 恢復有線網路第一順位
@@ -775,18 +781,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
                 if let wiredIdx = services.firstIndex(of: wiredService) {
                     services.remove(at: wiredIdx)
                     services.insert(wiredService, at: 0)
-                    let pOrder = Process()
-                    pOrder.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                    pOrder.arguments = ["-ordernetworkservices"] + services
-                    try? pOrder.run()
-                    pOrder.waitUntilExit()
+                    let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-ordernetworkservices"] + services)
                 }
                 
                 DispatchQueue.main.async {
-                    self.sendSystemNotification(
-                        title: "雙軌智慧分流已關閉",
-                        body: "已恢復標準網路順位，清除附加靜態路由。"
-                    )
                     self.detectActiveNetwork {
                         self.pushDataToWebUI()
                     }
@@ -795,16 +793,11 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         }
     }
     
-    func getServiceGatewayIP(service: String, fallback: String) -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        p.arguments = ["-getinfo", service]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        try? p.run()
-        p.waitUntilExit()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        for line in out.components(separatedBy: "\n") {
+    func getServiceGatewayIP(service: String) -> String? {
+        guard !service.isEmpty else { return nil }
+        let res = runSystemCommand("/usr/sbin/networksetup", arguments: ["-getinfo", service])
+        guard res.succeeded else { return nil }
+        for line in res.stdout.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.lowercased().hasPrefix("router:") {
                 let parts = trimmed.components(separatedBy: ":")
@@ -816,7 +809,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        return fallback
+        return nil
     }
 
     // 探測單一網卡介面的即時延遲 (ms) 與有效傳輸速率 (Mbps)
@@ -891,17 +884,19 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let wiredDev = "en6"
-            let wifiDev = "en0"
+            let wiredDev = self.getWiredDeviceName() ?? ""
+            let wifiDev = self.getWifiDeviceName()
             
             let group = DispatchGroup()
             var wResult: (reachable: Bool, pingMs: Double, speedMbps: Double) = (false, 999.0, 0.0)
             var wfResult: (reachable: Bool, pingMs: Double, speedMbps: Double) = (false, 999.0, 0.0)
             
-            group.enter()
-            DispatchQueue.global().async {
-                wResult = self.probeInterfaceQuality(interfaceName: wiredDev, runSpeedBurst: forceSpeedBurst, currentKnownMbps: self.wiredSpeedMbps)
-                group.leave()
+            if !wiredDev.isEmpty {
+                group.enter()
+                DispatchQueue.global().async {
+                    wResult = self.probeInterfaceQuality(interfaceName: wiredDev, runSpeedBurst: forceSpeedBurst, currentKnownMbps: self.wiredSpeedMbps)
+                    group.leave()
+                }
             }
             
             group.enter()
@@ -960,44 +955,35 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    func getWiredGatewayIP(service: String) -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        p.arguments = ["-getinfo", service]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        try? p.run()
-        p.waitUntilExit()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        for line in out.components(separatedBy: .newlines) {
-            if line.hasPrefix("Router:") {
-                let r = line.replacingOccurrences(of: "Router:", with: "").trimmingCharacters(in: .whitespaces)
-                if !r.isEmpty && r != "none" {
-                    return r
-                }
-            }
-        }
-        
-        let pRoute = Process()
-        pRoute.executableURL = URL(fileURLWithPath: "/sbin/route")
-        pRoute.arguments = ["-n", "get", "default"]
-        let rPipe = Pipe()
-        pRoute.standardOutput = rPipe
-        try? pRoute.run()
-        pRoute.waitUntilExit()
-        let rOut = String(data: rPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        for line in rOut.components(separatedBy: .newlines) {
-            if line.contains("gateway:") {
-                let parts = line.components(separatedBy: ":")
-                if parts.count >= 2 {
-                    let gw = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !gw.isEmpty && gw.hasPrefix("140.120.") {
-                        return gw
+    func getWiredGatewayIP(service: String) -> String? {
+        guard !service.isEmpty else { return nil }
+        let res = runSystemCommand("/usr/sbin/networksetup", arguments: ["-getinfo", service])
+        if res.succeeded {
+            for line in res.stdout.components(separatedBy: .newlines) {
+                if line.hasPrefix("Router:") {
+                    let r = line.replacingOccurrences(of: "Router:", with: "").trimmingCharacters(in: .whitespaces)
+                    if !r.isEmpty && r != "none" && r != "null" {
+                        return r
                     }
                 }
             }
         }
-        return "140.120.251.126"
+        
+        let routeRes = runSystemCommand("/sbin/route", arguments: ["-n", "get", "default"])
+        if routeRes.succeeded {
+            for line in routeRes.stdout.components(separatedBy: .newlines) {
+                if line.contains("gateway:") {
+                    let parts = line.components(separatedBy: ":")
+                    if parts.count >= 2 {
+                        let gw = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !gw.isEmpty && gw.hasPrefix("140.120.") {
+                            return gw
+                        }
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - 方向 2: 違規風險防禦與計中黑名單主動預警 (NCHU Security & Blacklist)
@@ -1054,85 +1040,111 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
 
     func killCurrentP2PApp() {
         let p2pKeywords = ["qbittorrent", "transmission", "bitcomet", "thunder", "xunlei", "folx", "deluge", "utorrent", "bittorrent", "webtorrent", "aria2c", "motrix", "biglybt"]
+        var terminatedNames: [String] = []
         for app in NSWorkspace.shared.runningApplications {
             let name = (app.localizedName ?? "").lowercased()
             let bid = (app.bundleIdentifier ?? "").lowercased()
             for kw in p2pKeywords {
                 if name.contains(kw) || bid.contains(kw) {
-                    app.terminate()
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
-                        if !app.isTerminated {
-                            kill(app.processIdentifier, SIGKILL)
-                        }
+                    // R4.0 NG-005: 僅發送溫和終止請求，不使用 SIGKILL 避免資料損毀
+                    if app.terminate() {
+                        terminatedNames.append(app.localizedName ?? kw)
                     }
                     break
                 }
             }
         }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        p.arguments = ["-x", "aria2c"]
-        try? p.run()
         
         self.isP2PDetected = false
         self.p2pAppName = ""
         self.pushDataToWebUI()
         
-        self.sendSystemNotification(
-            title: "🛑 已強制終止 P2P 軟體",
-            body: "P2P 軟體已成功關閉，宿網環境安全。"
-        )
+        if !terminatedNames.isEmpty {
+            self.sendSystemNotification(
+                title: "🛑 已請求關閉 P2P 軟體",
+                body: "已向 \(terminatedNames.joined(separator: ", ")) 發送安全結束訊號。",
+                isCritical: true
+            )
+        }
     }
 
     func checkIpBlocklist() {
         guard let url = URL(string: "https://ipblock.nchu.edu.tw/cblocklist_public.php") else { return }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 4.0)
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)", forHTTPHeaderField: "User-Agent")
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5.0)
+        request.setValue("NCHU-NetGuard/4.0", forHTTPHeaderField: "User-Agent")
         
+        // R4.0 NG-001: 使用標準系統 TLS 憑證驗證，不允許 silent fallback
         let config = URLSessionConfiguration.ephemeral
-        let session = URLSession(configuration: config, delegate: InsecureCertDelegate(), delegateQueue: nil)
+        let session = URLSession(configuration: config)
         
         let task = session.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
             let nowStr = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
             
-            if let data = data, let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue)))) {
-                var isBlocked = false
-                var reason = ""
-                
-                if let rangeStart = html.range(of: "<font color=red>", options: .caseInsensitive) {
-                    let sub = html[rangeStart.upperBound...]
-                    if let rangeEnd = sub.range(of: "</font>", options: .caseInsensitive) {
-                        let content = String(sub[..<rangeEnd.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !content.isEmpty {
-                            isBlocked = true
-                            reason = content
-                        }
-                    }
-                }
-                
+            if let err = error as NSError? {
+                let isTLSError = err.domain == NSURLErrorDomain && [
+                    NSURLErrorSecureConnectionFailed,
+                    NSURLErrorServerCertificateHasBadDate,
+                    NSURLErrorServerCertificateUntrusted,
+                    NSURLErrorServerCertificateHasUnknownRoot,
+                    NSURLErrorServerCertificateNotYetValid
+                ].contains(err.code)
+                let label = isTLSError ? "狀態未知 (TLS 憑證驗證失敗)" : "狀態未知 (連線失敗)"
                 DispatchQueue.main.async {
-                    self.isBlacklisted = isBlocked
-                    self.blacklistReason = reason
-                    self.lastBlacklistCheckTime = "\(nowStr) \(isBlocked ? "遭鎖定" : "正常安全")"
-                    
-                    if isBlocked && !self.hasAlertedBlacklist {
-                        self.hasAlertedBlacklist = true
-                        self.sendSystemNotification(
-                            title: "🚨 興大計中黑名單警報！",
-                            body: "您的宿網 IP 已遭校方封鎖！原因：\(reason)"
-                        )
-                    }
+                    self.isBlacklisted = false
+                    self.blacklistReason = ""
+                    self.lastBlacklistCheckTime = "\(nowStr) \(label)"
                     if self.popover.isShown {
                         self.pushDataToWebUI()
                     }
                 }
-            } else {
+                return
+            }
+            
+            guard let httpResp = response as? HTTPURLResponse,
+                  (200...299).contains(httpResp.statusCode),
+                  let data = data,
+                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue)))) else {
                 DispatchQueue.main.async {
-                    self.lastBlacklistCheckTime = "\(nowStr) 探測逾時"
+                    self.isBlacklisted = false
+                    self.blacklistReason = ""
+                    self.lastBlacklistCheckTime = "\(nowStr) 狀態未知 (回應格式異常)"
                     if self.popover.isShown {
                         self.pushDataToWebUI()
                     }
+                }
+                return
+            }
+            
+            var isBlocked = false
+            var reason = ""
+            
+            if let rangeStart = html.range(of: "<font color=red>", options: .caseInsensitive) {
+                let sub = html[rangeStart.upperBound...]
+                if let rangeEnd = sub.range(of: "</font>", options: .caseInsensitive) {
+                    let content = String(sub[..<rangeEnd.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !content.isEmpty {
+                        isBlocked = true
+                        reason = content
+                    }
+                }
+            }
+            
+            DispatchQueue.main.async {
+                self.isBlacklisted = isBlocked
+                self.blacklistReason = reason
+                self.lastBlacklistCheckTime = "\(nowStr) \(isBlocked ? "遭鎖定" : "未見鎖卡紀錄")"
+                
+                if isBlocked && !self.hasAlertedBlacklist {
+                    self.hasAlertedBlacklist = true
+                    self.sendSystemNotification(
+                        title: "🚨 興大計中黑名單警報！",
+                        body: "您的宿網 IP 已遭校方封鎖！原因：\(reason)",
+                        isCritical: true
+                    )
+                }
+                if self.popover.isShown {
+                    self.pushDataToWebUI()
                 }
             }
         }
@@ -1281,9 +1293,17 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         vc.view = webView
         popover.contentViewController = vc
         
-        let htmlURL = Bundle.main.url(forResource: "popover", withExtension: "html") ??
-                      URL(fileURLWithPath: "/Users/liuchuxiang/電腦優化/NCHUTraffic.app/Contents/Resources/popover.html")
-        webView.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())
+        if let htmlURL = Bundle.main.url(forResource: "popover", withExtension: "html") {
+            webView.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())
+        } else {
+            let fallbackHTML = """
+            <!DOCTYPE html><html><body style="font-family:-apple-system;padding:24px;color:#fff;background:#1c1c1e;">
+            <h3>NCHU-NetGuard</h3>
+            <p>找不到 popover.html 資源檔案，請重新執行 make build 打包應用程式。</p>
+            </body></html>
+            """
+            webView.loadHTMLString(fallbackHTML, baseURL: nil)
+        }
     }
 
     @objc func statusBarButtonClicked(_ sender: NSStatusBarButton) {
@@ -1670,15 +1690,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
                 self.lastRawOBytes = (json["last_raw_out"] as? NSNumber)?.uint64Value ?? 0
                 self.displayMode = json["display_mode"] as? Int ?? 0
                 self.isAlertEnabled = json["alert_enabled"] as? Bool ?? true
-                self.isLidGuardEnabled = json["lid_guard_enabled"] as? Bool ?? true
-                self.isIdleGuardEnabled = json["idle_guard_enabled"] as? Bool ?? true
-                self.isAutoWifiFailoverEnabled = json["auto_wifi_failover_enabled"] as? Bool ?? true
+                self.isLidGuardEnabled = json["lid_guard_enabled"] as? Bool ?? false
+                self.isIdleGuardEnabled = json["idle_guard_enabled"] as? Bool ?? false
+                self.isAutoWifiFailoverEnabled = json["auto_wifi_failover_enabled"] as? Bool ?? false
                 self.isWiredTemporarilyDisabled = json["is_wired_temporarily_disabled"] as? Bool ?? false
-                self.disabledWiredServiceName = json["disabled_wired_service_name"] as? String ?? "USB 10/100/1000 LAN"
-                self.isSplitRoutingEnabled = json["split_routing_enabled"] as? Bool ?? (json["is_split_routing_enabled"] as? Bool ?? true)
+                self.disabledWiredServiceName = json["disabled_wired_service_name"] as? String ?? ""
+                self.isSplitRoutingEnabled = json["split_routing_enabled"] as? Bool ?? (json["is_split_routing_enabled"] as? Bool ?? false)
                 self.isMidnightScheduleEnabled = json["midnight_schedule_enabled"] as? Bool ?? false
-                self.isSpeedAutoSwitchEnabled = json["speed_auto_switch_enabled"] as? Bool ?? true
-                self.isP2PShieldAutoKillEnabled = json["p2p_shield_auto_kill_enabled"] as? Bool ?? true
+                self.isSpeedAutoSwitchEnabled = json["speed_auto_switch_enabled"] as? Bool ?? false
+                self.isP2PShieldAutoKillEnabled = json["p2p_shield_auto_kill_enabled"] as? Bool ?? false
             } else {
                 if !savedDate.isEmpty {
                     let oldDl = (json["dorm_in"] as? Double ?? (json["today_in"] as? Double ?? 0)) + (json["wifi_in"] as? Double ?? 0)
@@ -1736,7 +1756,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             "active_interface": activeInterface
         ]
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
-            try? data.write(to: URL(fileURLWithPath: stateFilePath))
+            try? data.write(to: URL(fileURLWithPath: stateFilePath), options: [.atomic])
         }
     }
 
@@ -1812,14 +1832,6 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             try? ipProcess.run()
             ipProcess.waitUntilExit()
             let ipOut = String(data: ipPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            
-            if ipOut.isEmpty {
-                let pWifiOn = Process()
-                pWifiOn.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-                pWifiOn.arguments = ["-setairportpower", "en0", "on"]
-                try? pWifiOn.run()
-                pWifiOn.waitUntilExit()
-            }
             
             DispatchQueue.main.async {
                 let ifaceChanged = (self.activeInterface != foundInterface)
@@ -2128,11 +2140,10 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         lastCriticalNotificationTime = now
         
         DispatchQueue.global(qos: .utility).async {
-            let script = "display notification \"\(body)\" with title \"\(title)\""
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", script]
-            try? process.run()
+            let safeBody = body.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let safeTitle = title.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let script = "display notification \"\(safeBody)\" with title \"\(safeTitle)\""
+            let _ = runSystemCommand("/usr/bin/osascript", arguments: ["-e", script])
         }
     }
 
@@ -2243,6 +2254,25 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    func resolveTrafficMonitorScriptPath() -> String? {
+        if let envPath = ProcessInfo.processInfo.environment["NCHU_TRAFFIC_MONITOR_SCRIPT"],
+           FileManager.default.fileExists(atPath: envPath) {
+            return envPath
+        }
+        if let bundled = Bundle.main.url(forResource: "traffic_monitor", withExtension: "py")?.path,
+           FileManager.default.fileExists(atPath: bundled) {
+            return bundled
+        }
+        let repoRelative = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("scripts/traffic_monitor.py").path
+        if FileManager.default.fileExists(atPath: repoRelative) {
+            return repoRelative
+        }
+        return nil
+    }
+
     func syncWithTop100Server() {
         guard isDormNetwork else {
             DispatchQueue.main.async {
@@ -2250,22 +2280,19 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             }
             return
         }
+        guard let scriptPath = resolveTrafficMonitorScriptPath() else { return }
         DispatchQueue.global(qos: .background).async { [weak self] in
             guard let self = self else { return }
-            let scriptPath = "/Users/liuchuxiang/電腦優化/traffic_monitor.py"
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            process.arguments = [scriptPath, "--json"]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            try? process.run()
-            process.waitUntilExit()
-            
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                DispatchQueue.main.async {
-                    self.top100Data = json["top100"] as? [String: Any]
-                }
+            let result = runSystemCommand("/usr/bin/python3", arguments: [scriptPath, "--json"])
+            guard result.succeeded,
+                  let data = result.stdout.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+                  let top100 = json["top100"] as? [String: Any],
+                  (top100["status"] as? String) == "ok" else {
+                return
+            }
+            DispatchQueue.main.async {
+                self.top100Data = top100
             }
         }
     }
@@ -2277,13 +2304,16 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
     }
 
     func toggleLaunchAtLogin() {
-        let launchAgentPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/tw.edu.nchu.dorm.traffic.plist").path
+        let launchAgentsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents")
+        let launchAgentPath = launchAgentsDir
+            .appendingPathComponent("tw.edu.nchu.dorm.traffic.plist").path
         
         if isLaunchAtLoginEnabled() {
             try? FileManager.default.removeItem(atPath: launchAgentPath)
         } else {
-            let appPath = "/Users/liuchuxiang/Applications/NCHUTraffic.app/Contents/MacOS/NCHUTraffic"
+            guard let appPath = Bundle.main.executablePath, !appPath.isEmpty else { return }
+            try? FileManager.default.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
             let plistContent = """
             <?xml version="1.0" encoding="UTF-8"?>
             <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -2586,12 +2616,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
     }
 
     @objc func quitApp() {
-        if isWiredTemporarilyDisabled {
-            let pEnable = Process()
-            pEnable.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            pEnable.arguments = ["-setnetworkserviceenabled", disabledWiredServiceName, "on"]
-            try? pEnable.run()
-            pEnable.waitUntilExit()
+        // R4.0 NG-005: 退出前確保任何暫停的進程都已恢復，避免殘留凍結狀態
+        if !pausedPIDs.isEmpty {
+            for pid in pausedPIDs {
+                kill(pid, SIGCONT)
+            }
+            pausedPIDs.removeAll()
+        }
+        if isWiredTemporarilyDisabled && !disabledWiredServiceName.isEmpty {
+            let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setnetworkserviceenabled", disabledWiredServiceName, "on"])
         }
         savePersistedState()
         NSApplication.shared.terminate(nil)

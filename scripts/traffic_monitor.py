@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import urllib.request
+import urllib.error
 import ssl
 import json
 import time
@@ -78,17 +79,21 @@ def get_top_apps():
         return []
 
 def get_top100_data(ip_addr):
+    if not ip_addr or not ip_addr.startswith("140.120."):
+        return {"in_top1000": False, "status": "skipped", "error": None}
+
     today = get_today_string()
     url = f"https://top100.nchu.edu.tw/nchubody2.php?date={today}"
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    
+
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, context=ctx, timeout=3) as response:
-            html = response.read().decode('big5', errors='ignore')
-            
+        req = urllib.request.Request(url, headers={"User-Agent": "NCHU-NetGuard/4.0"})
+        with urllib.request.urlopen(req, context=ctx, timeout=5) as response:
+            status_code = getattr(response, "status", 200)
+            if status_code < 200 or status_code >= 300:
+                return {"in_top1000": False, "status": "unknown", "error": f"http_{status_code}"}
+            html = response.read().decode("big5", errors="replace")
+
             if ip_addr in html:
                 pattern = re.compile(
                     r'<td[^>]*>(\d+)</td>.*?<td[^>]*><nobr>(.*?)</nobr></td>.*?<td[^>]*><nobr>(.*?)</nobr></td>.*?<td[^>]*><nobr>(.*?)</nobr></td>.*?<td[^>]*><nobr>(.*?)</nobr></td>.*?<td[^>]*><nobr>(.*?)</nobr></td>',
@@ -112,11 +117,19 @@ def get_top100_data(ip_addr):
                             "in_bytes": parse_unit(dl_str),
                             "out_bytes": parse_unit(ul_str),
                             "total_bytes": parse_unit(total_str),
-                            "in_top1000": True
+                            "in_top1000": True,
+                            "status": "ok",
+                            "error": None
                         }
-    except Exception:
-        pass
-    return {"in_top1000": False}
+            return {"in_top1000": False, "status": "ok", "error": None}
+    except ssl.SSLError as e:
+        return {"in_top1000": False, "status": "unknown", "error": f"tls_error: {getattr(e, 'reason', None) or str(e)}"}
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, ssl.SSLError):
+            return {"in_top1000": False, "status": "unknown", "error": f"tls_error: {e.reason}"}
+        return {"in_top1000": False, "status": "unknown", "error": f"network_error: {e.reason}"}
+    except Exception as e:
+        return {"in_top1000": False, "status": "unknown", "error": f"parse_error: {e}"}
 
 def format_bytes(b):
     if b >= 1024 * 1024 * 1024:
@@ -145,17 +158,18 @@ def print_progress_bar(used, total, length=30):
     return f"{c}[{bar}] {pct:5.1f}%{reset}"
 
 def query_traffic():
-    iface = "en6"
-    ip = "140.120.251.121"
+    iface = ""
+    ip = ""
     try:
-        route_out = subprocess.check_output(["route", "get", "default"], text=True)
+        route_out = subprocess.check_output(["route", "get", "default"], text=True, stderr=subprocess.DEVNULL)
         for line in route_out.splitlines():
             if "interface:" in line:
-                iface = line.split(":")[1].strip()
+                iface = line.split(":", 1)[1].strip()
                 break
-        ip_out = subprocess.check_output(["ipconfig", "getifaddr", iface], text=True).strip()
-        if ip_out:
-            ip = ip_out
+        if iface:
+            ip_out = subprocess.check_output(["ipconfig", "getifaddr", iface], text=True, stderr=subprocess.DEVNULL).strip()
+            if ip_out:
+                ip = ip_out
     except Exception:
         pass
 
@@ -168,25 +182,26 @@ def query_traffic():
         local_in = state.get("ext_in", 0.0)
         local_out = state.get("ext_out", 0.0)
     local_total = local_in + local_out
-    
-    top100 = get_top100_data(ip) if is_dorm else {"in_top1000": False}
-    
+
+    top100 = get_top100_data(ip) if is_dorm else {"in_top1000": False, "status": "skipped", "error": None}
+
     in_bytes = max(local_in, top100.get("in_bytes", 0))
     out_bytes = max(local_out, top100.get("out_bytes", 0))
     total_bytes = max(local_total, top100.get("total_bytes", 0))
-    
+
     total_quota_bytes = TOTAL_QUOTA_GB * (1024**3)
     dl_quota_bytes = DL_QUOTA_GB * (1024**3)
     ul_quota_bytes = UL_QUOTA_GB * (1024**3)
-    
+
     rem_total_bytes = max(0, total_quota_bytes - total_bytes)
     rem_dl_bytes = max(0, dl_quota_bytes - in_bytes)
     rem_ul_bytes = max(0, ul_quota_bytes - out_bytes)
-    
+
     return {
+        "schema_version": "1.0",
         "date": get_today_string(),
-        "iface": iface,
-        "ip": ip,
+        "iface": iface or "unknown",
+        "ip": ip or "unknown",
         "is_dorm": is_dorm,
         "time": time.strftime('%Y-%m-%d %H:%M:%S'),
         "total_quota": total_quota_bytes,
@@ -261,11 +276,14 @@ def display_report():
         
     if not data['ip'].startswith("140.120."):
         print(" 💡 \033[1;32m目前網路環境為【外部網路 / 個人熱點】，不受興大宿舍 11GB 配額與限速限制，可自由使用！\033[0m")
+    elif data['top100'].get("status") != "ok":
+        err_msg = data['top100'].get("error") or "無法取得校方資料"
+        print(f" ❓ \033[1;33m校內 Top 1000 狀態: 未知 ({err_msg}) — 請勿視為安全\033[0m")
     elif data['top100'].get("in_top1000"):
         rank = data['top100'].get("rank")
         print(f" ⚠️  \033[1;33m校內 Top 1000 狀態: 已列入榜單第 {rank} 名\033[0m")
     else:
-        print(" ✅ \033[1;32m校內 Top 1000 狀態: 安全 (未進入前 1000 名高用量榜單，綠燈)\033[0m")
+        print(" ✅ \033[1;32m校內 Top 1000 狀態: 未列入前 1000 名榜單 (校方統計可能有延遲)\033[0m")
         
     usage_pct = (data['used_total'] / data['total_quota']) * 100
     if usage_pct < 60:
@@ -278,7 +296,13 @@ def display_report():
     print("\033[1;36m============================================================\033[0m")
 
 def main():
-    display_report()
+    parser = argparse.ArgumentParser(description="NCHU-NetGuard CLI traffic monitor")
+    parser.add_argument("--json", action="store_true", help="Output versioned JSON payload")
+    args = parser.parse_args()
+    if args.json:
+        print(json.dumps(query_traffic(), ensure_ascii=False))
+    else:
+        display_report()
 
 if __name__ == "__main__":
     main()
