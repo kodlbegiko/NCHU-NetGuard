@@ -18,8 +18,10 @@ jobs:
           swift --version
           python3 --version
 
-      - name: Build legacy macOS app bundle
-        run: make build
+      - name: Build legacy and native SwiftUI macOS app bundles
+        run: |
+          make build
+          make build-app
 
       - name: Run R4.0 static safety, CLI contract, and SwiftPM tests
         run: make test

@@ -1,5 +1,6 @@
 import Foundation
 import NetGuardCore
+import PlatformAdapters
 import XCTest
 @testable import RecoveryEngine
 
@@ -161,5 +162,24 @@ final class RecoveryEngineTests: XCTestCase {
         let routes = try await adapter.currentAdditionalRoutes(service: "USB LAN")
         XCTAssertEqual(order, ["USB LAN", "Wi-Fi"])
         XCTAssertEqual(routes, ["140.120.0.0/16"])
+    }
+
+    func testMacOSNetworkAdapterParsersWithoutHostMutation() {
+        let servicesOutput = """
+        An asterisk (*) denotes that a network service is disabled.
+        USB 10/100/1000 LAN
+        Wi-Fi
+        *Thunderbolt Bridge
+        """
+        XCTAssertEqual(MacOSNetworkAdapter.parseServiceList(servicesOutput), ["USB 10/100/1000 LAN", "Wi-Fi"])
+
+        XCTAssertEqual(
+            MacOSNetworkAdapter.parseAdditionalRoutes("There are no additional IP routes on Wi-Fi."),
+            []
+        )
+        XCTAssertEqual(
+            MacOSNetworkAdapter.parseAdditionalRoutes("140.120.0.0 255.255.0.0 140.120.1.254\n"),
+            ["140.120.0.0 255.255.0.0 140.120.1.254"]
+        )
     }
 }

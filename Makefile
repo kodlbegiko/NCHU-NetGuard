@@ -1,9 +1,11 @@
 APP_NAME := NCHUTraffic.app
+NATIVE_APP_NAME := NCHU-NetGuard.app
 BUILD_DIR := build
 APP_BUNDLE := $(BUILD_DIR)/$(APP_NAME)
+NATIVE_APP_BUNDLE := $(BUILD_DIR)/$(NATIVE_APP_NAME)
 INSTALL_DIR ?= $(HOME)/Applications
 
-.PHONY: build install uninstall test clean
+.PHONY: build build-app install install-app uninstall uninstall-app test clean
 
 build:
 	mkdir -p $(APP_BUNDLE)/Contents/MacOS
@@ -13,15 +15,37 @@ build:
 	cp src/Resources/popover.html $(APP_BUNDLE)/Contents/Resources/
 	cp scripts/traffic_monitor.py $(APP_BUNDLE)/Contents/Resources/
 
+build-app:
+	@case "$(CURDIR)" in \
+		*:*) swift build -c release --build-system native ;; \
+		*) swift build -c release ;; \
+	esac
+	mkdir -p $(NATIVE_APP_BUNDLE)/Contents/MacOS
+	mkdir -p $(NATIVE_APP_BUNDLE)/Contents/Resources
+	cp .build/release/NetGuardApp $(NATIVE_APP_BUNDLE)/Contents/MacOS/NetGuardApp
+	cp .build/release/netguard-cli $(NATIVE_APP_BUNDLE)/Contents/Resources/netguard-cli
+	cp Apps/NetGuardApp/Info.plist $(NATIVE_APP_BUNDLE)/Contents/Info.plist
+	@echo "Built native SwiftUI app at $(NATIVE_APP_BUNDLE)"
+
 install: build
 	mkdir -p "$(INSTALL_DIR)"
 	rm -rf "$(INSTALL_DIR)/$(APP_NAME)"
 	cp -R $(APP_BUNDLE) "$(INSTALL_DIR)/$(APP_NAME)"
-	@echo "Installed to $(INSTALL_DIR)/$(APP_NAME)"
+	@echo "Installed legacy app to $(INSTALL_DIR)/$(APP_NAME)"
+
+install-app: build-app
+	mkdir -p "$(INSTALL_DIR)"
+	rm -rf "$(INSTALL_DIR)/$(NATIVE_APP_NAME)"
+	cp -R $(NATIVE_APP_BUNDLE) "$(INSTALL_DIR)/$(NATIVE_APP_NAME)"
+	@echo "Installed native SwiftUI app to $(INSTALL_DIR)/$(NATIVE_APP_NAME)"
 
 uninstall:
 	rm -rf "$(INSTALL_DIR)/$(APP_NAME)"
 	@echo "Removed $(INSTALL_DIR)/$(APP_NAME)"
+
+uninstall-app:
+	rm -rf "$(INSTALL_DIR)/$(NATIVE_APP_NAME)"
+	@echo "Removed $(INSTALL_DIR)/$(NATIVE_APP_NAME)"
 
 test:
 	python3 -m unittest discover -s tests -v

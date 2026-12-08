@@ -19,6 +19,7 @@ let package = Package(
         .library(name: "NCHUCampusProvider", targets: ["NCHUCampusProvider"]),
         .library(name: "AppMonitor", targets: ["AppMonitor"]),
         .library(name: "Diagnostics", targets: ["Diagnostics"]),
+        .library(name: "PlatformAdapters", targets: ["PlatformAdapters"]),
         .executable(name: "netguard-cli", targets: ["NetGuardCLI"]),
         .executable(name: "NetGuardApp", targets: ["NetGuardApp"])
     ],
@@ -45,6 +46,7 @@ let package = Package(
         .target(name: "NCHUCampusProvider", dependencies: ["NetGuardCore", "TrafficEngine"], path: "Sources/CampusProviders/NCHU"),
         .target(name: "AppMonitor", dependencies: ["NetGuardCore"], path: "Sources/AppMonitor"),
         .target(name: "Diagnostics", dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine"], path: "Sources/Diagnostics"),
+        .target(name: "PlatformAdapters", dependencies: ["NetGuardCore", "RecoveryEngine"], path: "Sources/PlatformAdapters"),
 
         // R4.3 Apps
         .executableTarget(
@@ -66,15 +68,17 @@ let package = Package(
                 "DataStore",
                 "NCHUCampusProvider",
                 "AppMonitor",
-                "Diagnostics"
+                "Diagnostics",
+                "PlatformAdapters"
             ],
-            path: "Apps/NetGuardApp"
+            path: "Apps/NetGuardApp",
+            exclude: ["Info.plist"]
         ),
 
         // Tests
         .testTarget(name: "NetGuardCoreTests", dependencies: ["NetGuardCore"], path: "tests/NetGuardCoreTests"),
         .testTarget(name: "TrafficEngineTests", dependencies: ["TrafficEngine", "NetGuardCore"], path: "tests/TrafficEngineTests"),
-        .testTarget(name: "RecoveryEngineTests", dependencies: ["RecoveryEngine", "NetGuardCore"], path: "tests/RecoveryEngineTests"),
+        .testTarget(name: "RecoveryEngineTests", dependencies: ["RecoveryEngine", "PlatformAdapters", "NetGuardCore"], path: "tests/RecoveryEngineTests"),
         .testTarget(name: "NetworkEngineTests", dependencies: ["NetworkEngine", "RecoveryEngine", "NetGuardCore"], path: "tests/NetworkEngineTests"),
         .testTarget(
             name: "AutomationTests",
