@@ -28,7 +28,8 @@ private final class SQLiteHandle: @unchecked Sendable {
 /// SQLite-backed local traffic and audit store with schema migrations, range views (7/30/90/365d),
 /// CSV export, retention pruning, and full deletion (ROADMAP R4.5).
 public actor SQLiteTrafficStore {
-    public static let currentSchemaVersion: Int32 = 1
+    public static let currentSchemaVersion: Int32 = 2
+    public static let defaultMaxAuditEvents: Int = 1000
 
     private let dbPath: String
     private let handle: SQLiteHandle
@@ -70,9 +71,15 @@ public actor SQLiteTrafficStore {
                     category TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     outcome TEXT NOT NULL,
-                    redacted INTEGER NOT NULL
+                    redacted INTEGER NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
                 );
-                PRAGMA user_version = 1;
+                PRAGMA user_version = 2;
+            """)
+        } else if version < 2 {
+            try exec(db: db, sql: """
+                ALTER TABLE event_audit ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';
+                PRAGMA user_version = 2;
             """)
         }
     }
@@ -270,11 +277,11 @@ public actor SQLiteTrafficStore {
         try Self.exec(db: db, sql: "DELETE FROM traffic_daily; DELETE FROM event_audit;")
     }
 
-    /// Persists a redacted `EventRecord` into the `event_audit` table (N7).
-    public func appendAuditEvent(_ event: EventRecord) throws {
+    /// Persists a redacted `EventRecord` (including `metadata` JSON) into `event_audit` and enforces bounded retention (N7 & M3).
+    public func appendAuditEvent(_ event: EventRecord, keepLatest: Int = SQLiteTrafficStore.defaultMaxAuditEvents) throws {
         let sql = """
-            INSERT OR REPLACE INTO event_audit (id, timestamp, category, reason, outcome, redacted)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6);
+            INSERT OR REPLACE INTO event_audit (id, timestamp, category, reason, outcome, redacted, metadata_json)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -283,19 +290,48 @@ public actor SQLiteTrafficStore {
         }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let iso = ISO8601DateFormatter().string(from: event.timestamp)
+        let metadataJSON: String
+        if let encoded = try? JSONEncoder().encode(event.metadata),
+           let str = String(data: encoded, encoding: .utf8) {
+            metadataJSON = str
+        } else {
+            metadataJSON = "{}"
+        }
         sqlite3_bind_text(stmt, 1, event.id, -1, transient)
         sqlite3_bind_text(stmt, 2, iso, -1, transient)
         sqlite3_bind_text(stmt, 3, event.category.rawValue, -1, transient)
         sqlite3_bind_text(stmt, 4, event.reason, -1, transient)
         sqlite3_bind_text(stmt, 5, event.outcome.rawValue, -1, transient)
         sqlite3_bind_int(stmt, 6, event.redacted ? 1 : 0)
+        sqlite3_bind_text(stmt, 7, metadataJSON, -1, transient)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        if keepLatest > 0 {
+            try pruneAuditEvents(keepLatest: keepLatest)
+        }
+    }
+
+    public func pruneAuditEvents(keepLatest: Int = SQLiteTrafficStore.defaultMaxAuditEvents) throws {
+        let sql = """
+            DELETE FROM event_audit
+            WHERE id NOT IN (
+                SELECT id FROM event_audit ORDER BY timestamp DESC LIMIT ?1
+            );
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        sqlite3_bind_int(stmt, 1, Int32(max(1, keepLatest)))
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw NetGuardError.snapshotCorrupted(path: dbPath)
         }
     }
 
     public func fetchRecentAuditEvents(limit: Int = 50) throws -> [EventRecord] {
-        let sql = "SELECT id, timestamp, category, reason, outcome, redacted FROM event_audit ORDER BY timestamp DESC LIMIT ?1;"
+        let sql = "SELECT id, timestamp, category, reason, outcome, redacted, metadata_json FROM event_audit ORDER BY timestamp DESC LIMIT ?1;"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -303,22 +339,30 @@ public actor SQLiteTrafficStore {
         }
         sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
         let isoFormatter = ISO8601DateFormatter()
+        let decoder = JSONDecoder()
         var events: [EventRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let id = String(cString: sqlite3_column_text(stmt, 0))
             let tsStr = String(cString: sqlite3_column_text(stmt, 1))
+            guard let parsedTimestamp = isoFormatter.date(from: tsStr) else {
+                // M3: Never silently fabricate Date() on corrupt audit timestamps
+                throw NetGuardError.snapshotCorrupted(path: "\(dbPath): invalid audit timestamp '\(tsStr)'")
+            }
             let catStr = String(cString: sqlite3_column_text(stmt, 2))
             let reason = String(cString: sqlite3_column_text(stmt, 3))
             let outStr = String(cString: sqlite3_column_text(stmt, 4))
             let redacted = sqlite3_column_int(stmt, 5) != 0
+            let metaStr = sqlite3_column_text(stmt, 6).map { String(cString: $0) } ?? "{}"
+            let metadata = (try? decoder.decode([String: String].self, from: Data(metaStr.utf8))) ?? [:]
             events.append(
                 EventRecord(
                     id: id,
-                    timestamp: isoFormatter.date(from: tsStr) ?? Date(),
+                    timestamp: parsedTimestamp,
                     category: EventCategory(rawValue: catStr) ?? .security,
                     reason: reason,
                     outcome: EventOutcome(rawValue: outStr) ?? .unknown,
-                    redacted: redacted
+                    redacted: redacted,
+                    metadata: metadata
                 )
             )
         }

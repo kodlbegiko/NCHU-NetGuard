@@ -86,8 +86,9 @@ func runSystemCommand(_ executablePath: String, arguments: [String]) -> CommandR
 }
 
 func saveNetworkPreMutationSnapshot(services: [String], additionalRoutesByService: [String: String]) {
+    // L1: Isolated legacy snapshot path so it never collides with modular RecoverySnapshot (~/.nchu_network_snapshot.json)
     let snapshotURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".nchu_network_snapshot.json")
+        .appendingPathComponent(".nchu_network_snapshot_legacy.json")
     let payload: [String: Any] = [
         "schema_version": "1.0",
         "captured_at": ISO8601DateFormatter().string(from: Date()),
@@ -495,6 +496,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             
             DispatchQueue.main.async {
                 self.pausedPIDs = stopped
+                self.savePersistedState()
             }
         }
         
@@ -511,6 +513,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
                 kill(pid, SIGCONT)
             }
             pausedPIDs.removeAll()
+            savePersistedState()
         }
         
         sendSystemNotification(
@@ -601,9 +604,15 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         guard res.succeeded else { return [] }
         var services: [String] = []
         for line in res.stdout.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            var trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty && !trimmed.starts(with: "An asterisk") {
-                services.append(trimmed)
+                // L4: Strip leading '*' from disabled services before passing to -ordernetworkservices
+                if trimmed.hasPrefix("*") {
+                    trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                }
+                if !trimmed.isEmpty {
+                    services.append(trimmed)
+                }
             }
         }
         return services
@@ -845,7 +854,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
         }
         
         var measuredMbps = currentKnownMbps
-        if runSpeedBurst || pingVal > 85.0 {
+        // L3: Never auto-trigger 256 KiB curl burst on high ping; run burst ONLY on explicit manual request.
+        if runSpeedBurst {
             let pCurl = Process()
             pCurl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
             pCurl.arguments = [
@@ -864,11 +874,6 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             let parts = outCurl.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "|")
             if let bps = Double(parts.first ?? "0"), bps > 0 {
                 measuredMbps = max(0.1, (bps * 8.0) / 1_000_000.0)
-            }
-        } else {
-            // 零額度微探測：依 RTT 微幅更新速率估算
-            if pingVal < 10.0 && measuredMbps < 15.0 {
-                measuredMbps = 22.8
             }
         }
         return (true, pingVal, measuredMbps)
@@ -1268,12 +1273,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             self?.checkIpBlocklist()
         }
         
-        // 每 15 秒背景自動檢測雙網卡延遲與速率，當目前網路太慢時自動切換至較快的網路
+        // 每 15 秒背景僅做零流量延遲檢測（L3：不自動發起 256 KiB curl 測速）
         speedGuardTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             self?.evaluateDualNetworkSpeedAndSwitch(forceSpeedBurst: false, manualTrigger: false)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.evaluateDualNetworkSpeedAndSwitch(forceSpeedBurst: true, manualTrigger: false)
         }
     }
 
@@ -1699,7 +1701,21 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
                 self.isMidnightScheduleEnabled = json["midnight_schedule_enabled"] as? Bool ?? false
                 self.isSpeedAutoSwitchEnabled = json["speed_auto_switch_enabled"] as? Bool ?? false
                 self.isP2PShieldAutoKillEnabled = json["p2p_shield_auto_kill_enabled"] as? Bool ?? false
+                // L6: Resume any orphaned SIGSTOP PIDs persisted prior to an unexpected crash
+                if let orphaned = json["paused_pids"] as? [Int] {
+                    for pid in orphaned where pid > 1 {
+                        kill(pid_t(pid), SIGCONT)
+                    }
+                }
+                self.pausedPIDs.removeAll()
             } else {
+                // L6: Resume any orphaned SIGSTOP PIDs across day rollover too
+                if let orphaned = json["paused_pids"] as? [Int] {
+                    for pid in orphaned where pid > 1 {
+                        kill(pid_t(pid), SIGCONT)
+                    }
+                }
+                self.pausedPIDs.removeAll()
                 if !savedDate.isEmpty {
                     let oldDl = (json["dorm_in"] as? Double ?? (json["today_in"] as? Double ?? 0)) + (json["wifi_in"] as? Double ?? 0)
                     let oldUl = (json["dorm_out"] as? Double ?? (json["today_out"] as? Double ?? 0)) + (json["wifi_out"] as? Double ?? 0)
@@ -1714,6 +1730,9 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
                 self.wifiTodayOutBytes = 0.0
                 self.extTodayInBytes = 0.0
                 self.extTodayOutBytes = 0.0
+                // L5: Reset raw counter baselines on cross-day restart so yesterday's delta isn't added to today
+                self.lastRawIBytes = 0
+                self.lastRawOBytes = 0
                 self.alertTierSent = 0
                 self.isEmergencyBrakeActive = false
                 if self.isWiredTemporarilyDisabled {
@@ -1753,7 +1772,8 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             "is_dorm": isDormNetwork,
             "is_campus_wifi": isCampusWifi,
             "current_ip": currentIP,
-            "active_interface": activeInterface
+            "active_interface": activeInterface,
+            "paused_pids": pausedPIDs.map { Int($0) }
         ]
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
             try? data.write(to: URL(fileURLWithPath: stateFilePath), options: [.atomic])
@@ -2622,6 +2642,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
                 kill(pid, SIGCONT)
             }
             pausedPIDs.removeAll()
+            savePersistedState()
         }
         if isWiredTemporarilyDisabled && !disabledWiredServiceName.isEmpty {
             let _ = runSystemCommand("/usr/sbin/networksetup", arguments: ["-setnetworkserviceenabled", disabledWiredServiceName, "on"])

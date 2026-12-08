@@ -34,6 +34,35 @@ public struct DimensionQuotaStatus: Codable, Sendable, Equatable {
     public let alertLevel: QuotaAlertLevel
     /// True when local counters are `.stale` (e.g., sleep gap) and no fresh provider supersedes them (R4).
     public let isLowerBoundEstimate: Bool
+
+    public init(
+        limitBytes: UInt64?,
+        localUsedBytes: UInt64,
+        providerUsedBytes: UInt64?,
+        conservativeRemainingBytes: UInt64?,
+        usageRatio: Double?,
+        alertLevel: QuotaAlertLevel,
+        isLowerBoundEstimate: Bool = false
+    ) {
+        self.limitBytes = limitBytes
+        self.localUsedBytes = localUsedBytes
+        self.providerUsedBytes = providerUsedBytes
+        self.conservativeRemainingBytes = conservativeRemainingBytes
+        self.usageRatio = usageRatio
+        self.alertLevel = alertLevel
+        self.isLowerBoundEstimate = isLowerBoundEstimate
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.limitBytes = try c.decodeIfPresent(UInt64.self, forKey: .limitBytes)
+        self.localUsedBytes = try c.decode(UInt64.self, forKey: .localUsedBytes)
+        self.providerUsedBytes = try c.decodeIfPresent(UInt64.self, forKey: .providerUsedBytes)
+        self.conservativeRemainingBytes = try c.decodeIfPresent(UInt64.self, forKey: .conservativeRemainingBytes)
+        self.usageRatio = try c.decodeIfPresent(Double.self, forKey: .usageRatio)
+        self.alertLevel = try c.decode(QuotaAlertLevel.self, forKey: .alertLevel)
+        self.isLowerBoundEstimate = try c.decodeIfPresent(Bool.self, forKey: .isLowerBoundEstimate) ?? false
+    }
 }
 
 /// Side-by-side reconciliation of local counter estimates and campus provider observations.
@@ -132,6 +161,9 @@ public enum QuotaReconciler {
             level = .strongWarning85
         } else if ratio >= 0.70 {
             level = .warning70
+        } else if isLowerBound {
+            // M2: Stale local counters under 70% are only a lower bound; never claim green `.normal`
+            level = .unknown
         } else {
             level = .normal
         }

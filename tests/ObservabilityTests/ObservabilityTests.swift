@@ -115,6 +115,17 @@ final class ObservabilityTests: XCTestCase {
         XCTAssertTrue(singleLineOther.isBlocked)
         XCTAssertEqual(singleLineOther.reason, "P2P 違規")
 
+        // M1: Support #ff0000, inline CSS style="color:red", and reason-before-IP single-line layouts
+        let hexRedHTML = ##"<html><body>140.120.1.77 <font color="#ff0000">超流</font></body></html>"##
+        let hexRes = NCHUHTMLParser.parseBlocklist(html: hexRedHTML, targetIP: "140.120.1.77", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertTrue(hexRes.isBlocked)
+        XCTAssertEqual(hexRes.reason, "超流")
+
+        let cssReasonBeforeIP = #"<html><body><span style="color: red;">惡意掃描</span> 140.120.1.88</body></html>"#
+        let cssRes = NCHUHTMLParser.parseBlocklist(html: cssReasonBeforeIP, targetIP: "140.120.1.88", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertTrue(cssRes.isBlocked)
+        XCTAssertEqual(cssRes.reason, "惡意掃描")
+
         let emptyResp = NCHUHTMLParser.parseBlocklist(html: "   ", targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertEqual(emptyResp.freshness, .unknown)
     }
@@ -123,18 +134,26 @@ final class ObservabilityTests: XCTestCase {
         let store = try SQLiteTrafficStore(path: ":memory:")
         let t1 = Date(timeIntervalSince1970: 1_796_716_800)
         let t2 = Date(timeIntervalSince1970: 1_796_716_860)
+        let t3 = Date(timeIntervalSince1970: 1_796_716_920)
         try await store.appendAuditEvent(
-            EventRecord(id: "evt-1", timestamp: t1, category: .security, reason: "First check", outcome: .succeeded)
+            EventRecord(id: "evt-1", timestamp: t1, category: .security, reason: "First check", outcome: .succeeded),
+            keepLatest: 2
         )
         try await store.appendAuditEvent(
-            EventRecord(id: "evt-2", timestamp: t2, category: .recovery, reason: "Rollback verified", outcome: .rolledBack)
+            EventRecord(id: "evt-2", timestamp: t2, category: .recovery, reason: "Rollback verified", outcome: .rolledBack, metadata: ["transactionID": "tx-42"]),
+            keepLatest: 2
+        )
+        try await store.appendAuditEvent(
+            EventRecord(id: "evt-3", timestamp: t3, category: .security, reason: "Third check", outcome: .succeeded),
+            keepLatest: 2
         )
         let fetched = try await store.fetchRecentAuditEvents(limit: 10)
+        // M3: Bounded retention keeps only latest 2 rows and preserves metadata
         XCTAssertEqual(fetched.count, 2)
-        XCTAssertEqual(fetched[0].id, "evt-2")
-        XCTAssertEqual(fetched[0].outcome, .rolledBack)
-        XCTAssertEqual(fetched[1].id, "evt-1")
-        XCTAssertEqual(fetched[1].category, .security)
+        XCTAssertEqual(fetched[0].id, "evt-3")
+        XCTAssertEqual(fetched[1].id, "evt-2")
+        XCTAssertEqual(fetched[1].outcome, .rolledBack)
+        XCTAssertEqual(fetched[1].metadata["transactionID"], "tx-42")
     }
 
     func testFetchRecentDaysLimitsByDistinctDatesNotRowCount() async throws {

@@ -142,6 +142,15 @@ class TestCLITLSAndContract(unittest.TestCase):
             self.assertIn(key, payload)
         self.assertIn("status", payload["top100"])
 
+    def test_legacy_snapshot_isolated_and_no_fabricated_speed(self):
+        legacy_src = SWIFT_MAIN.read_text(encoding="utf-8")
+        # L1: Legacy must use its own isolated snapshot filename, never modular's .nchu_network_snapshot.json
+        self.assertNotIn('".nchu_network_snapshot.json"', legacy_src)
+        self.assertIn('".nchu_network_snapshot_legacy.json"', legacy_src)
+        # L3: Legacy must not auto-trigger curl burst on high ping or fabricate 22.8 Mbps
+        self.assertNotIn("measuredMbps = 22.8", legacy_src)
+        self.assertNotIn("runSpeedBurst || pingVal > 85.0", legacy_src)
+
 
 if __name__ == "__main__":
     unittest.main()

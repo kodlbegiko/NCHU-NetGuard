@@ -12,6 +12,6 @@ NCHU-NetGuard is a local-first macOS network monitoring and protection tool. All
 
 ## Verification Commands
 ```bash
-make build   # Compiles legacy macOS app bundle (build/NCHUTraffic.app)
+make build   # Compiles modular native SwiftUI app bundle (build/NCHU-NetGuard.app)
 make test    # Runs Python static safety/CLI contract tests + SwiftPM tests
 ```

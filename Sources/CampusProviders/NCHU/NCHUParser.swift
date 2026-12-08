@@ -112,20 +112,25 @@ public enum NCHUHTMLParser {
         let exactIPPattern = "(?<![0-9.])\(escapedIP)(?![0-9.])"
 
         func extractRedText(in segment: String) -> String? {
-            // Tolerate quoted/unquoted color attributes and extra attributes like <font size="2" color="red"> (N4)
-            let pattern = #"<font\b[^>]*\bcolor\s*=\s*["']?red["']?[^>]*>(.*?)</font>"#
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
-                return nil
-            }
+            // M1: Support color=red / color="red" / color="#ff0000" / color="#f00" AND inline CSS style="color:red|#ff0000"
+            let patterns = [
+                #"<font\b[^>]*\bcolor\s*=\s*["']?(?:red|#(?:ff0000|f00))["']?[^>]*>(.*?)</font>"#,
+                #"<(?:font|span|td|b|strong|p)\b[^>]*\bstyle\s*=\s*["'][^"']*color\s*:\s*(?:red|#(?:ff0000|f00))\b[^"']*["'][^>]*>(.*?)</(?:font|span|td|b|strong|p)>"#
+            ]
             let ns = segment as NSString
-            guard let match = regex.firstMatch(in: segment, range: NSRange(location: 0, length: ns.length)),
-                  match.numberOfRanges >= 2 else {
-                return nil
+            for pattern in patterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
+                    continue
+                }
+                if let match = regex.firstMatch(in: segment, range: NSRange(location: 0, length: ns.length)),
+                   match.numberOfRanges >= 2 {
+                    let content = ns.substring(with: match.range(at: 1))
+                        .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !content.isEmpty { return content }
+                }
             }
-            let content = ns.substring(with: match.range(at: 1))
-                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return content.isEmpty ? nil : content
+            return nil
         }
 
         // 1. If HTML contains <tr> rows, require exact IP + red text inside the SAME <tr> row.
@@ -144,9 +149,10 @@ public enum NCHUHTMLParser {
             }
         }
 
-        // 2. Single-line / omitted-</tr> fallback: slice between consecutive IPv4 occurrences
-        // so a single-line HTML page with "Your IP: X ... Y <font color=red>reason</font>" never misattributes Y's block to X (R1).
-        if let ipRegex = try? NSRegularExpression(pattern: #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#) {
+        // 2. Single-line / omitted-</tr> fallback: slice between adjacent IPv4 occurrences (up to 4096 chars forward
+        // and bounded backward window up to previous IPv4) so single-line layouts neither misattribute another IP's block
+        // nor truncate long HTML before the red reason (R1 & M1).
+        if let ipRegex = try? NSRegularExpression(pattern: #"(?<![0-9.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![0-9.])"#) {
             let nsHTML = html as NSString
             let ipMatches = ipRegex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
             if !ipMatches.isEmpty {
@@ -155,11 +161,23 @@ public enum NCHUHTMLParser {
                     guard ipFound == targetIP else { continue }
                     let startLoc = match.range.location
                     let nextIPLoc = (idx + 1 < ipMatches.count) ? ipMatches[idx + 1].range.location : nsHTML.length
-                    let windowLen = min(nextIPLoc - startLoc, 300)
-                    guard windowLen > 0 else { continue }
-                    let segment = nsHTML.substring(with: NSRange(location: startLoc, length: windowLen))
-                    if let reason = extractRedText(in: segment) {
-                        return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+                    let forwardCap = (idx + 1 < ipMatches.count) ? 4096 : (nsHTML.length - startLoc)
+                    let forwardLen = min(nextIPLoc - startLoc, forwardCap)
+                    if forwardLen > 0 {
+                        let forwardSeg = nsHTML.substring(with: NSRange(location: startLoc, length: forwardLen))
+                        if let reason = extractRedText(in: forwardSeg) {
+                            return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+                        }
+                    }
+                    // Also check preceding segment (between previous IPv4 and targetIP) for reason-before-IP layouts
+                    let prevIPEnd = (idx > 0) ? (ipMatches[idx - 1].range.location + ipMatches[idx - 1].range.length) : 0
+                    let backwardLen = min(startLoc - prevIPEnd, 512)
+                    if backwardLen > 0 {
+                        let backwardStart = startLoc - backwardLen
+                        let backwardSeg = nsHTML.substring(with: NSRange(location: backwardStart, length: backwardLen))
+                        if let reason = extractRedText(in: backwardSeg) {
+                            return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+                        }
                     }
                 }
                 return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: observedAt, freshness: .fresh)

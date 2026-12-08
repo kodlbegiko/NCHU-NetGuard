@@ -246,4 +246,33 @@ final class RecoveryEngineTests: XCTestCase {
         let isSafe = await coordinator.isInSafeMode
         XCTAssertTrue(isSafe)
     }
+
+    func testIncompatibleLegacySnapshotJSONThrowsSnapshotCorrupted() async throws {
+        // L1: Negative compatibility test — legacy snake_case snapshot must fail loudly as snapshotCorrupted
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("netguard-legacy-compat-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let legacyPayload = """
+        {
+          "schema_version": "1.0",
+          "captured_at": "2026-12-08T08:00:00Z",
+          "services": ["USB LAN", "Wi-Fi"],
+          "additional_routes": {}
+        }
+        """
+        try legacyPayload.write(to: tempURL, atomically: true, encoding: .utf8)
+
+        let store = FileRecoverySnapshotStore(fileURL: tempURL)
+        do {
+            _ = try await store.loadPending()
+            XCTFail("Expected snapshotCorrupted for incompatible legacy JSON shape")
+        } catch let err as NetGuardError {
+            if case .snapshotCorrupted = err {
+                // Expected
+            } else {
+                XCTFail("Unexpected NetGuardError: \(err)")
+            }
+        }
+    }
 }

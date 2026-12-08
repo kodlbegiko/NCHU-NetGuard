@@ -358,7 +358,18 @@ public final class NetGuardViewModel {
         reconciledQuota = reconciled
 
         if let remDl = reconciled.download.conservativeRemainingBytes {
-            forecast = TrafficPredictor.forecastTimeToQuota(remainingBytes: remDl, samples: throughputHistory)
+            let rawForecast = TrafficPredictor.forecastTimeToQuota(remainingBytes: remDl, samples: throughputHistory)
+            // M2: Downgrade forecast confidence when local counters are stale lower-bound estimates
+            if reconciled.download.isLowerBoundEstimate && (rawForecast.confidence == .high || rawForecast.confidence == .medium) {
+                forecast = ForecastResult(
+                    estimatedSecondsToQuota: rawForecast.estimatedSecondsToQuota,
+                    meanBytesPerSecond: rawForecast.meanBytesPerSecond,
+                    confidence: .low,
+                    reason: "\(rawForecast.reason) (lower-bound stale local counter)"
+                )
+            } else {
+                forecast = rawForecast
+            }
         } else {
             forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "配額未設定或未知")
         }
@@ -727,12 +738,21 @@ public final class NetGuardViewModel {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(report), let raw = String(data: data, encoding: .utf8) {
+        do {
+            let data = try encoder.encode(report)
+            guard let raw = String(data: data, encoding: .utf8) else {
+                statusBannerIsError = true
+                statusBannerMessage = t("診斷報告編碼失敗。", "Failed to decode diagnostics UTF-8 output.")
+                return
+            }
             let safe = DiagnosticsEngine.redactSensitiveText(raw)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(safe, forType: .string)
             statusBannerIsError = false
             statusBannerMessage = t("已複製去識別化診斷報告 JSON 至剪貼簿。", "Copied redacted diagnostics JSON to clipboard.")
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t("診斷報告序列化失敗：\(error.localizedDescription)", "Failed to encode diagnostics JSON: \(error.localizedDescription)")
         }
     }
 
