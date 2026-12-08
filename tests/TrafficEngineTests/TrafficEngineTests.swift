@@ -1,0 +1,159 @@
+import Foundation
+import NetGuardCore
+import XCTest
+@testable import TrafficEngine
+
+final class TrafficEngineTests: XCTestCase {
+
+    private func makeUTCCalendar() -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }
+
+    func testInterfaceClassifierDeduplicatesVPNAndVirtualInterfaces() {
+        XCTAssertEqual(InterfaceClassifier.classify("en0"), .physical)
+        XCTAssertEqual(InterfaceClassifier.classify("en5"), .physical)
+        XCTAssertTrue(InterfaceClassifier.classify("en0").isCountedInPhysicalTotal)
+
+        XCTAssertEqual(InterfaceClassifier.classify("utun3"), .vpnTunnel)
+        XCTAssertFalse(InterfaceClassifier.classify("utun3").isCountedInPhysicalTotal)
+
+        XCTAssertEqual(InterfaceClassifier.classify("lo0"), .loopback)
+        XCTAssertFalse(InterfaceClassifier.classify("lo0").isCountedInPhysicalTotal)
+
+        XCTAssertEqual(InterfaceClassifier.classify("awdl0"), .virtualSystem)
+        XCTAssertEqual(InterfaceClassifier.classify("bridge0"), .virtualSystem)
+        XCTAssertFalse(InterfaceClassifier.classify("awdl0").isCountedInPhysicalTotal)
+    }
+
+    func testMultiInterfaceIndependentAccountingAndVPNDeduplication() {
+        let tracker = InterfaceCounterTracker(calendar: makeUTCCalendar())
+        let t0 = Date(timeIntervalSince1970: 1_796_716_800) // 2026-12-08 08:00:00 UTC
+
+        // Cold start baselines (should produce 0 daily bytes, no fake uptime spike)
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 5_000_000, rawTxBytes: 1_000_000, capturedAt: t0, monotonicSeconds: 100.0),
+            RawInterfaceSample(interfaceName: "en0", rawRxBytes: 2_000_000, rawTxBytes: 500_000, capturedAt: t0, monotonicSeconds: 100.0),
+            RawInterfaceSample(interfaceName: "utun3", rawRxBytes: 9_000_000, rawTxBytes: 9_000_000, capturedAt: t0, monotonicSeconds: 100.0)
+        ])
+        XCTAssertEqual(tracker.physicalTotals().totalBytes, 0)
+
+        // +2 seconds: en5 downloads 1 MiB, en0 uploads 512 KiB, utun3 also sees 1 MiB (VPN mirror)
+        let t1 = t0.addingTimeInterval(2.0)
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 5_000_000 + 1_048_576, rawTxBytes: 1_000_000, capturedAt: t1, monotonicSeconds: 102.0),
+            RawInterfaceSample(interfaceName: "en0", rawRxBytes: 2_000_000, rawTxBytes: 500_000 + 524_288, capturedAt: t1, monotonicSeconds: 102.0),
+            RawInterfaceSample(interfaceName: "utun3", rawRxBytes: 9_000_000 + 1_048_576, rawTxBytes: 9_000_000, capturedAt: t1, monotonicSeconds: 102.0)
+        ])
+
+        let summaries = tracker.summaries()
+        XCTAssertEqual(summaries["en5"]?.rxBytes, 1_048_576)
+        XCTAssertEqual(summaries["en5"]?.txBytes, 0)
+        XCTAssertEqual(summaries["en5"]?.rxBytesPerSec ?? 0, 524_288.0, accuracy: 0.1)
+        XCTAssertEqual(summaries["en0"]?.txBytes, 524_288)
+        XCTAssertEqual(summaries["utun3"]?.rxBytes, 1_048_576)
+
+        // Physical totals must exclude utun3 so VPN traffic is never double-counted
+        let physical = tracker.physicalTotals()
+        XCTAssertEqual(physical.rxBytes, 1_048_576)
+        XCTAssertEqual(physical.txBytes, 524_288)
+        XCTAssertEqual(physical.totalBytes, 1_572_864)
+    }
+
+    func test32BitCounterWraparoundVsCounterReset() {
+        let tracker = InterfaceCounterTracker(calendar: makeUTCCalendar())
+        let t0 = Date(timeIntervalSince1970: 1_796_716_800)
+
+        // Near UInt32.max (4,294,967,295): 1000 bytes below wrap
+        let nearMax = UInt64(UInt32.max) - 999
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: nearMax, rawTxBytes: 50_000_000, capturedAt: t0, monotonicSeconds: 10.0, is32BitCounter: true)
+        ])
+
+        // 1 second later: rx wraps to 2000 (delta = 1000 + 2000 = 3000 bytes); tx drops to 100 (plausible reset, NOT wrap)
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 2000, rawTxBytes: 100, capturedAt: t0.addingTimeInterval(1.0), monotonicSeconds: 11.0, is32BitCounter: true)
+        ])
+
+        let en5 = tracker.summaries()["en5"]!
+        XCTAssertEqual(en5.rxBytes, 3000)
+        XCTAssertEqual(en5.txBytes, 0) // Reset does not fabricate a 4 GiB spike!
+        XCTAssertEqual(en5.counterWrapCount, 1)
+        XCTAssertEqual(en5.counterResetCount, 1)
+        XCTAssertEqual(en5.freshness, .stale)
+    }
+
+    func testSamplingGapFlagsStaleAndCrossDayRolloverArchives() {
+        let cal = makeUTCCalendar()
+        let tracker = InterfaceCounterTracker(calendar: cal, gapThresholdSeconds: 30.0)
+
+        // 2026-12-08 23:59:50 UTC
+        let day1Start = Date(timeIntervalSince1970: 1_796_774_390)
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 1000, rawTxBytes: 500, capturedAt: day1Start, monotonicSeconds: 500.0)
+        ])
+
+        // +5s still day 1: +2000 rx, +1000 tx
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 3000, rawTxBytes: 1500, capturedAt: day1Start.addingTimeInterval(5.0), monotonicSeconds: 505.0)
+        ])
+        XCTAssertEqual(tracker.summaries()["en5"]?.rxBytes, 2000)
+
+        // +65s (sleep gap > 30s) crosses midnight into 2026-12-09 00:01:00 UTC
+        let day2 = day1Start.addingTimeInterval(70.0)
+        let archive = tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 3500, rawTxBytes: 1600, capturedAt: day2, monotonicSeconds: 570.0)
+        ])
+
+        XCTAssertNotNil(archive)
+        XCTAssertEqual(archive?.dateKey, "2026-12-08")
+        XCTAssertEqual(archive?.physicalRxBytes, 2000)
+        XCTAssertEqual(archive?.physicalTxBytes, 1000)
+
+        // Day 2 only contains the post-rollover delta (500 rx, 100 tx) and records the sleep gap
+        let en5Day2 = tracker.summaries()["en5"]!
+        XCTAssertEqual(en5Day2.rxBytes, 500)
+        XCTAssertEqual(en5Day2.txBytes, 100)
+        XCTAssertEqual(en5Day2.samplingGapCount, 1)
+        XCTAssertEqual(en5Day2.freshness, .stale)
+    }
+
+    func testQuotaReconcilerHandlesSeparateBudgetsAndUnknownProvider() {
+        let profile = QuotaProfile.nchuDormWiredBaseline // 7 GiB DL / 4 GiB UL / 11 GiB total
+        let giB: UInt64 = 1024 * 1024 * 1024
+
+        // Local DL = 6.0 GiB (~85.7% -> strongWarning85), UL = 3.9 GiB (97.5% -> critical95)
+        // Provider is unknown (e.g., TLS failure) -> must not overwrite local or claim safe
+        let status = QuotaReconciler.reconcile(
+            profile: profile,
+            localRxBytes: 6 * giB,
+            localTxBytes: UInt64(3.9 * Double(giB)),
+            localFreshness: .fresh,
+            provider: ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
+        )
+
+        XCTAssertEqual(status.download.alertLevel, .strongWarning85)
+        XCTAssertEqual(status.upload.alertLevel, .critical95)
+        XCTAssertEqual(status.overallAlertLevel, .critical95)
+        XCTAssertEqual(status.providerFreshness, .unknown)
+        XCTAssertNil(status.download.providerUsedBytes)
+
+        // When both local and provider are unknown -> alertLevel must be .unknown, never .normal
+        let unknownStatus = QuotaReconciler.reconcile(
+            profile: profile,
+            localRxBytes: 0,
+            localTxBytes: 0,
+            localFreshness: .unknown,
+            provider: nil
+        )
+        XCTAssertEqual(unknownStatus.overallAlertLevel, .unknown)
+        XCTAssertEqual(unknownStatus.download.alertLevel, .unknown)
+    }
+
+    func testSystemInterfaceReaderSmokeOnMacOS() {
+        let samples = SystemInterfaceReader.readAll()
+        XCTAssertFalse(samples.isEmpty, "macOS sysctl NET_RT_IFLIST2 should return at least lo0/en0")
+        XCTAssertTrue(samples.allSatisfy { !$0.is32BitCounter })
+    }
+}

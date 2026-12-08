@@ -10,6 +10,10 @@ let package = Package(
         .library(
             name: "NetGuardCore",
             targets: ["NetGuardCore"]
+        ),
+        .library(
+            name: "TrafficEngine",
+            targets: ["TrafficEngine"]
         )
     ],
     targets: [
@@ -17,10 +21,20 @@ let package = Package(
             name: "NetGuardCore",
             path: "Sources/NetGuardCore"
         ),
+        .target(
+            name: "TrafficEngine",
+            dependencies: ["NetGuardCore"],
+            path: "Sources/TrafficEngine"
+        ),
         .testTarget(
             name: "NetGuardCoreTests",
             dependencies: ["NetGuardCore"],
             path: "tests/NetGuardCoreTests"
+        ),
+        .testTarget(
+            name: "TrafficEngineTests",
+            dependencies: ["TrafficEngine", "NetGuardCore"],
+            path: "tests/TrafficEngineTests"
         )
     ]
 )

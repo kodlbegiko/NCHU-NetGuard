@@ -1,0 +1,284 @@
+import Foundation
+import NetGuardCore
+
+/// Raw hardware counter reading for a single network interface.
+public struct RawInterfaceSample: Sendable, Equatable {
+    public let interfaceName: String
+    public let rawRxBytes: UInt64
+    public let rawTxBytes: UInt64
+    public let capturedAt: Date
+    public let monotonicSeconds: Double
+    /// Whether the underlying counter is 32-bit (e.g., legacy `if_data`) vs 64-bit (`if_data64`).
+    public let is32BitCounter: Bool
+
+    public init(
+        interfaceName: String,
+        rawRxBytes: UInt64,
+        rawTxBytes: UInt64,
+        capturedAt: Date,
+        monotonicSeconds: Double,
+        is32BitCounter: Bool = false
+    ) {
+        self.interfaceName = interfaceName
+        self.rawRxBytes = rawRxBytes
+        self.rawTxBytes = rawTxBytes
+        self.capturedAt = capturedAt
+        self.monotonicSeconds = monotonicSeconds
+        self.is32BitCounter = is32BitCounter
+    }
+}
+
+/// Accumulated per-interface state for the current day.
+public struct InterfaceDailySummary: Codable, Sendable, Equatable {
+    public let interfaceName: String
+    public let kind: InterfaceKind
+    public let rxBytes: UInt64
+    public let txBytes: UInt64
+    public let rxBytesPerSec: Double
+    public let txBytesPerSec: Double
+    public let freshness: DataFreshness
+    public let samplingGapCount: Int
+    public let counterResetCount: Int
+    public let counterWrapCount: Int
+
+    public var totalBytes: UInt64 { rxBytes &+ txBytes }
+}
+
+/// Archived totals produced when local calendar date rolls over.
+public struct DailyTrafficArchive: Codable, Sendable, Equatable {
+    public let dateKey: String
+    public let perInterface: [String: InterfaceDailySummary]
+    public let physicalRxBytes: UInt64
+    public let physicalTxBytes: UInt64
+
+    public var physicalTotalBytes: UInt64 { physicalRxBytes &+ physicalTxBytes }
+}
+
+/// Multi-interface byte counter engine with independent baselines, monotonic timing,
+/// 32-bit wraparound vs reset distinction, sampling gap tracking, and cross-day rollover (NG-002).
+public final class InterfaceCounterTracker: @unchecked Sendable {
+    private struct InterfaceState {
+        var lastRawRx: UInt64
+        var lastRawTx: UInt64
+        var lastMonotonic: Double
+        var lastCapturedAt: Date
+        var dailyRx: UInt64 = 0
+        var dailyTx: UInt64 = 0
+        var rxRate: Double = 0
+        var txRate: Double = 0
+        var freshness: DataFreshness = .fresh
+        var gapCount: Int = 0
+        var resetCount: Int = 0
+        var wrapCount: Int = 0
+    }
+
+    private let calendar: Calendar
+    /// Elapsed monotonic seconds above which a sample is flagged as a sleep/sampling gap.
+    private let gapThresholdSeconds: Double
+    /// Plausible maximum single-interval throughput (bytes/sec) used to distinguish
+    /// genuine 32-bit wraparound from an interface counter reset (default: 10 Gbps = 1.25 GB/s).
+    private let maxPlausibleBytesPerSec: Double
+
+    private var currentDateKey: String?
+    private var states: [String: InterfaceState] = [:]
+    public private(set) var archivedDays: [DailyTrafficArchive] = []
+
+    public init(
+        calendar: Calendar = .current,
+        gapThresholdSeconds: Double = 30.0,
+        maxPlausibleBytesPerSec: Double = 1_250_000_000.0
+    ) {
+        self.calendar = calendar
+        self.gapThresholdSeconds = gapThresholdSeconds
+        self.maxPlausibleBytesPerSec = maxPlausibleBytesPerSec
+    }
+
+    /// Ingests a batch of interface counter samples. Returns an archive if a day rollover occurred.
+    @discardableResult
+    public func ingest(_ samples: [RawInterfaceSample]) -> DailyTrafficArchive? {
+        guard let firstDate = samples.first?.capturedAt else { return nil }
+        let archive = rolloverIfNeeded(at: firstDate)
+
+        for sample in samples {
+            ingestSingle(sample)
+        }
+        return archive
+    }
+
+    /// Returns per-interface daily summaries keyed by interface name.
+    public func summaries() -> [String: InterfaceDailySummary] {
+        var result: [String: InterfaceDailySummary] = [:]
+        for (name, st) in states {
+            result[name] = InterfaceDailySummary(
+                interfaceName: name,
+                kind: InterfaceClassifier.classify(name),
+                rxBytes: st.dailyRx,
+                txBytes: st.dailyTx,
+                rxBytesPerSec: st.rxRate,
+                txBytesPerSec: st.txRate,
+                freshness: st.freshness,
+                samplingGapCount: st.gapCount,
+                counterResetCount: st.resetCount,
+                counterWrapCount: st.wrapCount
+            )
+        }
+        return result
+    }
+
+    /// Returns deduplicated totals across physical interfaces only (excluding VPN/virtual tunnels).
+    public func physicalTotals() -> (rxBytes: UInt64, txBytes: UInt64, totalBytes: UInt64) {
+        var rx: UInt64 = 0
+        var tx: UInt64 = 0
+        for (name, st) in states {
+            if InterfaceClassifier.classify(name).isCountedInPhysicalTotal {
+                rx &+= st.dailyRx
+                tx &+= st.dailyTx
+            }
+        }
+        return (rx, tx, rx &+ tx)
+    }
+
+    /// Exports `NetGuardCore.TrafficSnapshot` records for all tracked interfaces.
+    public func snapshots() -> [TrafficSnapshot] {
+        states.map { (name, st) in
+            let kind = InterfaceClassifier.classify(name)
+            return TrafficSnapshot(
+                interfaceName: name,
+                rxBytes: st.dailyRx,
+                txBytes: st.dailyTx,
+                capturedAt: st.lastCapturedAt,
+                monotonicSeconds: st.lastMonotonic,
+                source: .interfaceCounter,
+                freshness: st.freshness,
+                isVirtual: !kind.isCountedInPhysicalTotal
+            )
+        }.sorted { $0.interfaceName < $1.interfaceName }
+    }
+
+    // MARK: - Private
+
+    private func dateKey(for date: Date) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+
+    private func rolloverIfNeeded(at date: Date) -> DailyTrafficArchive? {
+        let newKey = dateKey(for: date)
+        guard let existingKey = currentDateKey else {
+            currentDateKey = newKey
+            return nil
+        }
+        guard existingKey != newKey else { return nil }
+
+        let currentSummaries = summaries()
+        let totals = physicalTotals()
+        let archive = DailyTrafficArchive(
+            dateKey: existingKey,
+            perInterface: currentSummaries,
+            physicalRxBytes: totals.rxBytes,
+            physicalTxBytes: totals.txBytes
+        )
+        archivedDays.append(archive)
+
+        // Reset daily accumulators while keeping raw counter baselines intact.
+        for key in states.keys {
+            states[key]?.dailyRx = 0
+            states[key]?.dailyTx = 0
+            states[key]?.gapCount = 0
+            states[key]?.resetCount = 0
+            states[key]?.wrapCount = 0
+        }
+        currentDateKey = newKey
+        return archive
+    }
+
+    private func ingestSingle(_ sample: RawInterfaceSample) {
+        guard var prev = states[sample.interfaceName] else {
+            // Cold start / hotplug: establish baseline with 0 delta (no fake uptime spike).
+            states[sample.interfaceName] = InterfaceState(
+                lastRawRx: sample.rawRxBytes,
+                lastRawTx: sample.rawTxBytes,
+                lastMonotonic: sample.monotonicSeconds,
+                lastCapturedAt: sample.capturedAt
+            )
+            return
+        }
+
+        let elapsed = sample.monotonicSeconds - prev.lastMonotonic
+        guard elapsed > 0 else {
+            // Non-monotonic or duplicate timestamp: update baseline conservatively without spike.
+            prev.lastRawRx = sample.rawRxBytes
+            prev.lastRawTx = sample.rawTxBytes
+            prev.lastMonotonic = sample.monotonicSeconds
+            prev.lastCapturedAt = sample.capturedAt
+            prev.rxRate = 0
+            prev.txRate = 0
+            prev.freshness = .stale
+            states[sample.interfaceName] = prev
+            return
+        }
+
+        let hasGap = elapsed > gapThresholdSeconds
+        if hasGap {
+            prev.gapCount += 1
+        }
+
+        let rxOutcome = computeDelta(
+            previous: prev.lastRawRx,
+            current: sample.rawRxBytes,
+            elapsed: elapsed,
+            is32Bit: sample.is32BitCounter
+        )
+        let txOutcome = computeDelta(
+            previous: prev.lastRawTx,
+            current: sample.rawTxBytes,
+            elapsed: elapsed,
+            is32Bit: sample.is32BitCounter
+        )
+
+        prev.dailyRx &+= rxOutcome.delta
+        prev.dailyTx &+= txOutcome.delta
+        prev.rxRate = Double(rxOutcome.delta) / elapsed
+        prev.txRate = Double(txOutcome.delta) / elapsed
+
+        if rxOutcome.wasReset || txOutcome.wasReset {
+            prev.resetCount += 1
+        }
+        if rxOutcome.wasWrap || txOutcome.wasWrap {
+            prev.wrapCount += 1
+        }
+
+        prev.freshness = (hasGap || rxOutcome.wasReset || txOutcome.wasReset) ? .stale : .fresh
+        prev.lastRawRx = sample.rawRxBytes
+        prev.lastRawTx = sample.rawTxBytes
+        prev.lastMonotonic = sample.monotonicSeconds
+        prev.lastCapturedAt = sample.capturedAt
+        states[sample.interfaceName] = prev
+    }
+
+    private func computeDelta(
+        previous: UInt64,
+        current: UInt64,
+        elapsed: Double,
+        is32Bit: Bool
+    ) -> (delta: UInt64, wasWrap: Bool, wasReset: Bool) {
+        if current >= previous {
+            return (current - previous, false, false)
+        }
+
+        // Counter decreased: check if plausible 32-bit wraparound vs interface reset/replug.
+        if is32Bit && previous <= UInt64(UInt32.max) && current <= UInt64(UInt32.max) {
+            let wrapDelta = (UInt64(UInt32.max) - previous) + 1 + current
+            let maxPlausibleDelta = UInt64(max(elapsed, 1.0) * maxPlausibleBytesPerSec)
+            if wrapDelta <= maxPlausibleDelta {
+                return (wrapDelta, true, false)
+            }
+        }
+
+        // Otherwise treat as counter reset (replug, sleep reset, driver reload): do not fabricate spike.
+        return (0, false, true)
+    }
+}
