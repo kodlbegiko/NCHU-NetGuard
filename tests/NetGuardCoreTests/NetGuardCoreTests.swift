@@ -140,4 +140,19 @@ final class NetGuardCoreTests: XCTestCase {
         XCTAssertFalse(wf.optIn)
         XCTAssertFalse(wf.isActive(at: now))
     }
+
+    func testBoundedSubprocessEnforcesTimeout() async {
+        do {
+            _ = try await BoundedSubprocess.run("/bin/sleep", arguments: ["5"], timeoutSeconds: 0.2)
+            XCTFail("Expected timeout error")
+        } catch let err as NetGuardError {
+            if case .commandFailed(_, let exitCode, _) = err {
+                XCTAssertEqual(exitCode, -2)
+            } else {
+                XCTFail("Unexpected NetGuardError: \(err)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
 }

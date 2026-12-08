@@ -61,6 +61,16 @@ public enum TrafficPredictor {
             )
         }
 
+        // Guard Double precision ceiling (2^53) against clamped UInt64.max values (O4)
+        guard remainingBytes < (UInt64(1) << 53) else {
+            return ForecastResult(
+                estimatedSecondsToQuota: nil,
+                meanBytesPerSecond: nil,
+                confidence: .unknown,
+                reason: "Remaining bytes exceed precise Double range"
+            )
+        }
+
         guard samples.count >= minimumSampleCount else {
             return ForecastResult(
                 estimatedSecondsToQuota: nil,

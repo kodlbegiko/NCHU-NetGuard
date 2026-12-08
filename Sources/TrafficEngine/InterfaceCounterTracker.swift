@@ -72,41 +72,59 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         var wrapCount: Int = 0
     }
 
+    private let lock = NSLock()
     private let calendar: Calendar
     /// Elapsed monotonic seconds above which a sample is flagged as a sleep/sampling gap.
     private let gapThresholdSeconds: Double
     /// Plausible maximum single-interval throughput (bytes/sec) used to distinguish
     /// genuine 32-bit wraparound from an interface counter reset (default: 10 Gbps = 1.25 GB/s).
     private let maxPlausibleBytesPerSec: Double
+    private let maxArchivedDays: Int
 
     private var currentDateKey: String?
     private var states: [String: InterfaceState] = [:]
-    public private(set) var archivedDays: [DailyTrafficArchive] = []
+    private var _archivedDays: [DailyTrafficArchive] = []
+
+    public var archivedDays: [DailyTrafficArchive] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _archivedDays
+    }
 
     public init(
         calendar: Calendar = .current,
         gapThresholdSeconds: Double = 30.0,
-        maxPlausibleBytesPerSec: Double = 1_250_000_000.0
+        maxPlausibleBytesPerSec: Double = 1_250_000_000.0,
+        maxArchivedDays: Int = 7
     ) {
         self.calendar = calendar
         self.gapThresholdSeconds = gapThresholdSeconds
         self.maxPlausibleBytesPerSec = maxPlausibleBytesPerSec
+        self.maxArchivedDays = max(1, maxArchivedDays)
     }
 
     /// Ingests a batch of interface counter samples. Returns an archive if a day rollover occurred.
     @discardableResult
     public func ingest(_ samples: [RawInterfaceSample]) -> DailyTrafficArchive? {
+        lock.lock()
+        defer { lock.unlock() }
         guard let firstDate = samples.first?.capturedAt else { return nil }
-        let archive = rolloverIfNeeded(at: firstDate)
+        let archive = rolloverIfNeededLocked(at: firstDate)
 
         for sample in samples {
-            ingestSingle(sample)
+            ingestSingleLocked(sample)
         }
         return archive
     }
 
     /// Returns per-interface daily summaries keyed by interface name.
     public func summaries() -> [String: InterfaceDailySummary] {
+        lock.lock()
+        defer { lock.unlock() }
+        return summariesLocked()
+    }
+
+    private func summariesLocked() -> [String: InterfaceDailySummary] {
         var result: [String: InterfaceDailySummary] = [:]
         for (name, st) in states {
             result[name] = InterfaceDailySummary(
@@ -127,6 +145,12 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
 
     /// Returns deduplicated totals across physical interfaces only (excluding VPN/virtual tunnels).
     public func physicalTotals() -> (rxBytes: UInt64, txBytes: UInt64, totalBytes: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return physicalTotalsLocked()
+    }
+
+    private func physicalTotalsLocked() -> (rxBytes: UInt64, txBytes: UInt64, totalBytes: UInt64) {
         var rx: UInt64 = 0
         var tx: UInt64 = 0
         for (name, st) in states {
@@ -140,7 +164,9 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
 
     /// Exports `NetGuardCore.TrafficSnapshot` records for all tracked interfaces.
     public func snapshots() -> [TrafficSnapshot] {
-        states.map { (name, st) in
+        lock.lock()
+        defer { lock.unlock() }
+        return states.map { (name, st) in
             let kind = InterfaceClassifier.classify(name)
             return TrafficSnapshot(
                 interfaceName: name,
@@ -165,7 +191,7 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
-    private func rolloverIfNeeded(at date: Date) -> DailyTrafficArchive? {
+    private func rolloverIfNeededLocked(at date: Date) -> DailyTrafficArchive? {
         let newKey = dateKey(for: date)
         guard let existingKey = currentDateKey else {
             currentDateKey = newKey
@@ -173,15 +199,18 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         }
         guard existingKey != newKey else { return nil }
 
-        let currentSummaries = summaries()
-        let totals = physicalTotals()
+        let currentSummaries = summariesLocked()
+        let totals = physicalTotalsLocked()
         let archive = DailyTrafficArchive(
             dateKey: existingKey,
             perInterface: currentSummaries,
             physicalRxBytes: totals.rxBytes,
             physicalTxBytes: totals.txBytes
         )
-        archivedDays.append(archive)
+        _archivedDays.append(archive)
+        if _archivedDays.count > maxArchivedDays {
+            _archivedDays.removeFirst(_archivedDays.count - maxArchivedDays)
+        }
 
         // Reset daily accumulators while keeping raw counter baselines intact.
         for key in states.keys {
@@ -195,7 +224,7 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         return archive
     }
 
-    private func ingestSingle(_ sample: RawInterfaceSample) {
+    private func ingestSingleLocked(_ sample: RawInterfaceSample) {
         guard var prev = states[sample.interfaceName] else {
             // Cold start / hotplug: establish baseline with 0 delta (no fake uptime spike).
             states[sample.interfaceName] = InterfaceState(

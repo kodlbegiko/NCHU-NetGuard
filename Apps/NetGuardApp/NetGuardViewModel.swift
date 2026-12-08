@@ -111,8 +111,10 @@ public final class NetGuardViewModel {
 
     private var hasManualProfileOverride: Bool = false
     private var hasLoadedTodayFromSQLite: Bool = false
+    private var isLoadingTodayFromSQLite: Bool = false
     private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
     private var scopeLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
+    private let maxEventLogSize: Int = 200
 
     /// Active network profile: starts `.unclassified` until network probe identifies the link (or user overrides).
     public var selectedProfileChoice: NetworkProfileChoice = .unclassified {
@@ -214,7 +216,7 @@ public final class NetGuardViewModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled else { break }
-                self?.refreshNow()
+                await self?.refreshAsync()
                 tickCount += 1
                 if tickCount % 15 == 0 {
                     await self?.persistTodayToSQLite()
@@ -227,8 +229,26 @@ public final class NetGuardViewModel {
     }
 
     public func refreshNow() {
+        Task { [weak self] in
+            await self?.refreshAsync()
+        }
+    }
+
+    /// Reads 64-bit `sysctl` counters and checks snapshot file off `@MainActor` (C3),
+    /// then updates UI state on `@MainActor`.
+    public func refreshAsync() async {
         let now = Date()
-        let samples = SystemInterfaceReader.readAll(now: now)
+        let bg = await Task.detached(priority: .utility) { () -> (samples: [RawInterfaceSample], hasSnap: Bool) in
+            let samples = SystemInterfaceReader.readAll(now: now)
+            let snapPath = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".nchu_network_snapshot.json").path
+            let hasSnap = FileManager.default.fileExists(atPath: snapPath)
+            return (samples, hasSnap)
+        }.value
+        processSamples(bg.samples, hasPendingSnapshot: bg.hasSnap, at: now)
+    }
+
+    private func processSamples(_ samples: [RawInterfaceSample], hasPendingSnapshot: Bool, at now: Date) {
         if let archived = tracker.ingest(samples) {
             // Day rolled over: reset per-scope ledgers, provider observation, and baselines for the new day (R1)
             let finishedLedgers = scopeLedgers
@@ -337,9 +357,7 @@ public final class NetGuardViewModel {
             baselineSamples: Array(throughputHistory.dropLast())
         )
 
-        let snapPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".nchu_network_snapshot.json").path
-        hasPendingRecoverySnapshot = FileManager.default.fileExists(atPath: snapPath)
+        hasPendingRecoverySnapshot = hasPendingSnapshot
 
         let hasVPN = summaries.contains(where: { $0.kind == .vpnTunnel && ($0.rxBytes > 0 || $0.txBytes > 0) })
         let primaryIface = primaryInterfaceName != "—" ? primaryInterfaceName : summaries.first(where: { $0.kind.isCountedInPhysicalTotal })?.interfaceName
@@ -411,114 +429,108 @@ public final class NetGuardViewModel {
     }
 
     private func loadTodayLedgersFromSQLite() async {
-        guard let store else { return }
+        guard !hasLoadedTodayFromSQLite && !isLoadingTodayFromSQLite, let store else { return }
+        isLoadingTodayFromSQLite = true
+        defer { isLoadingTodayFromSQLite = false }
+
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let todayKey = formatter.string(from: Date())
         if let rows = try? await store.fetchRowsForDate(todayKey) {
             for row in rows {
                 var cur = scopeLedgers[row.scope] ?? (0, 0)
-                // Add persisted bytes to any delta accrued during startup before SQLite load completed (P1-8)
-                cur.rx &+= row.rxBytes
-                cur.tx &+= row.txBytes
+                // Restore monotonic floor without double-adding if already ahead (C6)
+                if cur.rx < row.rxBytes { cur.rx = row.rxBytes }
+                if cur.tx < row.txBytes { cur.tx = row.txBytes }
                 scopeLedgers[row.scope] = cur
             }
-            refreshNow()
+            await refreshAsync()
         }
     }
 
-    /// Probes default interface, IPv4, gateway, DNS, and Ping/Jitter/Loss (bounded ~200 bytes).
+    private func appendEvent(_ event: EventRecord) {
+        eventLog.insert(event, at: 0)
+        if eventLog.count > maxEventLogSize {
+            eventLog.removeLast(eventLog.count - maxEventLogSize)
+        }
+    }
+
+    /// Probes default interface, IPv4, gateway, DNS, and Ping/Jitter/Loss using timeout-bounded subprocesses (C2).
     public func probeNetworkQualityAndIdentity() async {
-        let info = await Task.detached(priority: .utility) { () -> (iface: String, ip: String, gw: String, dns: [String], ping: Double?, jitter: Double?, loss: Double?) in
-            func run(_ path: String, _ args: [String]) -> String {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: path)
-                p.arguments = args
-                let pipe = Pipe()
-                p.standardOutput = pipe
-                p.standardError = pipe
-                do {
-                    try p.run()
-                    // Read BEFORE waitUntilExit to avoid 64 KiB pipe buffer deadlock (P1-12)
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    p.waitUntilExit()
-                    return String(data: data, encoding: .utf8) ?? ""
-                } catch {
-                    return ""
+        func runBounded(_ path: String, _ args: [String], timeout: TimeInterval = 5.0) async -> String {
+            (try? await BoundedSubprocess.run(path, arguments: args, timeoutSeconds: timeout).stdout) ?? ""
+        }
+
+        // 1. Default route -> interface & gateway
+        let routeOut = await runBounded("/sbin/route", ["-n", "get", "default"], timeout: 4.0)
+        var iface = "—"
+        var gw = "—"
+        for line in routeOut.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("interface:") {
+                iface = trimmed.replacingOccurrences(of: "interface:", with: "").trimmingCharacters(in: .whitespaces)
+            } else if trimmed.hasPrefix("gateway:") {
+                gw = trimmed.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        // 2. Local IPv4
+        var ip = "—"
+        if iface != "—" {
+            let ipOut = await runBounded("/usr/sbin/ipconfig", ["getifaddr", iface], timeout: 3.0)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ipOut.isEmpty { ip = ipOut }
+        }
+
+        // 3. DNS servers from /etc/resolv.conf
+        var dnsList: [String] = []
+        if let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
+            for line in resolv.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("nameserver ") {
+                    let addr = t.replacingOccurrences(of: "nameserver ", with: "").trimmingCharacters(in: .whitespaces)
+                    if !addr.isEmpty && !dnsList.contains(addr) {
+                        dnsList.append(addr)
+                    }
                 }
             }
+        }
 
-            // 1. Default route -> interface & gateway
-            let routeOut = run("/sbin/route", ["-n", "get", "default"])
-            var iface = "—"
-            var gw = "—"
-            for line in routeOut.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("interface:") {
-                    iface = trimmed.replacingOccurrences(of: "interface:", with: "").trimmingCharacters(in: .whitespaces)
-                } else if trimmed.hasPrefix("gateway:") {
-                    gw = trimmed.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
-                }
-            }
-
-            // 2. Local IPv4
-            var ip = "—"
-            if iface != "—" {
-                let ipOut = run("/usr/sbin/ipconfig", ["getifaddr", iface]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !ipOut.isEmpty { ip = ipOut }
-            }
-
-            // 3. DNS servers from /etc/resolv.conf
-            var dnsList: [String] = []
-            if let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
-                for line in resolv.components(separatedBy: .newlines) {
-                    let t = line.trimmingCharacters(in: .whitespaces)
-                    if t.hasPrefix("nameserver ") {
-                        let addr = t.replacingOccurrences(of: "nameserver ", with: "").trimmingCharacters(in: .whitespaces)
-                        if !addr.isEmpty && !dnsList.contains(addr) {
-                            dnsList.append(addr)
+        // 4. Bounded Ping probe (try 1.1.1.1 first, fallback to dynamically discovered gateway)
+        func probePing(target: String) async -> (avg: Double?, jitter: Double?, loss: Double?) {
+            let pingOut = await runBounded("/sbin/ping", ["-c", "3", "-i", "0.2", "-W", "1000", target], timeout: 5.0)
+            var avgMs: Double?
+            var jitterMs: Double?
+            var lossPct: Double?
+            for line in pingOut.components(separatedBy: .newlines) {
+                if line.contains("packet loss") {
+                    if let range = line.range(of: #"(\d+(?:\.\d+)?)% packet loss"#, options: .regularExpression) {
+                        let matched = String(line[range]).replacingOccurrences(of: "% packet loss", with: "")
+                        lossPct = Double(matched)
+                    }
+                } else if line.contains("round-trip") || line.contains("rtt") {
+                    let parts = line.components(separatedBy: "=")
+                    if parts.count >= 2 {
+                        let metrics = parts[1]
+                            .trimmingCharacters(in: .whitespaces)
+                            .components(separatedBy: " ").first?
+                            .components(separatedBy: "/") ?? []
+                        if metrics.count >= 4 {
+                            avgMs = Double(metrics[1])
+                            jitterMs = Double(metrics[3])
                         }
                     }
                 }
             }
+            return (avgMs, jitterMs, lossPct)
+        }
 
-            // 4. Bounded Ping probe (try 1.1.1.1 first, fallback to campus DNS 140.120.1.2)
-            func probePing(target: String) -> (avg: Double?, jitter: Double?, loss: Double?) {
-                let pingOut = run("/sbin/ping", ["-c", "3", "-i", "0.2", "-W", "1000", target])
-                var avgMs: Double?
-                var jitterMs: Double?
-                var lossPct: Double?
-                for line in pingOut.components(separatedBy: .newlines) {
-                    if line.contains("packet loss") {
-                        if let range = line.range(of: #"(\d+(?:\.\d+)?)% packet loss"#, options: .regularExpression) {
-                            let matched = String(line[range]).replacingOccurrences(of: "% packet loss", with: "")
-                            lossPct = Double(matched)
-                        }
-                    } else if line.contains("round-trip") || line.contains("rtt") {
-                        let parts = line.components(separatedBy: "=")
-                        if parts.count >= 2 {
-                            let metrics = parts[1]
-                                .trimmingCharacters(in: .whitespaces)
-                                .components(separatedBy: " ").first?
-                                .components(separatedBy: "/") ?? []
-                            if metrics.count >= 4 {
-                                avgMs = Double(metrics[1])
-                                jitterMs = Double(metrics[3])
-                            }
-                        }
-                    }
-                }
-                return (avgMs, jitterMs, lossPct)
-            }
+        var pingRes = await probePing(target: "1.1.1.1")
+        if pingRes.avg == nil && gw != "—" {
+            pingRes = await probePing(target: gw)
+        }
 
-            var pingRes = probePing(target: "1.1.1.1")
-            // Fallback to dynamically discovered default gateway (never hardcoded campus IP — R9)
-            if pingRes.avg == nil && gw != "—" {
-                pingRes = probePing(target: gw)
-            }
-
-            return (iface, ip, gw, dnsList, pingRes.avg, pingRes.jitter, pingRes.loss)
-        }.value
+        let info = (iface: iface, ip: ip, gw: gw, dns: dnsList, ping: pingRes.avg, jitter: pingRes.jitter, loss: pingRes.loss)
 
         let ipChanged = (localIPv4 != info.ip && localIPv4 != "—")
         let gwChanged = (defaultGateway != info.gw && defaultGateway != "—")
@@ -621,42 +633,27 @@ public final class NetGuardViewModel {
         let ipArg = localIPv4 == "—" ? nil : localIPv4
         let status = await campusProvider.fetchBlocklist(targetIP: ipArg)
         blockStatus = status
-        eventLog.insert(
+        appendEvent(
             EventRecord(
                 id: UUID().uuidString,
                 timestamp: Date(),
                 category: .security,
                 reason: "Campus blocklist check: \(status.freshness.rawValue)\(status.isBlocked ? " (BLOCKED)" : "")",
                 outcome: status.freshness == .fresh ? .succeeded : .unknown
-            ),
-            at: 0
+            )
         )
     }
 
     public func sampleAppTraffic() async {
         let physTotal = physicalRxBytes &+ physicalTxBytes
-        let csv: String = await Task.detached(priority: .utility) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-            proc.arguments = ["-P", "-L", "1", "-J", "bytes_in,bytes_out"]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = Pipe()
-            do {
-                try proc.run()
-                // Read BEFORE waitUntilExit to avoid 64 KiB pipe buffer deadlock on large nettop output (P1-12)
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                guard proc.terminationStatus == 0 else { return "" }
-                return String(data: data, encoding: .utf8) ?? ""
-            } catch {
-                return ""
-            }
-        }.value
-
-        if !csv.isEmpty {
-            appTrafficSummary = AppTrafficAggregator.aggregate(nettopCSV: csv, physicalTotalBytes: physTotal)
+        guard let output = try? await BoundedSubprocess.run(
+            "/usr/bin/nettop",
+            arguments: ["-P", "-L", "1", "-J", "bytes_in,bytes_out"],
+            timeoutSeconds: 8.0
+        ), output.exitCode == 0, !output.stdout.isEmpty else {
+            return
         }
+        appTrafficSummary = AppTrafficAggregator.aggregate(nettopCSV: output.stdout, physicalTotalBytes: physTotal)
     }
 
     public func copyCSVToClipboard() async {

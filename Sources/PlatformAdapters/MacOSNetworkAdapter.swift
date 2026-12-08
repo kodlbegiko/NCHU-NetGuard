@@ -12,17 +12,17 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
     }
 
     public func currentServiceOrder() async throws -> [String] {
-        let out = try runChecked(arguments: ["-listallnetworkservices"])
+        let out = try await runChecked(arguments: ["-listallnetworkservices"])
         return Self.parseServiceList(out)
     }
 
     public func currentDisabledServices() async throws -> [String] {
-        let out = try runChecked(arguments: ["-listallnetworkservices"])
+        let out = try await runChecked(arguments: ["-listallnetworkservices"])
         return Self.parseDisabledServices(out)
     }
 
     public func currentAdditionalRoutes(service: String) async throws -> [String] {
-        let out = try runChecked(arguments: ["-getadditionalroutes", service])
+        let out = try await runChecked(arguments: ["-getadditionalroutes", service])
         return Self.parseAdditionalRoutes(out)
     }
 
@@ -30,7 +30,7 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
         guard !orderedServices.isEmpty else {
             throw NetGuardError.invalidStateTransition(from: "current", to: "empty_service_order")
         }
-        _ = try runChecked(arguments: ["-ordernetworkservices"] + orderedServices)
+        _ = try await runChecked(arguments: ["-ordernetworkservices"] + orderedServices)
     }
 
     public func setAdditionalRoutes(service: String, routes: [String]) async throws {
@@ -43,19 +43,19 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
             }
             args.append(contentsOf: tokens)
         }
-        _ = try runChecked(arguments: args)
+        _ = try await runChecked(arguments: args)
     }
 
     public func clearAdditionalRoutes(service: String) async throws {
-        _ = try runChecked(arguments: ["-setadditionalroutes", service])
+        _ = try await runChecked(arguments: ["-setadditionalroutes", service])
     }
 
     public func enableService(_ service: String) async throws {
-        _ = try runChecked(arguments: ["-setnetworkserviceenabled", service, "on"])
+        _ = try await runChecked(arguments: ["-setnetworkserviceenabled", service, "on"])
     }
 
     public func disableService(_ service: String) async throws {
-        _ = try runChecked(arguments: ["-setnetworkserviceenabled", service, "off"])
+        _ = try await runChecked(arguments: ["-setnetworkserviceenabled", service, "off"])
     }
 
     // MARK: - Deterministic Parsers (unit-testable without host mutation)
@@ -90,39 +90,21 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
             .filter { !$0.isEmpty }
     }
 
-    // MARK: - Checked Command Execution
+    // MARK: - Checked Command Execution with Timeout (C2)
 
-    private func runChecked(arguments: [String]) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: networksetupPath)
-        process.arguments = arguments
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
-        do {
-            try process.run()
-        } catch {
+    private func runChecked(arguments: [String], timeoutSeconds: TimeInterval = 15.0) async throws -> String {
+        let result = try await BoundedSubprocess.run(
+            networksetupPath,
+            arguments: arguments,
+            timeoutSeconds: timeoutSeconds
+        )
+        guard result.exitCode == 0 else {
             throw NetGuardError.commandFailed(
                 executable: networksetupPath,
-                exitCode: -1,
-                stderr: error.localizedDescription
+                exitCode: result.exitCode,
+                stderr: result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             )
         }
-
-        // Read pipes BEFORE waitUntilExit to avoid 64 KiB pipe buffer deadlock (P1-12)
-        let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else {
-            throw NetGuardError.commandFailed(
-                executable: networksetupPath,
-                exitCode: process.terminationStatus,
-                stderr: stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-        }
-        return stdout
+        return result.stdout
     }
 }

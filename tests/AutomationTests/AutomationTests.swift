@@ -56,6 +56,11 @@ final class AutomationTests: XCTestCase {
 
         let spike = TrafficPredictor.detectSpikeAnomaly(currentBytesPerSecond: 10_000_000.0, baselineSamples: steadySamples)
         XCTAssertTrue(spike.isAnomaly)
+
+        // O4: UInt64.max remaining bytes exceeds Double 2^53 precision -> must return .unknown
+        let huge = TrafficPredictor.forecastTimeToQuota(remainingBytes: UInt64.max, samples: steadySamples)
+        XCTAssertEqual(huge.confidence, .unknown)
+        XCTAssertNil(huge.estimatedSecondsToQuota)
     }
 
     func testWorkflowDetectorMatchesOptInOnlyAndRespectsExpiry() {
@@ -82,7 +87,13 @@ final class AutomationTests: XCTestCase {
         let clamshellNoDisplay = PowerEnvironment(isClamshellClosed: true, hasExternalDisplay: false)
         XCTAssertEqual(PowerStateCoordinator.evaluate(environment: clamshellNoDisplay), .recommendPauseBackgroundTraffic)
 
-        let idleWithProtected = PowerEnvironment(idleSeconds: 900, isAudioActive: true)
-        XCTAssertEqual(PowerStateCoordinator.evaluate(environment: idleWithProtected, hasProtectedWorkflowActive: true), .normal)
+        let idleWithAudio = PowerEnvironment(idleSeconds: 900, isAudioActive: true)
+        XCTAssertEqual(PowerStateCoordinator.evaluate(environment: idleWithAudio), .normal)
+
+        let idleWithoutAudio = PowerEnvironment(idleSeconds: 900, isAudioActive: false)
+        XCTAssertEqual(PowerStateCoordinator.evaluate(environment: idleWithoutAudio), .recommendPauseBackgroundTraffic)
+
+        let idleWithoutAudioProtected = PowerEnvironment(idleSeconds: 900, isAudioActive: false)
+        XCTAssertEqual(PowerStateCoordinator.evaluate(environment: idleWithoutAudioProtected, hasProtectedWorkflowActive: true), .normal)
     }
 }

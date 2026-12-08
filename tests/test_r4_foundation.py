@@ -75,6 +75,18 @@ class TestStaticSafetyChecks(unittest.TestCase):
         ):
             self.assertIn(line, vm_src)
         self.assertNotIn('"140.120.1.2"', vm_src)
+        self.assertIn("maxEventLogSize", vm_src)
+
+    def test_modular_swift_uses_bounded_subprocess_only(self):
+        for root_name in ("Sources", "Apps"):
+            root = REPO_ROOT / root_name
+            if not root.exists():
+                continue
+            for sf in sorted(root.rglob("*.swift")):
+                if sf.name == "BoundedSubprocess.swift":
+                    continue
+                text = sf.read_text(encoding="utf-8")
+                self.assertNotIn("Process()", text, msg=f"Unbounded Process() in {sf}; use BoundedSubprocess.run")
 
     def test_makefile_has_install_uninstall_test_targets(self):
         mk = MAKEFILE.read_text(encoding="utf-8")

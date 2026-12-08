@@ -54,7 +54,8 @@ public enum PowerStateCoordinator {
             return .recommendPauseBackgroundTraffic
         }
 
-        if environment.idleSeconds >= idleThresholdSeconds && environment.isAudioActive {
+        // Idle without active audio suggests unattended machine; active audio means user is listening/in a call (C5)
+        if environment.idleSeconds >= idleThresholdSeconds && !environment.isAudioActive {
             return .recommendPauseBackgroundTraffic
         }
 
