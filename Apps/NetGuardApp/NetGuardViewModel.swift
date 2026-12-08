@@ -10,6 +10,57 @@ import PredictionEngine
 import RecoveryEngine
 import TrafficEngine
 
+public struct LiveTrendPoint: Identifiable, Sendable {
+    public let id: Int
+    public let rxBytesPerSec: Double
+    public let txBytesPerSec: Double
+}
+
+public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
+    case unclassified = "網路歸屬未確認"
+    case nchuDormWired = "興大有線宿網 (11 GiB)"
+    case nchuCampusWifi = "興大校園 Wi-Fi (15 GiB)"
+    case externalUnmetered = "外部網路 / 熱點 (無上限)"
+
+    public var id: String { rawValue }
+
+    public var quotaProfile: QuotaProfile {
+        switch self {
+        case .unclassified:
+            return QuotaProfile(
+                id: "unclassified",
+                name: "網路歸屬未確認",
+                scope: .externalUnmetered,
+                downloadLimitBytes: nil,
+                uploadLimitBytes: nil,
+                totalLimitBytes: nil
+            )
+        case .nchuDormWired:
+            return .nchuDormWiredBaseline
+        case .nchuCampusWifi:
+            return QuotaProfile(
+                id: "nchu-campus-wifi",
+                name: "興大校園 Wi-Fi (15 GiB 總額 / 10 GiB 下載 / 5 GiB 上傳)",
+                scope: .campusWifi,
+                downloadLimitBytes: 10 * 1024 * 1024 * 1024,
+                uploadLimitBytes: 5 * 1024 * 1024 * 1024,
+                totalLimitBytes: 15 * 1024 * 1024 * 1024,
+                resetHourLocal: 0,
+                policySourceURL: "https://top100.nchu.edu.tw/"
+            )
+        case .externalUnmetered:
+            return QuotaProfile(
+                id: "external-unmetered",
+                name: "外部網路 / 個人熱點（無上限）",
+                scope: .externalUnmetered,
+                downloadLimitBytes: nil,
+                uploadLimitBytes: nil,
+                totalLimitBytes: nil
+            )
+        }
+    }
+}
+
 @Observable
 @MainActor
 public final class NetGuardViewModel {
@@ -19,13 +70,26 @@ public final class NetGuardViewModel {
     private var timerTask: Task<Void, Never>?
     private var throughputHistory: [ThroughputSample] = []
 
+    public var selectedProfileChoice: NetworkProfileChoice = .nchuDormWired {
+        didSet {
+            quotaProfile = selectedProfileChoice.quotaProfile
+            refreshNow()
+        }
+    }
     public var quotaProfile: QuotaProfile = .nchuDormWiredBaseline
+    public var requestedDashboardTab: String = "Overview"
+
     public var interfaceSummaries: [InterfaceDailySummary] = []
     public var dailyHistoryRows: [DailyTrafficRow] = []
     public var physicalRxBytes: UInt64 = 0
     public var physicalTxBytes: UInt64 = 0
     public var physicalRxRate: Double = 0
     public var physicalTxRate: Double = 0
+
+    // 60-second rolling dual-line chart buffer (30 points @ 2s interval)
+    public var liveTrendPoints: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
+    public var peakRateBytesPerSec: Double = 0
+
     public var reconciledQuota: ReconciledQuotaStatus?
     public var forecast: ForecastResult?
     public var anomaly: AnomalyReport?
@@ -43,11 +107,10 @@ public final class NetGuardViewModel {
     public var lidGuardEnabled: Bool = false
     public var p2pAutoTerminateEnabled: Bool = false
 
-    // Opt-in protected workflows
     public var protectedWorkflows: [ProtectedWorkflow] = [
         ProtectedWorkflow(
             id: "wf-dev",
-            name: "Developer & AI Agents (Codex / VS Code / Git / SSH)",
+            name: "開發與 AI 工作流 (Codex / Antigravity / VS Code / Git / SSH)",
             matchKeywords: ["codex", "antigravity", "code", "git", "ssh"],
             optIn: false
         )
@@ -86,9 +149,7 @@ public final class NetGuardViewModel {
         let now = Date()
         let samples = SystemInterfaceReader.readAll(now: now)
         if let archived = tracker.ingest(samples) {
-            Task {
-                await persistArchive(archived)
-            }
+            Task { await persistArchive(archived) }
         }
 
         let summaries = tracker.summaries().values.sorted { lhs, rhs in
@@ -105,7 +166,17 @@ public final class NetGuardViewModel {
         physicalRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
         physicalTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
 
-        // Keep rolling window of 30 samples for PredictionEngine
+        // Shift 60s dual-line trend buffer
+        var nextPoints = liveTrendPoints
+        if nextPoints.count >= 30 {
+            nextPoints.removeFirst()
+        }
+        nextPoints.append(LiveTrendPoint(id: 0, rxBytesPerSec: physicalRxRate, txBytesPerSec: physicalTxRate))
+        liveTrendPoints = nextPoints.enumerated().map { idx, pt in
+            LiveTrendPoint(id: idx, rxBytesPerSec: pt.rxBytesPerSec, txBytesPerSec: pt.txBytesPerSec)
+        }
+        peakRateBytesPerSec = liveTrendPoints.reduce(0.0) { max($0, max($1.rxBytesPerSec, $1.txBytesPerSec)) }
+
         throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: physicalRxRate))
         if throughputHistory.count > 30 {
             throughputHistory.removeFirst(throughputHistory.count - 30)
@@ -127,7 +198,7 @@ public final class NetGuardViewModel {
         if let remDl = reconciled.download.conservativeRemainingBytes {
             forecast = TrafficPredictor.forecastTimeToQuota(remainingBytes: remDl, samples: throughputHistory)
         } else {
-            forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "Remaining budget unknown")
+            forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "配額未設定或未知")
         }
         anomaly = TrafficPredictor.detectSpikeAnomaly(
             currentBytesPerSecond: physicalRxRate,
@@ -173,7 +244,7 @@ public final class NetGuardViewModel {
                 id: UUID().uuidString,
                 timestamp: Date(),
                 category: .security,
-                reason: "Campus blocklist check: \(status.freshness.rawValue)\(status.isBlocked ? " (BLOCKED)" : "")",
+                reason: "計中鎖卡名單檢查：\(status.freshness.rawValue)\(status.isBlocked ? " (遭封鎖)" : "")",
                 outcome: status.freshness == .fresh ? .succeeded : .unknown
             ),
             at: 0
@@ -209,7 +280,7 @@ public final class NetGuardViewModel {
         if let csv = try? await store.exportDailyCSV(limitDays: 365) {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(csv, forType: .string)
-            statusBannerMessage = "Copied 365-day CSV to clipboard."
+            statusBannerMessage = "已複製近 365 日流量 CSV 至剪貼簿。"
         }
     }
 
@@ -222,7 +293,7 @@ public final class NetGuardViewModel {
             let safe = DiagnosticsEngine.redactSensitiveText(raw)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(safe, forType: .string)
-            statusBannerMessage = "Copied redacted diagnostics JSON to clipboard."
+            statusBannerMessage = "已複製去識別化診斷報告 JSON 至剪貼簿。"
         }
     }
 
@@ -277,7 +348,7 @@ public final class NetGuardViewModel {
         if let dlRem = reconciledQuota?.download.conservativeRemainingBytes {
             return String(format: "%.2fG", Double(dlRem) / 1_073_741_824.0)
         }
-        return "NetGuard"
+        return Self.formatBytes(physicalRxBytes &+ physicalTxBytes)
     }
 
     public static func formatBytes(_ bytes: UInt64) -> String {
@@ -285,11 +356,23 @@ public final class NetGuardViewModel {
         if b >= 1_073_741_824 {
             return String(format: "%.2f GiB", b / 1_073_741_824)
         } else if b >= 1_048_576 {
-            return String(format: "%.1f MiB", b / 1_048_576)
+            return String(format: "%.2f MiB", b / 1_048_576)
         } else if b >= 1024 {
             return String(format: "%.0f KiB", b / 1024)
         } else {
             return "\(bytes) B"
+        }
+    }
+
+    /// Formats throughput in kbps / Mbps matching the reference design.
+    public static func formatBitsPerSec(_ bytesPerSec: Double) -> String {
+        let bps = bytesPerSec * 8.0
+        if bps >= 1_000_000 {
+            return String(format: "%.1f Mbps", bps / 1_000_000.0)
+        } else if bps >= 1_000 {
+            return String(format: "%.0f kbps", bps / 1_000.0)
+        } else {
+            return String(format: "%.0f bps", bps)
         }
     }
 

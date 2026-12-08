@@ -17,6 +17,17 @@ enum DashboardSection: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var localizedTitle: String {
+        switch self {
+        case .overview: return "總覽"
+        case .analytics: return "歷史統計"
+        case .connections: return "網卡連線"
+        case .applications: return "應用程式"
+        case .automation: return "自動化與設定"
+        case .diagnostics: return "診斷與復原"
+        }
+    }
+
     var systemImage: String {
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
@@ -36,7 +47,7 @@ struct MainDashboardView: View {
     var body: some View {
         NavigationSplitView {
             List(DashboardSection.allCases, selection: $selectedSection) { section in
-                Label(section.rawValue, systemImage: section.systemImage)
+                Label(section.localizedTitle, systemImage: section.systemImage)
                     .tag(section)
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190)
@@ -48,7 +59,7 @@ struct MainDashboardView: View {
                             Image(systemName: "info.circle")
                             Text(banner).font(.caption)
                             Spacer()
-                            Button("Dismiss") { viewModel.statusBannerMessage = nil }
+                            Button("關閉") { viewModel.statusBannerMessage = nil }
                                 .buttonStyle(.borderless)
                                 .font(.caption)
                         }
@@ -73,19 +84,35 @@ struct MainDashboardView: View {
                 }
                 .padding(20)
             }
-            .navigationTitle(selectedSection.rawValue)
+            .navigationTitle(selectedSection.localizedTitle)
             .toolbar {
-                ToolbarItem {
+                ToolbarItemGroup {
                     Button {
                         viewModel.refreshNow()
                         Task { await viewModel.loadHistoryAndRefreshProviders() }
                     } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
+                        Label("重新整理", systemImage: "arrow.clockwise")
                     }
+                    Button {
+                        NSApp.terminate(nil)
+                    } label: {
+                        Label("退出", systemImage: "power")
+                    }
+                    .help("退出 NCHU-NetGuard")
                 }
             }
         }
         .frame(minWidth: 740, minHeight: 500)
+        .onAppear {
+            if let target = DashboardSection(rawValue: viewModel.requestedDashboardTab) {
+                selectedSection = target
+            }
+        }
+        .onChange(of: viewModel.requestedDashboardTab) { _, newValue in
+            if let target = DashboardSection(rawValue: newValue) {
+                selectedSection = target
+            }
+        }
     }
 
     // MARK: - 1. Overview
