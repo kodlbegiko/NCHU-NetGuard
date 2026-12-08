@@ -96,6 +96,12 @@ final class ObservabilityTests: XCTestCase {
         XCTAssertEqual(matchedSelf.reason, "P2P 違規鎖卡 6 小時")
         XCTAssertEqual(matchedSelf.freshness, .fresh)
 
+        // N4: Quoted red attribute (<font size="2" color="red">) must also match
+        let quotedHTML = #"<table><tr><td>140.120.1.55</td><td><font size="2" color="red">超流鎖卡</font></td></tr></table>"#
+        let quotedMatch = NCHUHTMLParser.parseBlocklist(html: quotedHTML, targetIP: "140.120.1.55", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertTrue(quotedMatch.isBlocked)
+        XCTAssertEqual(quotedMatch.reason, "超流鎖卡")
+
         let missingIP = NCHUHTMLParser.parseBlocklist(html: headerPlusOtherRowHTML, targetIP: nil, observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertEqual(missingIP.freshness, .unknown)
 
@@ -126,6 +132,8 @@ final class ObservabilityTests: XCTestCase {
 
         await provider.recordObservation(
             ProviderUsageObservation(rxBytes: 1000, txBytes: 500, observedAt: t0, freshness: .fresh),
+            targetIP: "140.120.1.10",
+            dateKey: "2026-12-08",
             fetchedAt: t0
         )
         let canFetchSoon = await provider.canFetch(at: t0.addingTimeInterval(30))
@@ -134,6 +142,11 @@ final class ObservabilityTests: XCTestCase {
         XCTAssertEqual(freshAt100, .fresh)
         let staleAt400 = await provider.freshness(at: t0.addingTimeInterval(400))
         XCTAssertEqual(staleAt400, .stale)
+
+        // N3: Within 60s rate-limit window, a DIFFERENT IP must receive `.unknown`, NOT old IP's cached bytes!
+        let diffIP = await provider.fetchTop1000(targetIP: "140.120.1.20", now: t0.addingTimeInterval(15))
+        XCTAssertEqual(diffIP.observation.freshness, .unknown)
+        XCTAssertEqual(diffIP.observation.rxBytes, 0)
     }
 
     func testAppTrafficAggregatorComputesUnattributedBucket() {

@@ -13,8 +13,3 @@ public protocol NetworkMutationAdapter: Sendable {
     func enableService(_ service: String) async throws
     func disableService(_ service: String) async throws
 }
-
-public extension NetworkMutationAdapter {
-    func currentDisabledServices() async throws -> [String] { [] }
-    func disableService(_ service: String) async throws {}
-}

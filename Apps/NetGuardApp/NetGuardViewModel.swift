@@ -54,7 +54,7 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
 
     public var ledgerKey: String {
         switch self {
-        case .unclassified: return "unclassified"
+        case .unclassified: return QuotaScope.unclassified.rawValue
         case .nchuDormWired: return QuotaScope.dormWired.rawValue
         case .nchuCampusWifi: return QuotaScope.campusWifi.rawValue
         case .externalUnmetered: return QuotaScope.externalUnmetered.rawValue
@@ -67,7 +67,7 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
             return QuotaProfile(
                 id: "unclassified",
                 name: "網路歸屬未確認",
-                scope: .externalUnmetered,
+                scope: .unclassified,
                 downloadLimitBytes: nil,
                 uploadLimitBytes: nil,
                 totalLimitBytes: nil
@@ -142,6 +142,8 @@ public final class NetGuardViewModel {
     /// Isolated ledger totals for the currently active scope only (prevents wired/Wi-Fi mixing).
     public var activeScopeRxBytes: UInt64 = 0
     public var activeScopeTxBytes: UInt64 = 0
+    /// Unclassified traffic bucket exposed transparently to UI (N5).
+    public var unclassifiedTotalBytes: UInt64 = 0
     public var physicalRxRate: Double = 0
     public var physicalTxRate: Double = 0
 
@@ -268,6 +270,8 @@ public final class NetGuardViewModel {
         let activeTotals = scopeLedgers[activeKey] ?? (0, 0)
         activeScopeRxBytes = activeTotals.rx
         activeScopeTxBytes = activeTotals.tx
+        let unclassTotals = scopeLedgers[QuotaScope.unclassified.rawValue] ?? (0, 0)
+        unclassifiedTotalBytes = unclassTotals.rx &+ unclassTotals.tx
 
         // Combined all-scope physical totals (includes restored SQLite totals from earlier sessions today)
         let combinedAllScopes = scopeLedgers.values.reduce((rx: UInt64(0), tx: UInt64(0))) { acc, v in
@@ -517,6 +521,7 @@ public final class NetGuardViewModel {
         }.value
 
         let ipChanged = (localIPv4 != info.ip && localIPv4 != "—")
+        let gwChanged = (defaultGateway != info.gw && defaultGateway != "—")
         primaryInterfaceName = info.iface
         localIPv4 = info.ip
         defaultGateway = info.gw
@@ -525,10 +530,12 @@ public final class NetGuardViewModel {
         pingJitterMs = info.jitter
         packetLossPercent = info.loss
 
-        if ipChanged {
+        if ipChanged || gwChanged {
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
+            // Reset sticky manual override on network change so moving dorm -> café re-evaluates cleanly (N6)
+            hasManualProfileOverride = false
         }
 
         let probeSample = LinkProbeSample(
@@ -729,7 +736,8 @@ public final class NetGuardViewModel {
 
     public var menuBarTitle: String {
         if let dlRem = reconciledQuota?.download.conservativeRemainingBytes {
-            return String(format: "%.2fG", Double(dlRem) / 1_000_000_000.0)
+            let prefix = (reconciledQuota?.localFreshness == .stale) ? "~" : ""
+            return String(format: "%@%.2fG", prefix, Double(dlRem) / 1_000_000_000.0)
         }
         return Self.formatBytes(activeScopeRxBytes &+ activeScopeTxBytes)
     }

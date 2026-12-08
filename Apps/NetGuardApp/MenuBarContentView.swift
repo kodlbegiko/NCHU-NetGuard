@@ -177,6 +177,11 @@ struct MenuBarContentView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                 }
+            } else if viewModel.selectedProfileChoice == .unclassified || viewModel.reconciledQuota?.overallAlertLevel == .unknown {
+                Text(viewModel.t("網路歸屬或配額狀態尚未確認，暫不判定剩餘配額。", "Network or quota status unconfirmed; remaining budget not evaluated."))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(viewModel.t("包含今日實體網卡去重觀測（已排除 VPN/虛擬介面）；目前未套用配額上限。", "Deduplicated physical NIC totals (VPN/virtual excluded); no quota cap applied."))
                     .font(.caption2)

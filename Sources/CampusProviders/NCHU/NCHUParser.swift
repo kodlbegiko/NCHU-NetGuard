@@ -112,11 +112,17 @@ public enum NCHUHTMLParser {
         let exactIPPattern = "(?<![0-9.])\(escapedIP)(?![0-9.])"
 
         func extractRedText(in segment: String) -> String? {
-            guard let start = segment.range(of: "<font color=red>", options: .caseInsensitive),
-                  let end = segment[start.upperBound...].range(of: "</font>", options: .caseInsensitive) else {
+            // Tolerate quoted/unquoted color attributes and extra attributes like <font size="2" color="red"> (N4)
+            let pattern = #"<font\b[^>]*\bcolor\s*=\s*["']?red["']?[^>]*>(.*?)</font>"#
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
                 return nil
             }
-            let content = String(segment[start.upperBound..<end.lowerBound])
+            let ns = segment as NSString
+            guard let match = regex.firstMatch(in: segment, range: NSRange(location: 0, length: ns.length)),
+                  match.numberOfRanges >= 2 else {
+                return nil
+            }
+            let content = ns.substring(with: match.range(at: 1))
                 .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return content.isEmpty ? nil : content
@@ -168,6 +174,8 @@ public actor NCHUCampusProvider {
     private var lastFetchAt: Date?
     private var lastBlocklistFetchAt: Date?
     private var cachedObservation: ProviderUsageObservation?
+    private var cachedTargetIP: String?
+    private var cachedDateKey: String?
     private var cachedBlockStatus: NCHUBlockStatus?
 
     public init(minIntervalSeconds: TimeInterval = 60.0, cacheTTLSeconds: TimeInterval = 300.0) {
@@ -188,28 +196,39 @@ public actor NCHUCampusProvider {
         return now.timeIntervalSince(lastFetchAt) >= minIntervalSeconds
     }
 
-    public func recordObservation(_ observation: ProviderUsageObservation, fetchedAt now: Date) {
+    public func recordObservation(
+        _ observation: ProviderUsageObservation,
+        targetIP: String? = nil,
+        dateKey: String? = nil,
+        fetchedAt now: Date
+    ) {
         lastFetchAt = now
         cachedObservation = observation
+        if let targetIP { cachedTargetIP = targetIP }
+        if let dateKey { cachedDateKey = dateKey }
     }
 
     /// Fetches NCHU Top 1000 using standard OS TLS validation (NG-001).
-    /// Rate-limited; returns `.unknown` on TLS/network/HTTP/parse failure (P0-5).
+    /// Rate-limited; cache is keyed by `(targetIP, dateKey)` so IP changes or midnight rollovers
+    /// never return stale cross-IP or yesterday's data (N3).
     public func fetchTop1000(targetIP: String, now: Date = Date()) async -> (entry: NCHUTop100Entry?, observation: ProviderUsageObservation) {
         guard targetIP.hasPrefix("140.120.") else {
-            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
-        }
-
-        if !canFetch(at: now) {
-            if let cached = cachedObservation {
-                return (nil, ProviderUsageObservation(rxBytes: cached.rxBytes, txBytes: cached.txBytes, observedAt: cached.observedAt, freshness: freshness(at: now)))
-            }
             return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
         }
 
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let dateStr = formatter.string(from: now)
+
+        if !canFetch(at: now) {
+            if let cached = cachedObservation,
+               cachedTargetIP == targetIP,
+               cachedDateKey == dateStr {
+                return (nil, ProviderUsageObservation(rxBytes: cached.rxBytes, txBytes: cached.txBytes, observedAt: cached.observedAt, freshness: freshness(at: now)))
+            }
+            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
+        }
+
         guard let url = URL(string: "https://top100.nchu.edu.tw/nchubody2.php?date=\(dateStr)") else {
             return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
         }
@@ -221,7 +240,7 @@ public actor NCHUCampusProvider {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
-                recordObservation(unknown, fetchedAt: now)
+                recordObservation(unknown, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
                 return (nil, unknown)
             }
             let big5Encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue)))
@@ -231,22 +250,22 @@ public actor NCHUCampusProvider {
             // P0-5: 0 parsed rows means layout changed or malformed HTML -> MUST be `.unknown`, never `.fresh`!
             guard parsed.parsedRowCount > 0 else {
                 let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
-                recordObservation(unknown, fetchedAt: now)
+                recordObservation(unknown, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
                 return (nil, unknown)
             }
 
             if let entry = parsed.matchedEntry {
                 let obs = ProviderUsageObservation(rxBytes: entry.rxBytes, txBytes: entry.txBytes, observedAt: now, freshness: .fresh)
-                recordObservation(obs, fetchedAt: now)
+                recordObservation(obs, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
                 return (entry, obs)
             } else {
                 let obs = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: now, freshness: .fresh)
-                recordObservation(obs, fetchedAt: now)
+                recordObservation(obs, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
                 return (nil, obs)
             }
         } catch {
             let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
-            recordObservation(unknown, fetchedAt: now)
+            recordObservation(unknown, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
             return (nil, unknown)
         }
     }

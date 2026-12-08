@@ -368,7 +368,13 @@ public actor TransactionalRecoveryCoordinator {
             guard actual.isEmpty else {
                 throw NetGuardError.invalidStateTransition(from: "routes_not_cleared", to: svc)
             }
-        case .enableService, .noOp, .notifyOnly, .rollbackSnapshot:
+        case .enableService:
+            guard let svc = request.action.targetService else { return }
+            let stillDisabled = try await adapter.currentDisabledServices()
+            guard !stillDisabled.contains(svc) else {
+                throw NetGuardError.invalidStateTransition(from: "service_still_disabled", to: svc)
+            }
+        case .noOp, .notifyOnly, .rollbackSnapshot:
             return
         }
     }

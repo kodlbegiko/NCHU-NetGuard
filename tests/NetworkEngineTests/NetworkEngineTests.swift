@@ -6,14 +6,17 @@ import XCTest
 
 actor SimpleMockAdapter: NetworkMutationAdapter {
     var services: [String] = ["USB LAN", "Wi-Fi"]
+    var disabled: Set<String> = []
     var routes: [String: [String]] = ["USB LAN": [], "Wi-Fi": []]
 
     func currentServiceOrder() async throws -> [String] { services }
+    func currentDisabledServices() async throws -> [String] { Array(disabled).sorted() }
     func currentAdditionalRoutes(service: String) async throws -> [String] { routes[service] ?? [] }
     func reorderServices(_ orderedServices: [String]) async throws { services = orderedServices }
     func setAdditionalRoutes(service: String, routes: [String]) async throws { self.routes[service] = routes }
     func clearAdditionalRoutes(service: String) async throws { self.routes[service] = [] }
-    func enableService(_ service: String) async throws {}
+    func enableService(_ service: String) async throws { disabled.remove(service) }
+    func disableService(_ service: String) async throws { disabled.insert(service) }
 }
 
 final class NetworkEngineTests: XCTestCase {

@@ -117,6 +117,7 @@ public enum QuotaScope: String, Codable, Sendable, Equatable {
     case dormWired
     case campusWifi
     case externalUnmetered
+    case unclassified
 }
 
 public struct QuotaProfile: Codable, Sendable, Equatable {
@@ -295,6 +296,23 @@ public struct RecoverySnapshot: Codable, Sendable, Equatable {
         self.additionalRoutesByService = additionalRoutesByService
         self.disabledServices = disabledServices
         self.verified = verified
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, transactionID, capturedAt, owner, serviceOrder, additionalRoutesByService, disabledServices, verified
+    }
+
+    /// Backward-compatible decoder: old snapshots without `disabledServices` decode cleanly as `[]` (N1).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decode(String.self, forKey: .schemaVersion)
+        self.transactionID = try c.decode(String.self, forKey: .transactionID)
+        self.capturedAt = try c.decode(Date.self, forKey: .capturedAt)
+        self.owner = try c.decode(String.self, forKey: .owner)
+        self.serviceOrder = try c.decode([String].self, forKey: .serviceOrder)
+        self.additionalRoutesByService = try c.decode([String: [String]].self, forKey: .additionalRoutesByService)
+        self.disabledServices = try c.decodeIfPresent([String].self, forKey: .disabledServices) ?? []
+        self.verified = try c.decode(Bool.self, forKey: .verified)
     }
 }
 

@@ -6,22 +6,36 @@ import XCTest
 
 actor MockNetworkMutationAdapter: NetworkMutationAdapter {
     var services: [String]
+    var disabled: Set<String>
     var routesByService: [String: [String]]
     var failNextReorder: Bool = false
     var failAllReorders: Bool = false
     var corruptPostconditionOnReorder: Bool = false
+    var failNextDisable: Bool = false
+    var corruptPostconditionOnEnable: Bool = false
 
-    init(services: [String] = ["USB LAN", "Wi-Fi"], routesByService: [String: [String]] = ["USB LAN": [], "Wi-Fi": []]) {
+    init(
+        services: [String] = ["USB LAN", "Wi-Fi"],
+        disabled: Set<String> = [],
+        routesByService: [String: [String]] = ["USB LAN": [], "Wi-Fi": []]
+    ) {
         self.services = services
+        self.disabled = disabled
         self.routesByService = routesByService
     }
 
     func setFailNextReorder(_ value: Bool) { failNextReorder = value }
     func setFailAllReorders(_ value: Bool) { failAllReorders = value }
     func setCorruptPostcondition(_ value: Bool) { corruptPostconditionOnReorder = value }
+    func setFailNextDisable(_ value: Bool) { failNextDisable = value }
+    func setCorruptPostconditionOnEnable(_ value: Bool) { corruptPostconditionOnEnable = value }
 
     func currentServiceOrder() async throws -> [String] {
         services
+    }
+
+    func currentDisabledServices() async throws -> [String] {
+        Array(disabled).sorted()
     }
 
     func currentAdditionalRoutes(service: String) async throws -> [String] {
@@ -53,7 +67,19 @@ actor MockNetworkMutationAdapter: NetworkMutationAdapter {
         routesByService[service] = []
     }
 
-    func enableService(_ service: String) async throws {}
+    func enableService(_ service: String) async throws {
+        if !corruptPostconditionOnEnable {
+            disabled.remove(service)
+        }
+    }
+
+    func disableService(_ service: String) async throws {
+        if failNextDisable {
+            failNextDisable = false
+            throw NetGuardError.commandFailed(executable: "networksetup", exitCode: 1, stderr: "injected disable failure")
+        }
+        disabled.insert(service)
+    }
 }
 
 final class RecoveryEngineTests: XCTestCase {
@@ -182,5 +208,42 @@ final class RecoveryEngineTests: XCTestCase {
             MacOSNetworkAdapter.parseAdditionalRoutes("140.120.0.0 255.255.0.0 140.120.1.254\n"),
             ["140.120.0.0 255.255.0.0 140.120.1.254"]
         )
+    }
+
+    func testLegacyRecoverySnapshotWithoutDisabledServicesDecodesCleanly() throws {
+        // N1: Old v1.0 snapshot JSON without `disabledServices` key must still decode for crash recovery
+        let legacyJSON = """
+        {
+          "schemaVersion": "1.0",
+          "transactionID": "tx-old-1",
+          "capturedAt": "2026-12-08T08:00:00Z",
+          "owner": "TransactionalRecoveryCoordinator",
+          "serviceOrder": ["USB LAN", "Wi-Fi"],
+          "additionalRoutesByService": {"USB LAN": []},
+          "verified": true
+        }
+        """.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let snap = try decoder.decode(RecoverySnapshot.self, from: legacyJSON)
+        XCTAssertEqual(snap.transactionID, "tx-old-1")
+        XCTAssertEqual(snap.disabledServices, [])
+    }
+
+    func testEnableServiceRollbackReDisablesAndFailureEntersSafeMode() async throws {
+        // N2: If enabling a previously disabled service fails postcondition, rollback must re-disable it;
+        // if re-disabling fails, coordinator must enter Safe Mode.
+        let adapter = MockNetworkMutationAdapter(services: ["USB LAN", "Wi-Fi"], disabled: ["Wi-Fi"])
+        await adapter.setCorruptPostconditionOnEnable(true)
+        await adapter.setFailNextDisable(true)
+        let store = InMemoryRecoverySnapshotStore()
+        let coordinator = TransactionalRecoveryCoordinator(adapter: adapter, snapshotStore: store)
+
+        let action = NetworkAction(id: "a-en", kind: .enableService, targetService: "Wi-Fi")
+        let res = await coordinator.execute(MutationRequest(action: action, authorized: true, dryRun: false))
+        XCTAssertEqual(res.outcome, .failed)
+        XCTAssertTrue(res.enteredSafeMode)
+        let isSafe = await coordinator.isInSafeMode
+        XCTAssertTrue(isSafe)
     }
 }

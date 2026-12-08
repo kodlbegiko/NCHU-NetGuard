@@ -493,9 +493,14 @@ struct MainDashboardView: View {
                     .tint(tintForAlert(dimension.alertLevel, fallback: accent))
 
                 if let rem = dimension.conservativeRemainingBytes {
-                    Text("\(viewModel.t("剩餘", "Remaining")) \(NetGuardViewModel.formatBytes(rem))")
+                    let prefix = (viewModel.reconciledQuota?.localFreshness == .stale) ? "≤ " : ""
+                    Text("\(viewModel.t("剩餘", "Remaining")) \(prefix)\(NetGuardViewModel.formatBytes(rem))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                } else if dimension.limitBytes != nil || dimension.alertLevel == .unknown || viewModel.selectedProfileChoice == .unclassified {
+                    Text(viewModel.t("配額狀態未知，尚無法判定剩餘量", "Quota status unknown; remaining budget unavailable"))
+                        .font(.caption)
+                        .foregroundStyle(warnAmber)
                 } else {
                     Text(viewModel.t("目前網路未設定配額限制", "No quota limit for this profile"))
                         .font(.caption)
@@ -687,15 +692,9 @@ struct MainDashboardView: View {
                             .padding(.vertical, 3)
                         }
                         Divider().overlay(Color.white.opacity(0.08))
-                        HStack {
-                            Text(viewModel.t("未歸因系統流量桶（Unattributed Bucket）", "Unattributed Traffic Bucket"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(NetGuardViewModel.formatBytes(summary.unattributedBytes))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                        Text(viewModel.t("註：此處為各程序自啟動以來的累計流量（nettop），與上方今日網卡配額基準不同。", "Note: nettop reports per-process lifetime bytes since launch, distinct from today's NIC quota."))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     } else {
                         Text(viewModel.t("尚無應用程式流量樣本，點擊右上角「立即採樣」即可讀取。", "No app traffic sample yet. Click Sample Now to read nettop."))
                             .font(.caption)
