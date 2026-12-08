@@ -1,0 +1,165 @@
+import Foundation
+import NetGuardCore
+import XCTest
+@testable import RecoveryEngine
+
+actor MockNetworkMutationAdapter: NetworkMutationAdapter {
+    var services: [String]
+    var routesByService: [String: [String]]
+    var failNextReorder: Bool = false
+    var failAllReorders: Bool = false
+    var corruptPostconditionOnReorder: Bool = false
+
+    init(services: [String] = ["USB LAN", "Wi-Fi"], routesByService: [String: [String]] = ["USB LAN": [], "Wi-Fi": []]) {
+        self.services = services
+        self.routesByService = routesByService
+    }
+
+    func setFailNextReorder(_ value: Bool) { failNextReorder = value }
+    func setFailAllReorders(_ value: Bool) { failAllReorders = value }
+    func setCorruptPostcondition(_ value: Bool) { corruptPostconditionOnReorder = value }
+
+    func currentServiceOrder() async throws -> [String] {
+        services
+    }
+
+    func currentAdditionalRoutes(service: String) async throws -> [String] {
+        routesByService[service] ?? []
+    }
+
+    func reorderServices(_ orderedServices: [String]) async throws {
+        if failAllReorders {
+            throw NetGuardError.commandFailed(executable: "networksetup", exitCode: 1, stderr: "injected persistent failure")
+        }
+        if failNextReorder {
+            failNextReorder = false
+            throw NetGuardError.commandFailed(executable: "networksetup", exitCode: 1, stderr: "injected transient failure")
+        }
+        if corruptPostconditionOnReorder {
+            corruptPostconditionOnReorder = false
+            // Simulate external interference leaving order mismatched
+            services = ["Unexpected Service"]
+            return
+        }
+        services = orderedServices
+    }
+
+    func setAdditionalRoutes(service: String, routes: [String]) async throws {
+        routesByService[service] = routes
+    }
+
+    func clearAdditionalRoutes(service: String) async throws {
+        routesByService[service] = []
+    }
+
+    func enableService(_ service: String) async throws {}
+}
+
+final class RecoveryEngineTests: XCTestCase {
+
+    func testDryRunAndUnauthorizedDoNotMutateState() async throws {
+        let adapter = MockNetworkMutationAdapter()
+        let store = InMemoryRecoverySnapshotStore()
+        let coordinator = TransactionalRecoveryCoordinator(adapter: adapter, snapshotStore: store)
+
+        let action = NetworkAction(id: "a1", kind: .reorderServices, targetService: "Wi-Fi")
+
+        let dry = await coordinator.execute(MutationRequest(action: action, targetOrder: ["Wi-Fi", "USB LAN"], authorized: true, dryRun: true))
+        XCTAssertEqual(dry.outcome, .observed)
+        let orderAfterDry = try await adapter.currentServiceOrder()
+        XCTAssertEqual(orderAfterDry, ["USB LAN", "Wi-Fi"])
+
+        let unauth = await coordinator.execute(MutationRequest(action: action, targetOrder: ["Wi-Fi", "USB LAN"], authorized: false, dryRun: false))
+        XCTAssertEqual(unauth.outcome, .failed)
+        let orderAfterUnauth = try await adapter.currentServiceOrder()
+        XCTAssertEqual(orderAfterUnauth, ["USB LAN", "Wi-Fi"])
+    }
+
+    func testAuthorizedMutationCommitsAndClearsPendingSnapshot() async throws {
+        let adapter = MockNetworkMutationAdapter()
+        let store = InMemoryRecoverySnapshotStore()
+        let coordinator = TransactionalRecoveryCoordinator(adapter: adapter, snapshotStore: store)
+
+        let action = NetworkAction(id: "a2", kind: .reorderServices, targetService: "Wi-Fi")
+        let result = await coordinator.execute(MutationRequest(action: action, targetOrder: ["Wi-Fi", "USB LAN"], authorized: true, dryRun: false))
+
+        XCTAssertEqual(result.outcome, .succeeded)
+        XCTAssertFalse(result.enteredSafeMode)
+        let order = try await adapter.currentServiceOrder()
+        XCTAssertEqual(order, ["Wi-Fi", "USB LAN"])
+        let pending = try await store.loadPending()
+        XCTAssertNil(pending)
+    }
+
+    func testPostconditionMismatchTriggersAutomaticRollback() async throws {
+        let adapter = MockNetworkMutationAdapter(services: ["USB LAN", "Wi-Fi"])
+        await adapter.setCorruptPostcondition(true)
+        let store = InMemoryRecoverySnapshotStore()
+        let coordinator = TransactionalRecoveryCoordinator(adapter: adapter, snapshotStore: store)
+
+        let action = NetworkAction(id: "a3", kind: .reorderServices, targetService: "Wi-Fi")
+        let result = await coordinator.execute(MutationRequest(action: action, targetOrder: ["Wi-Fi", "USB LAN"], authorized: true, dryRun: false))
+
+        XCTAssertEqual(result.outcome, .rolledBack)
+        XCTAssertFalse(result.enteredSafeMode)
+        let restoredOrder = try await adapter.currentServiceOrder()
+        XCTAssertEqual(restoredOrder, ["USB LAN", "Wi-Fi"])
+    }
+
+    func testRollbackFailureEngagesSafeModeAndBlocksSubsequentMutations() async throws {
+        let adapter = MockNetworkMutationAdapter(services: ["USB LAN", "Wi-Fi"])
+        await adapter.setFailAllReorders(true)
+        let store = InMemoryRecoverySnapshotStore()
+        let coordinator = TransactionalRecoveryCoordinator(adapter: adapter, snapshotStore: store)
+
+        let action = NetworkAction(id: "a4", kind: .reorderServices, targetService: "Wi-Fi")
+        let failed = await coordinator.execute(MutationRequest(action: action, targetOrder: ["Wi-Fi", "USB LAN"], authorized: true, dryRun: false))
+        XCTAssertEqual(failed.outcome, .failed)
+        XCTAssertTrue(failed.enteredSafeMode)
+
+        let isSafe = await coordinator.isInSafeMode
+        XCTAssertTrue(isSafe)
+
+        // Subsequent mutations must be deferred while Safe Mode is active
+        await adapter.setFailAllReorders(false)
+        let blocked = await coordinator.execute(MutationRequest(action: action, targetOrder: ["Wi-Fi", "USB LAN"], authorized: true, dryRun: false))
+        XCTAssertEqual(blocked.outcome, .deferred)
+
+        await coordinator.exitSafeModeManually()
+        let isSafeAfterClear = await coordinator.isInSafeMode
+        XCTAssertFalse(isSafeAfterClear)
+    }
+
+    func testCrashRecoveryFromFileSnapshotStore() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let snapshotFile = tmpDir.appendingPathComponent("pending_snapshot.json")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = FileRecoverySnapshotStore(fileURL: snapshotFile)
+        let crashedSnapshot = RecoverySnapshot(
+            transactionID: "tx-crash-1",
+            capturedAt: Date(timeIntervalSince1970: 1_796_716_800),
+            owner: "TransactionalRecoveryCoordinator",
+            serviceOrder: ["USB LAN", "Wi-Fi"],
+            additionalRoutesByService: ["USB LAN": ["140.120.0.0/16"], "Wi-Fi": []],
+            verified: true
+        )
+        try await store.save(crashedSnapshot)
+
+        let adapter = MockNetworkMutationAdapter(services: ["Wi-Fi", "USB LAN"], routesByService: ["USB LAN": [], "Wi-Fi": []])
+        let coordinator = TransactionalRecoveryCoordinator(adapter: adapter, snapshotStore: store)
+
+        let detected = try await coordinator.checkForCrashRecovery()
+        XCTAssertEqual(detected?.transactionID, "tx-crash-1")
+        let safeModeActive = await coordinator.isInSafeMode
+        XCTAssertTrue(safeModeActive)
+
+        let recovery = try await coordinator.recoverFromPendingSnapshot()
+        XCTAssertEqual(recovery.outcome, .rolledBack)
+        XCTAssertFalse(recovery.enteredSafeMode)
+        let order = try await adapter.currentServiceOrder()
+        let routes = try await adapter.currentAdditionalRoutes(service: "USB LAN")
+        XCTAssertEqual(order, ["USB LAN", "Wi-Fi"])
+        XCTAssertEqual(routes, ["140.120.0.0/16"])
+    }
+}

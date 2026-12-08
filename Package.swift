@@ -14,6 +14,14 @@ let package = Package(
         .library(
             name: "TrafficEngine",
             targets: ["TrafficEngine"]
+        ),
+        .library(
+            name: "RecoveryEngine",
+            targets: ["RecoveryEngine"]
+        ),
+        .library(
+            name: "NetworkEngine",
+            targets: ["NetworkEngine"]
         )
     ],
     targets: [
@@ -26,6 +34,16 @@ let package = Package(
             dependencies: ["NetGuardCore"],
             path: "Sources/TrafficEngine"
         ),
+        .target(
+            name: "RecoveryEngine",
+            dependencies: ["NetGuardCore"],
+            path: "Sources/RecoveryEngine"
+        ),
+        .target(
+            name: "NetworkEngine",
+            dependencies: ["NetGuardCore", "RecoveryEngine"],
+            path: "Sources/NetworkEngine"
+        ),
         .testTarget(
             name: "NetGuardCoreTests",
             dependencies: ["NetGuardCore"],
@@ -35,6 +53,16 @@ let package = Package(
             name: "TrafficEngineTests",
             dependencies: ["TrafficEngine", "NetGuardCore"],
             path: "tests/TrafficEngineTests"
+        ),
+        .testTarget(
+            name: "RecoveryEngineTests",
+            dependencies: ["RecoveryEngine", "NetGuardCore"],
+            path: "tests/RecoveryEngineTests"
+        ),
+        .testTarget(
+            name: "NetworkEngineTests",
+            dependencies: ["NetworkEngine", "RecoveryEngine", "NetGuardCore"],
+            path: "tests/NetworkEngineTests"
         )
     ]
 )
