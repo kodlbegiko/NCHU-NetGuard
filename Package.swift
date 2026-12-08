@@ -7,80 +7,71 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .library(
-            name: "NetGuardCore",
-            targets: ["NetGuardCore"]
-        ),
-        .library(
-            name: "TrafficEngine",
-            targets: ["TrafficEngine"]
-        ),
-        .library(
-            name: "RecoveryEngine",
-            targets: ["RecoveryEngine"]
-        ),
-        .library(
-            name: "NetworkEngine",
-            targets: ["NetworkEngine"]
-        ),
-        .executable(
-            name: "netguard-cli",
-            targets: ["NetGuardCLI"]
-        ),
-        .executable(
-            name: "NetGuardApp",
-            targets: ["NetGuardApp"]
-        )
+        .library(name: "NetGuardCore", targets: ["NetGuardCore"]),
+        .library(name: "TrafficEngine", targets: ["TrafficEngine"]),
+        .library(name: "RecoveryEngine", targets: ["RecoveryEngine"]),
+        .library(name: "NetworkEngine", targets: ["NetworkEngine"]),
+        .library(name: "PolicyEngine", targets: ["PolicyEngine"]),
+        .library(name: "PredictionEngine", targets: ["PredictionEngine"]),
+        .library(name: "WorkflowGuard", targets: ["WorkflowGuard"]),
+        .library(name: "PowerGuard", targets: ["PowerGuard"]),
+        .library(name: "DataStore", targets: ["DataStore"]),
+        .library(name: "NCHUCampusProvider", targets: ["NCHUCampusProvider"]),
+        .library(name: "AppMonitor", targets: ["AppMonitor"]),
+        .library(name: "Diagnostics", targets: ["Diagnostics"]),
+        .executable(name: "netguard-cli", targets: ["NetGuardCLI"]),
+        .executable(name: "NetGuardApp", targets: ["NetGuardApp"])
     ],
     targets: [
+        // Core & R4.1–R4.2
+        .target(name: "NetGuardCore", path: "Sources/NetGuardCore"),
+        .target(name: "TrafficEngine", dependencies: ["NetGuardCore"], path: "Sources/TrafficEngine"),
+        .target(name: "RecoveryEngine", dependencies: ["NetGuardCore"], path: "Sources/RecoveryEngine"),
+        .target(name: "NetworkEngine", dependencies: ["NetGuardCore", "RecoveryEngine"], path: "Sources/NetworkEngine"),
+
+        // R4.4 Automation
+        .target(name: "PolicyEngine", dependencies: ["NetGuardCore", "TrafficEngine"], path: "Sources/PolicyEngine"),
+        .target(name: "PredictionEngine", dependencies: ["NetGuardCore"], path: "Sources/PredictionEngine"),
+        .target(name: "WorkflowGuard", dependencies: ["NetGuardCore"], path: "Sources/WorkflowGuard"),
+        .target(name: "PowerGuard", dependencies: ["NetGuardCore"], path: "Sources/PowerGuard"),
+
+        // R4.5 Observability
         .target(
-            name: "NetGuardCore",
-            path: "Sources/NetGuardCore"
+            name: "DataStore",
+            dependencies: ["NetGuardCore", "TrafficEngine"],
+            path: "Sources/DataStore",
+            linkerSettings: [.linkedLibrary("sqlite3")]
         ),
-        .target(
-            name: "TrafficEngine",
-            dependencies: ["NetGuardCore"],
-            path: "Sources/TrafficEngine"
-        ),
-        .target(
-            name: "RecoveryEngine",
-            dependencies: ["NetGuardCore"],
-            path: "Sources/RecoveryEngine"
-        ),
-        .target(
-            name: "NetworkEngine",
-            dependencies: ["NetGuardCore", "RecoveryEngine"],
-            path: "Sources/NetworkEngine"
-        ),
+        .target(name: "NCHUCampusProvider", dependencies: ["NetGuardCore", "TrafficEngine"], path: "Sources/CampusProviders/NCHU"),
+        .target(name: "AppMonitor", dependencies: ["NetGuardCore"], path: "Sources/AppMonitor"),
+        .target(name: "Diagnostics", dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine"], path: "Sources/Diagnostics"),
+
+        // R4.3 Apps
         .executableTarget(
             name: "NetGuardCLI",
-            dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine"],
+            dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine", "Diagnostics"],
             path: "Apps/NetGuardCLI"
         ),
         .executableTarget(
             name: "NetGuardApp",
-            dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine", "NetworkEngine"],
+            dependencies: ["NetGuardCore", "TrafficEngine", "RecoveryEngine", "NetworkEngine", "PredictionEngine", "Diagnostics"],
             path: "Apps/NetGuardApp"
         ),
+
+        // Tests
+        .testTarget(name: "NetGuardCoreTests", dependencies: ["NetGuardCore"], path: "tests/NetGuardCoreTests"),
+        .testTarget(name: "TrafficEngineTests", dependencies: ["TrafficEngine", "NetGuardCore"], path: "tests/TrafficEngineTests"),
+        .testTarget(name: "RecoveryEngineTests", dependencies: ["RecoveryEngine", "NetGuardCore"], path: "tests/RecoveryEngineTests"),
+        .testTarget(name: "NetworkEngineTests", dependencies: ["NetworkEngine", "RecoveryEngine", "NetGuardCore"], path: "tests/NetworkEngineTests"),
         .testTarget(
-            name: "NetGuardCoreTests",
-            dependencies: ["NetGuardCore"],
-            path: "tests/NetGuardCoreTests"
+            name: "AutomationTests",
+            dependencies: ["PolicyEngine", "PredictionEngine", "WorkflowGuard", "PowerGuard", "TrafficEngine", "NetGuardCore"],
+            path: "tests/AutomationTests"
         ),
         .testTarget(
-            name: "TrafficEngineTests",
-            dependencies: ["TrafficEngine", "NetGuardCore"],
-            path: "tests/TrafficEngineTests"
-        ),
-        .testTarget(
-            name: "RecoveryEngineTests",
-            dependencies: ["RecoveryEngine", "NetGuardCore"],
-            path: "tests/RecoveryEngineTests"
-        ),
-        .testTarget(
-            name: "NetworkEngineTests",
-            dependencies: ["NetworkEngine", "RecoveryEngine", "NetGuardCore"],
-            path: "tests/NetworkEngineTests"
+            name: "ObservabilityTests",
+            dependencies: ["DataStore", "NCHUCampusProvider", "AppMonitor", "Diagnostics", "TrafficEngine", "RecoveryEngine", "NetGuardCore"],
+            path: "tests/ObservabilityTests"
         )
     ]
 )

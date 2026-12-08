@@ -1,0 +1,88 @@
+import Foundation
+import NetGuardCore
+import PolicyEngine
+import PowerGuard
+import PredictionEngine
+import TrafficEngine
+import WorkflowGuard
+import XCTest
+
+final class AutomationTests: XCTestCase {
+
+    func testPolicyEvaluatorResolvesPriorityAndDefersToProtectedWorkflow() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = Date(timeIntervalSince1970: 1_796_716_800) // 08:00 UTC
+
+        let giB: UInt64 = 1024 * 1024 * 1024
+        let quota = QuotaReconciler.reconcile(
+            profile: .nchuDormWiredBaseline,
+            localRxBytes: 6 * giB, // 85.7%
+            localTxBytes: 1 * giB,
+            localFreshness: .fresh,
+            provider: nil
+        )
+
+        let rules = [
+            PolicyRule(id: "r-low", name: "Notify 70%", priority: 10, minQuotaUsageRatio: 0.70, actionKind: .notifyOnly, requiresAuthorization: false),
+            PolicyRule(id: "r-high", name: "Failover 85%", priority: 50, minQuotaUsageRatio: 0.85, timeWindow: TimeWindow(startHour: 6, endHour: 23), actionKind: .reorderServices, requiresAuthorization: true, isMandatory: false)
+        ]
+
+        let wf = ProtectedWorkflow(id: "wf-1", name: "SSH Build", matchKeywords: ["ssh"], optIn: true)
+        let deferred = PolicyEvaluator.evaluate(rules: rules, quotaStatus: quota, activeWorkflows: [wf], at: now, calendar: cal, dryRunOnly: false)
+        XCTAssertEqual(deferred.actionKind, .notifyOnly)
+        XCTAssertTrue(deferred.reason.contains("deferred"))
+
+        let active = PolicyEvaluator.evaluate(rules: rules, quotaStatus: quota, activeWorkflows: [], at: now, calendar: cal, dryRunOnly: false)
+        XCTAssertEqual(active.actionKind, .reorderServices)
+        XCTAssertEqual(active.priority, 50)
+    }
+
+    func testTrafficPredictorReturnsUnknownWhenSparseAndDetectsSpikes() {
+        let t0 = Date(timeIntervalSince1970: 1_796_716_800)
+        let sparse = TrafficPredictor.forecastTimeToQuota(
+            remainingBytes: 1_000_000_000,
+            samples: [ThroughputSample(timestamp: t0, bytesPerSecond: 1_000_000)]
+        )
+        XCTAssertEqual(sparse.confidence, .unknown)
+        XCTAssertNil(sparse.estimatedSecondsToQuota)
+
+        let steadySamples = (0..<12).map { i in
+            ThroughputSample(timestamp: t0.addingTimeInterval(Double(i)), bytesPerSecond: 1_000_000.0)
+        }
+        let forecast = TrafficPredictor.forecastTimeToQuota(remainingBytes: 60_000_000, samples: steadySamples)
+        XCTAssertEqual(forecast.confidence, .high)
+        XCTAssertEqual(forecast.estimatedSecondsToQuota ?? 0, 60.0, accuracy: 0.5)
+
+        let spike = TrafficPredictor.detectSpikeAnomaly(currentBytesPerSecond: 10_000_000.0, baselineSamples: steadySamples)
+        XCTAssertTrue(spike.isAnomaly)
+    }
+
+    func testWorkflowDetectorMatchesOptInOnlyAndRespectsExpiry() {
+        let now = Date(timeIntervalSince1970: 1_796_716_800)
+        let procs = [
+            ProcessDescriptor(pid: 101, name: "codex", commandLine: "/usr/local/bin/codex"),
+            ProcessDescriptor(pid: 202, name: "Safari", commandLine: "/Applications/Safari.app")
+        ]
+        let workflows = [
+            ProtectedWorkflow(id: "wf-active", name: "Codex", matchKeywords: ["codex"], optIn: true, expiresAt: now.addingTimeInterval(600)),
+            ProtectedWorkflow(id: "wf-expired", name: "Old", matchKeywords: ["safari"], optIn: true, expiresAt: now.addingTimeInterval(-10)),
+            ProtectedWorkflow(id: "wf-off", name: "Disabled", matchKeywords: ["safari"], optIn: false)
+        ]
+
+        let match = WorkflowDetector.match(processes: procs, workflows: workflows, at: now)
+        XCTAssertEqual(match.activeWorkflows.map(\.id), ["wf-active"])
+        XCTAssertEqual(match.protectedPIDs, [101])
+    }
+
+    func testPowerGuardDistinguishesClamshellWithExternalDisplay() {
+        let clamshellDesktop = PowerEnvironment(isClamshellClosed: true, hasExternalDisplay: true, isDisplayAsleep: false, isSystemAsleep: false)
+        XCTAssertEqual(PowerStateCoordinator.evaluate(environment: clamshellDesktop), .clamshellDesktopModeKeepActive)
+
+        let clamshellNoDisplay = PowerEnvironment(isClamshellClosed: true, hasExternalDisplay: false)
+        XCTAssertEqual(PowerStateCoordinator.evaluate(environment: clamshellNoDisplay), .recommendPauseBackgroundTraffic)
+
+        let idleWithProtected = PowerEnvironment(idleSeconds: 900, isAudioActive: true)
+        XCTAssertEqual(PowerStateCoordinator.evaluate(environment: idleWithProtected, hasProtectedWorkflowActive: true), .normal)
+    }
+}
