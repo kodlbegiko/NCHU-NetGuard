@@ -117,6 +117,16 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         return archive
     }
 
+    /// Clears all in-memory interface baselines, daily counters, and archived days so
+    /// subsequent `ingest()` calls establish fresh zero-delta baselines (P1 delete-all fix).
+    public func resetAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        states.removeAll()
+        currentDateKey = nil
+        _archivedDays.removeAll()
+    }
+
     /// Returns per-interface daily summaries keyed by interface name.
     public func summaries() -> [String: InterfaceDailySummary] {
         lock.lock()

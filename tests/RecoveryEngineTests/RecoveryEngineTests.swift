@@ -208,6 +208,17 @@ final class RecoveryEngineTests: XCTestCase {
             MacOSNetworkAdapter.parseAdditionalRoutes("140.120.0.0 255.255.0.0 140.120.1.254\n"),
             ["140.120.0.0 255.255.0.0 140.120.1.254"]
         )
+
+        let hwPorts = """
+        Hardware Port: USB 10/100/1000 LAN
+        Device: en5
+        Ethernet Address: aa:bb:cc:dd:ee:01
+
+        Hardware Port: Wi-Fi
+        Device: en0
+        Ethernet Address: aa:bb:cc:dd:ee:02
+        """
+        XCTAssertEqual(MacOSNetworkAdapter.parseWiFiDeviceName(hwPorts), "en0")
     }
 
     func testLegacyRecoverySnapshotWithoutDisabledServicesDecodesCleanly() throws {

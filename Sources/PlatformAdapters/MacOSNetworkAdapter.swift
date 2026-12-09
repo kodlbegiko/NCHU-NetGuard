@@ -26,6 +26,28 @@ public struct MacOSNetworkAdapter: NetworkMutationAdapter {
         return Self.parseAdditionalRoutes(out)
     }
 
+    public func discoverWiFiDeviceName() async throws -> String? {
+        let out = try await runChecked(arguments: ["-listallhardwareports"])
+        return Self.parseWiFiDeviceName(out)
+    }
+
+    public static func parseWiFiDeviceName(_ output: String) -> String? {
+        var sawWiFiPort = false
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("Hardware Port:") {
+                let port = line.replacingOccurrences(of: "Hardware Port:", with: "").trimmingCharacters(in: .whitespaces)
+                sawWiFiPort = (port == "Wi-Fi" || port == "AirPort")
+            } else if sawWiFiPort && line.hasPrefix("Device:") {
+                let dev = line.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
+                return dev.isEmpty ? nil : dev
+            } else if line.isEmpty {
+                sawWiFiPort = false
+            }
+        }
+        return nil
+    }
+
     public func reorderServices(_ orderedServices: [String]) async throws {
         guard !orderedServices.isEmpty else {
             throw NetGuardError.invalidStateTransition(from: "current", to: "empty_service_order")

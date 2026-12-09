@@ -181,4 +181,26 @@ final class TrafficEngineTests: XCTestCase {
         XCTAssertFalse(samples.isEmpty, "macOS sysctl NET_RT_IFLIST2 should return at least lo0/en0")
         XCTAssertTrue(samples.allSatisfy { !$0.is32BitCounter })
     }
+
+    func testResetAllClearsDailyTotalsAndReestablishesZeroDeltaBaseline() {
+        let tracker = InterfaceCounterTracker(calendar: makeUTCCalendar())
+        let t0 = Date(timeIntervalSince1970: 1_796_716_800)
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 1_000_000, rawTxBytes: 500_000, capturedAt: t0, monotonicSeconds: 10.0)
+        ])
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 6_000_000, rawTxBytes: 1_500_000, capturedAt: t0.addingTimeInterval(2), monotonicSeconds: 12.0)
+        ])
+        XCTAssertEqual(tracker.physicalTotals().rxBytes, 5_000_000)
+
+        // Simulate user "Delete All Local Data": resetAll() must wipe state so next tick starts at 0 delta
+        tracker.resetAll()
+        XCTAssertEqual(tracker.physicalTotals().totalBytes, 0)
+        XCTAssertTrue(tracker.summaries().isEmpty)
+
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 6_000_000, rawTxBytes: 1_500_000, capturedAt: t0.addingTimeInterval(4), monotonicSeconds: 14.0)
+        ])
+        XCTAssertEqual(tracker.physicalTotals().totalBytes, 0, "Deleted traffic must never resurrect on next tick")
+    }
 }

@@ -151,10 +151,13 @@ class TestCLITLSAndContract(unittest.TestCase):
         self.assertNotIn("measuredMbps = 22.8", legacy_src)
         self.assertNotIn("runSpeedBurst || pingVal > 85.0", legacy_src)
 
-        # R5.0: NetGuardViewModel must default dryRunOnly = true and automationAuthorized = false
+        # R5.0: NetGuardViewModel must default dryRunOnly = true and automationAuthorized = false,
+        # reset tracker on delete-all, and never fabricate fallback probe latency
         vm_src = (REPO_ROOT / "Apps" / "NetGuardApp" / "NetGuardViewModel.swift").read_text(encoding="utf-8")
         self.assertIn("public var dryRunOnly: Bool = true", vm_src)
         self.assertIn("public var automationAuthorized: Bool = false", vm_src)
+        self.assertIn("tracker.resetAll()", vm_src)
+        self.assertNotIn("latencyMs: 15.0", vm_src)
 
 
 if __name__ == "__main__":

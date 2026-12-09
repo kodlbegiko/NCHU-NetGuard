@@ -517,8 +517,9 @@ public final class NetGuardViewModel {
 
         do {
             let legacy = try JSONDecoder().decode(LegacyTrafficState.self, from: legacyData)
+            let suppressed = UserDefaults.standard.bool(forKey: "netguard_legacy_migration_suppressed")
             let alreadyMigratedDate = UserDefaults.standard.string(forKey: "netguard_legacy_migrated_date")
-            if !force && alreadyMigratedDate == legacy.date {
+            if !force && (suppressed || alreadyMigratedDate == legacy.date) {
                 return
             }
 
@@ -541,6 +542,7 @@ public final class NetGuardViewModel {
                 importedScopes += 1
             }
 
+            UserDefaults.standard.set(false, forKey: "netguard_legacy_migration_suppressed")
             UserDefaults.standard.set(legacy.date, forKey: "netguard_legacy_migrated_date")
             let summary = t(
                 "已從舊版狀態檔遷移 \(legacy.date)（\(importedScopes) 個分類）",
@@ -619,6 +621,8 @@ public final class NetGuardViewModel {
         }
         do {
             try await store.deleteAllData()
+            // P1: Reset in-memory InterfaceCounterTracker baselines & totals so next tick starts from 0 delta
+            tracker.resetAll()
             dailyHistoryRows.removeAll()
             eventLog.removeAll()
             scopeLedgers.removeAll()
@@ -628,7 +632,8 @@ public final class NetGuardViewModel {
             physicalRxBytes = 0
             physicalTxBytes = 0
             unclassifiedTotalBytes = 0
-            UserDefaults.standard.removeObject(forKey: "netguard_legacy_migrated_date")
+            // P1: Suppress automatic legacy re-import on subsequent restarts (manual import still works)
+            UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
             legacyMigrationStatus = nil
             statusBannerIsError = false
             statusBannerMessage = t("已清除所有本機 SQLite 流量與稽核紀錄。", "Deleted all local SQLite traffic history and audit logs.")
@@ -1202,45 +1207,91 @@ public final class NetGuardViewModel {
             let wifi = targetOrder.remove(at: wifiIdx)
             targetOrder.insert(wifi, at: 0)
 
-            let primarySample = LinkProbeSample(
-                interfaceName: primaryInterfaceName,
-                reachable: false,
-                latencyMs: pingLatencyMs,
-                packetLossRatio: 1.0,
-                probeBytesUsed: 0,
-                sampledAt: now
+            // P1: Dynamically discover Wi-Fi BSD device and probe REAL reachability/latency — never fabricate en0/15ms
+            guard let wifiDev = try await networkAdapter.discoverWiFiDeviceName() else {
+                let evt = EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: now,
+                    category: .network,
+                    reason: "Skipped failover: could not discover Wi-Fi hardware device",
+                    outcome: .deferred
+                )
+                appendEvent(evt)
+                lastAutomationSummary = evt.reason
+                return
+            }
+
+            let wifiIP = ((try? await BoundedSubprocess.run("/usr/sbin/ipconfig", arguments: ["getifaddr", wifiDev], timeoutSeconds: 3.0).stdout) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !wifiIP.isEmpty else {
+                let evt = EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: now,
+                    category: .network,
+                    reason: "Skipped failover: fallback Wi-Fi (\(wifiDev)) has no IPv4 address",
+                    outcome: .deferred
+                )
+                appendEvent(evt)
+                lastAutomationSummary = evt.reason
+                return
+            }
+
+            let pingRes = try? await BoundedSubprocess.run(
+                "/sbin/ping",
+                arguments: ["-c", "2", "-i", "0.2", "-W", "1000", "-b", wifiDev, "1.1.1.1"],
+                timeoutSeconds: 4.0
             )
-            let fallbackSample = LinkProbeSample(
-                interfaceName: "en0",
-                reachable: true,
-                latencyMs: 15.0,
-                packetLossRatio: 0.0,
-                probeBytesUsed: 0,
-                sampledAt: now
-            )
+            let fallbackReachable = (pingRes?.exitCode == 0)
+            guard fallbackReachable else {
+                let evt = EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: now,
+                    category: .network,
+                    reason: "Skipped failover: fallback Wi-Fi (\(wifiDev)) failed live reachability probe",
+                    outcome: .deferred
+                )
+                appendEvent(evt)
+                lastAutomationSummary = evt.reason
+                return
+            }
+
             let activeOptInWorkflows = protectedWorkflows.filter { wf in
                 wf.isActive(at: now) && activeProtectedWorkflowNames.contains(wf.name)
             }
-            let effectiveDryRun = dryRunOnly || !automationAuthorized
-            let outcome = await networkOrchestrator.evaluateAndOrchestrateFailover(
-                primary: primarySample,
-                fallback: fallbackSample,
-                targetServiceOrder: targetOrder,
-                protectedWorkflows: activeOptInWorkflows,
-                authorized: automationAuthorized && !dryRunOnly,
-                dryRun: effectiveDryRun,
-                isMandatoryPolicy: false,
-                at: now
-            )
-            isInSafeMode = await recoveryCoordinator.isInSafeMode
-            if let tx = outcome.transaction {
-                appendEvent(tx.event)
-                lastAutomationSummary = tx.event.reason
-                statusBannerIsError = (tx.outcome == .failed || tx.enteredSafeMode)
-                statusBannerMessage = tx.event.reason
-            } else {
-                lastAutomationSummary = outcome.decision.reason
+            if let wf = activeOptInWorkflows.first(where: { $0.allowDeferNonEssential }) {
+                let evt = EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: now,
+                    category: .network,
+                    reason: "Deferred failover while protected workflow '\(wf.name)' is active",
+                    outcome: .deferred
+                )
+                appendEvent(evt)
+                lastAutomationSummary = evt.reason
+                return
             }
+
+            let effectiveDryRun = dryRunOnly || !automationAuthorized
+            let action = NetworkAction(
+                id: decision.id,
+                kind: .reorderServices,
+                targetService: "Wi-Fi",
+                preconditions: ["wifi_live_probe_reachable"],
+                postconditions: ["service_order_matches_target"]
+            )
+            let req = MutationRequest(
+                transactionID: decision.id,
+                action: action,
+                targetOrder: targetOrder,
+                authorized: automationAuthorized && !dryRunOnly,
+                dryRun: effectiveDryRun
+            )
+            let tx = await recoveryCoordinator.execute(req)
+            isInSafeMode = await recoveryCoordinator.isInSafeMode
+            appendEvent(tx.event)
+            lastAutomationSummary = tx.event.reason
+            statusBannerIsError = (tx.outcome == .failed || tx.enteredSafeMode)
+            statusBannerMessage = tx.event.reason
         } catch {
             statusBannerIsError = true
             statusBannerMessage = t(
