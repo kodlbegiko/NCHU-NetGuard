@@ -63,20 +63,28 @@ public actor TransactionalRecoveryCoordinator {
     /// and returns the pending snapshot so the caller or user can trigger `recoverFromPendingSnapshot()`.
     public func checkForCrashRecovery() async throws -> RecoverySnapshot? {
         guard !isTransactionInFlight else { return nil }
-        if let pending = try await snapshotStore.loadPending() {
+        isTransactionInFlight = true
+        defer { isTransactionInFlight = false }
+        do {
+            if let pending = try await snapshotStore.loadPending() {
+                isInSafeMode = true
+                let evt = EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: nowProvider(),
+                    category: .recovery,
+                    reason: "Detected unfinished transaction \(pending.transactionID); entered Safe Mode",
+                    outcome: .unknown,
+                    metadata: ["transactionID": pending.transactionID]
+                )
+                eventLog.append(evt)
+                return pending
+            }
+            return nil
+        } catch {
+            // N4: Engage Safe Mode inside coordinator as well when snapshot is corrupted
             isInSafeMode = true
-            let evt = EventRecord(
-                id: UUID().uuidString,
-                timestamp: nowProvider(),
-                category: .recovery,
-                reason: "Detected unfinished transaction \(pending.transactionID); entered Safe Mode",
-                outcome: .unknown,
-                metadata: ["transactionID": pending.transactionID]
-            )
-            eventLog.append(evt)
-            return pending
+            throw error
         }
-        return nil
     }
 
     /// Explicitly restores the pending snapshot from disk and exits Safe Mode on verified recovery.

@@ -163,6 +163,11 @@ class TestCLITLSAndContract(unittest.TestCase):
         self.assertIn("secondsSinceLastEventType", vm_src)
         self.assertIn("if lidGuardEnabled && rec == .recommendPauseBackgroundTraffic", vm_src)
         self.assertNotIn("activeProtectedWorkflowNames.isEmpty ||", vm_src)
+        # N1/N2: Shared executionModeLabel in MenuBar and CGDisplayIsBuiltin for clamshell external monitor
+        self.assertIn("CGDisplayIsBuiltin", vm_src)
+        self.assertNotIn("NSScreen.screens.count > 1", vm_src)
+        menubar_src = (REPO_ROOT / "Apps" / "NetGuardApp" / "MenuBarContentView.swift").read_text(encoding="utf-8")
+        self.assertIn("viewModel.executionModeLabel", menubar_src)
 
 
 if __name__ == "__main__":

@@ -246,18 +246,7 @@ struct MainDashboardView: View {
                         HStack(spacing: 8) {
                             Text(viewModel.selectedProfileChoice.title(for: viewModel.language))
                                 .font(.title3.weight(.bold))
-                            let modePillText: String = {
-                                if viewModel.isInSafeMode {
-                                    return viewModel.t("Safe Mode（已鎖定修改）", "Safe Mode (Mutations Blocked)")
-                                }
-                                if viewModel.autoFailoverEnabled && viewModel.automationAuthorized && !viewModel.dryRunOnly {
-                                    return viewModel.t("自動化已授權（Live）", "Automation Live (Authorized)")
-                                }
-                                if viewModel.autoFailoverEnabled || viewModel.lidGuardEnabled {
-                                    return viewModel.t("策略預演（Dry-Run）", "Dry-Run Preview")
-                                }
-                                return viewModel.t("僅觀察模式 (Observe-Only)", "Observe-Only Mode")
-                            }()
+                            let modePillText = viewModel.executionModeLabel
                             let modePillTint: Color = {
                                 if viewModel.isInSafeMode { return dangerRed }
                                 if viewModel.autoFailoverEnabled && viewModel.automationAuthorized && !viewModel.dryRunOnly { return safeEmerald }
@@ -1048,6 +1037,17 @@ struct MainDashboardView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(!viewModel.isInSafeMode || viewModel.isRunningAutomationStep)
+
+                        if viewModel.hasPendingRecoverySnapshot && viewModel.isInSafeMode {
+                            Button(role: .destructive) {
+                                Task { await viewModel.discardCorruptedSnapshotNow() }
+                            } label: {
+                                Label(viewModel.t("隔離損毀快照", "Quarantine Snapshot"), systemImage: "tray.and.arrow.down")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(viewModel.isRunningAutomationStep)
+                        }
                     }
                 }
             }

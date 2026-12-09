@@ -81,7 +81,7 @@ struct MenuBarContentView: View {
         let providerLabel = viewModel.reconciledQuota?.providerFreshness == .fresh
             ? viewModel.t("校方資料已同步", "Campus synced")
             : viewModel.t("校方資料未知（僅本機估計）", "Campus unknown (local estimate)")
-        let modeLabel = viewModel.t("僅觀察模式 (Observe-Only)", "Observe-Only Mode")
+        let modeLabel = viewModel.executionModeLabel
         return "\(modeLabel) • \(providerLabel)"
     }
 
@@ -170,9 +170,11 @@ struct MenuBarContentView: View {
                     ProgressView(value: min(max(quota.download.usageRatio ?? 0, 0), 1))
                         .tint(downloadBlue)
                     HStack {
-                        Text("\(viewModel.t("下載剩餘", "DL Left")) \(NetGuardViewModel.formatBytes(dlRem))")
+                        let dlPrefix = quota.download.isLowerBoundEstimate ? "≤ " : ""
+                        let ulPrefix = quota.upload.isLowerBoundEstimate ? "≤ " : ""
+                        Text("\(viewModel.t("下載剩餘", "DL Left")) \(dlPrefix)\(NetGuardViewModel.formatBytes(dlRem))")
                         Spacer()
-                        Text("\(viewModel.t("上傳剩餘", "UL Left")) \(NetGuardViewModel.formatBytes(ulRem))")
+                        Text("\(viewModel.t("上傳剩餘", "UL Left")) \(ulPrefix)\(NetGuardViewModel.formatBytes(ulRem))")
                     }
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)

@@ -127,6 +127,20 @@ public final class NetGuardViewModel {
     }
     public var legacyMigrationStatus: String?
 
+    /// Shared execution mode label consumed by both MenuBarContentView and MainDashboardView (N1).
+    public var executionModeLabel: String {
+        if isInSafeMode {
+            return t("Safe Mode（已鎖定修改）", "Safe Mode (Mutations Blocked)")
+        }
+        if autoFailoverEnabled && automationAuthorized && !dryRunOnly {
+            return t("自動化已授權（Live）", "Automation Live (Authorized)")
+        }
+        if autoFailoverEnabled || lidGuardEnabled {
+            return t("策略預演（Dry-Run）", "Dry-Run Preview")
+        }
+        return t("僅觀察模式 (Observe-Only)", "Observe-Only Mode")
+    }
+
     public func t(_ zh: String, _ en: String) -> String {
         language == .en ? en : zh
     }
@@ -1129,6 +1143,42 @@ public final class NetGuardViewModel {
         }
     }
 
+    /// Quarantines a corrupted recovery snapshot on disk and exits Safe Mode so the user is never stuck (N4).
+    public func discardCorruptedSnapshotNow() async {
+        guard !isRunningAutomationStep else { return }
+        isRunningAutomationStep = true
+        defer { isRunningAutomationStep = false }
+        let quarantined: Bool = await Task.detached(priority: .utility) {
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let snapURL = home.appendingPathComponent(".nchu_network_snapshot.json")
+            guard FileManager.default.fileExists(atPath: snapURL.path) else { return false }
+            let stamp = Int(Date().timeIntervalSince1970)
+            let quarantineURL = home.appendingPathComponent(".nchu_network_snapshot.corrupted-\(stamp).json")
+            do {
+                try FileManager.default.moveItem(at: snapURL, to: quarantineURL)
+                return true
+            } catch {
+                try? FileManager.default.removeItem(at: snapURL)
+                return true
+            }
+        }.value
+        _ = await recoveryCoordinator.exitSafeModeManually()
+        isInSafeMode = await recoveryCoordinator.isInSafeMode
+        hasPendingRecoverySnapshot = false
+        appendEvent(
+            EventRecord(
+                id: UUID().uuidString,
+                timestamp: Date(),
+                category: .recovery,
+                reason: quarantined ? "Quarantined corrupted recovery snapshot and cleared Safe Mode" : "Cleared Safe Mode (no snapshot file on disk)",
+                outcome: .observed
+            )
+        )
+        statusBannerIsError = false
+        statusBannerMessage = t("已隔離損毀快照並解除 Safe Mode。", "Quarantined corrupted snapshot and cleared Safe Mode.")
+        refreshNow()
+    }
+
     /// Manually clears Safe Mode after user inspection.
     public func exitSafeModeManuallyNow() async {
         let cleared = await recoveryCoordinator.exitSafeModeManually()
@@ -1178,9 +1228,14 @@ public final class NetGuardViewModel {
         let ioregOut = (try? await BoundedSubprocess.run("/usr/sbin/ioreg", arguments: ["-r", "-k", "AppleClamshellState", "-d", "4"], timeoutSeconds: 3.0).stdout) ?? ""
         let clamshellClosed = ioregOut.contains("\"AppleClamshellState\" = Yes")
 
+        // N3: Check explicit power-assertion lines (PreventUserIdleSystemSleep / DisplaySleep) held by audio daemons
         let pmsetOut = (try? await BoundedSubprocess.run("/usr/bin/pmset", arguments: ["-g", "assertions"], timeoutSeconds: 3.0).stdout) ?? ""
-        let lowerPmset = pmsetOut.lowercased()
-        let audioActive = lowerPmset.contains("coreaudiod") || lowerPmset.contains("audio") && lowerPmset.contains("preventuseridle")
+        let audioActive = pmsetOut.components(separatedBy: .newlines).contains { line in
+            let l = line.lowercased()
+            let holdsSleepAssertion = l.contains("preventuseridle")
+            let isAudioProcess = l.contains("coreaudiod") || l.contains("audio")
+            return holdsSleepAssertion && isAudioProcess
+        }
 
         let idleSeconds: Double = {
             if let anyEvent = CGEventType(rawValue: ~0) {
@@ -1190,7 +1245,16 @@ public final class NetGuardViewModel {
             return 0
         }()
 
-        let hasExternalDisplay = NSScreen.screens.count > 1
+        // N2: Use CoreGraphics CGDisplayIsBuiltin so clamshell desktop mode
+        // (1 external display, built-in panel off) is accurately detected as hasExternalDisplay == true.
+        let hasExternalDisplay: Bool = {
+            var count: UInt32 = 0
+            CGGetActiveDisplayList(0, nil, &count)
+            guard count > 0 else { return false }
+            var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            CGGetActiveDisplayList(count, &ids, &count)
+            return ids.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) == 0 }
+        }()
         let env = PowerEnvironment(
             isClamshellClosed: clamshellClosed,
             hasExternalDisplay: hasExternalDisplay,
