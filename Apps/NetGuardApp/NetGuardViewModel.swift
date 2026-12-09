@@ -1158,7 +1158,16 @@ public final class NetGuardViewModel {
         let outcome: QuarantineOutcome = await Task.detached(priority: .utility) {
             let home = FileManager.default.homeDirectoryForCurrentUser
             let snapURL = home.appendingPathComponent(".nchu_network_snapshot.json")
-            guard FileManager.default.fileExists(atPath: snapURL.path) else { return .missing }
+            // Distinguish ENOENT (truly absent) from EACCES/EPERM (inaccessible directory) via lstat
+            var st = stat()
+            if lstat(snapURL.path, &st) != 0 {
+                let err = errno
+                if err == ENOENT {
+                    return .missing
+                }
+                let errStr = String(cString: strerror(err))
+                return .failed("cannot inspect snapshot (\(errStr), errno=\(err))")
+            }
             let stamp = Int(Date().timeIntervalSince1970)
             let quarantineURL = home.appendingPathComponent(".nchu_network_snapshot.corrupted-\(stamp).json")
             do {
