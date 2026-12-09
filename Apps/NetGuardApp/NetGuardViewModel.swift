@@ -131,6 +131,8 @@ public final class NetGuardViewModel {
     private var hasManualProfileOverride: Bool = false
     private var hasLoadedTodayFromSQLite: Bool = false
     private var isLoadingTodayFromSQLite: Bool = false
+    private var isDeletingAllData: Bool = false
+    private var storageGeneration: UInt64 = 0
     private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
     private var scopeLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
     private let maxEventLogSize: Int = 200
@@ -614,14 +616,18 @@ public final class NetGuardViewModel {
 
     /// Deletes all local traffic history and audit logs from SQLite and resets in-memory ledgers (R4.5).
     public func deleteAllLocalDataNow() async {
-        guard let store else {
-            statusBannerIsError = true
-            statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
+        guard let store, !isDeletingAllData else {
+            if store == nil {
+                statusBannerIsError = true
+                statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
+            }
             return
         }
+        isDeletingAllData = true
+        storageGeneration &+= 1
+        defer { isDeletingAllData = false }
         do {
-            try await store.deleteAllData()
-            // P1: Reset in-memory InterfaceCounterTracker baselines & totals so next tick starts from 0 delta
+            // Reset in-memory tracker & ledgers BEFORE deleting SQLite so any interleaved persist sees generation bump & empty state
             tracker.resetAll()
             dailyHistoryRows.removeAll()
             eventLog.removeAll()
@@ -632,7 +638,8 @@ public final class NetGuardViewModel {
             physicalRxBytes = 0
             physicalTxBytes = 0
             unclassifiedTotalBytes = 0
-            // P1: Suppress automatic legacy re-import on subsequent restarts (manual import still works)
+            try await store.deleteAllData()
+            // Suppress automatic legacy re-import on subsequent restarts (manual import still works)
             UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
             legacyMigrationStatus = nil
             statusBannerIsError = false
@@ -1238,16 +1245,58 @@ public final class NetGuardViewModel {
 
             let pingRes = try? await BoundedSubprocess.run(
                 "/sbin/ping",
-                arguments: ["-c", "2", "-i", "0.2", "-W", "1000", "-b", wifiDev, "1.1.1.1"],
-                timeoutSeconds: 4.0
+                arguments: ["-c", "3", "-i", "0.2", "-W", "1000", "-b", wifiDev, "1.1.1.1"],
+                timeoutSeconds: 4.5
             )
-            let fallbackReachable = (pingRes?.exitCode == 0)
-            guard fallbackReachable else {
+            let pingOut = pingRes?.stdout ?? ""
+            var fbAvgMs: Double?
+            var fbLossPct: Double?
+            for line in pingOut.components(separatedBy: .newlines) {
+                if line.contains("packet loss") {
+                    if let range = line.range(of: #"(\d+(?:\.\d+)?)% packet loss"#, options: .regularExpression) {
+                        let matched = String(line[range]).replacingOccurrences(of: "% packet loss", with: "")
+                        fbLossPct = Double(matched)
+                    }
+                } else if line.contains("round-trip") || line.contains("rtt") {
+                    let parts = line.components(separatedBy: "=")
+                    if parts.count >= 2 {
+                        let metrics = parts[1]
+                            .trimmingCharacters(in: .whitespaces)
+                            .components(separatedBy: " ").first?
+                            .components(separatedBy: "/") ?? []
+                        if metrics.count >= 2 {
+                            fbAvgMs = Double(metrics[1])
+                        }
+                    }
+                }
+            }
+            let fallbackSample = LinkProbeSample(
+                interfaceName: wifiDev,
+                reachable: (pingRes?.exitCode == 0) && fbAvgMs != nil,
+                latencyMs: fbAvgMs,
+                packetLossRatio: (fbLossPct ?? 100.0) / 100.0,
+                probeBytesUsed: 192,
+                sampledAt: now
+            )
+            let fallbackQuality = qualityEvaluator.score(fallbackSample)
+            let fallbackHealthy = fallbackSample.reachable
+                && fallbackQuality.reachability == .reachable
+                && fallbackQuality.score >= 50
+                && (fbLossPct ?? 100.0) <= 25.0
+                && (fbAvgMs ?? 9999.0) <= 250.0
+            guard fallbackHealthy else {
+                let reasonStr = String(
+                    format: "Skipped failover: fallback Wi-Fi (%@) quality insufficient (score=%d, latency=%@, loss=%.0f%%)",
+                    wifiDev,
+                    fallbackQuality.score,
+                    fbAvgMs.map { String(format: "%.1fms", $0) } ?? "n/a",
+                    fbLossPct ?? 100.0
+                )
                 let evt = EventRecord(
                     id: UUID().uuidString,
                     timestamp: now,
                     category: .network,
-                    reason: "Skipped failover: fallback Wi-Fi (\(wifiDev)) failed live reachability probe",
+                    reason: reasonStr,
                     outcome: .deferred
                 )
                 appendEvent(evt)
@@ -1302,12 +1351,15 @@ public final class NetGuardViewModel {
     }
 
     private func persistTodayToSQLite() async {
-        guard hasLoadedTodayFromSQLite, let store else { return }
+        guard hasLoadedTodayFromSQLite, !isDeletingAllData, let store else { return }
+        let gen = storageGeneration
+        let snapshotLedgers = scopeLedgers
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let todayKey = formatter.string(from: Date())
         do {
-            for (scopeKey, totals) in scopeLedgers where (totals.rx > 0 || totals.tx > 0) {
+            for (scopeKey, totals) in snapshotLedgers where (totals.rx > 0 || totals.tx > 0) {
+                guard !isDeletingAllData && gen == storageGeneration else { return }
                 let row = DailyTrafficRow(
                     dateKey: todayKey,
                     scope: scopeKey,
@@ -1317,19 +1369,23 @@ public final class NetGuardViewModel {
                 try await store.upsertDailyMonotonic(row)
             }
         } catch {
+            guard gen == storageGeneration else { return }
             statusBannerIsError = true
             statusBannerMessage = t(
                 "寫入 SQLite 今日流量失敗：\(error.localizedDescription)",
                 "Failed to persist today's SQLite traffic: \(error.localizedDescription)"
             )
         }
+        guard !isDeletingAllData && gen == storageGeneration else { return }
         await reloadSQLiteHistory()
     }
 
     private func persistRolledOverLedgers(dateKey: String, ledgers: [String: (rx: UInt64, tx: UInt64)]) async {
-        guard let store else { return }
+        guard !isDeletingAllData, let store else { return }
+        let gen = storageGeneration
         do {
             for (scopeKey, totals) in ledgers where (totals.rx > 0 || totals.tx > 0) {
+                guard !isDeletingAllData && gen == storageGeneration else { return }
                 let row = DailyTrafficRow(
                     dateKey: dateKey,
                     scope: scopeKey,
@@ -1339,12 +1395,14 @@ public final class NetGuardViewModel {
                 try await store.upsertDailyMonotonic(row)
             }
         } catch {
+            guard gen == storageGeneration else { return }
             statusBannerIsError = true
             statusBannerMessage = t(
                 "寫入跨日流量結算失敗：\(error.localizedDescription)",
                 "Failed to persist rolled-over daily traffic: \(error.localizedDescription)"
             )
         }
+        guard !isDeletingAllData && gen == storageGeneration else { return }
         await reloadSQLiteHistory()
     }
 
