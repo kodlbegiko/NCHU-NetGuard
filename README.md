@@ -76,10 +76,10 @@ make
 
 編譯完成後，可依需求建置或安裝：
 ```bash
-make build       # 編譯舊版狀態列 App -> build/NCHUTraffic.app
-make build-app   # 編譯 R4.5 原生 SwiftUI App -> build/NCHU-NetGuard.app
-make install-app # 安裝原生 SwiftUI App 至 ~/Applications/NCHU-NetGuard.app
-make test        # 執行靜態安全、CLI 契約與全部 SwiftPM 單元測試
+make build        # 預設編譯 R5.0 模組化原生 SwiftUI App -> build/NCHU-NetGuard.app
+make install      # 安裝原生 SwiftUI App 至 ~/Applications/NCHU-NetGuard.app
+make build-legacy # 編譯已棄用的舊版單檔 App -> build/NCHUTraffic.app（僅供封存參考）
+make test         # 執行靜態安全、CLI 契約與全部 SwiftPM 單元測試
 ```
 
 ---

@@ -3,7 +3,7 @@
 ## Assets
 - Host macOS network configuration (service order, additional static routes, Wi-Fi power state).
 - Running user applications and unsaved work (developer tools, browsers, sync clients).
-- Local traffic state and history (`~/.nchu_traffic_state.json`, `~/.nchu_traffic_history.json`, `~/.nchu_network_snapshot.json`).
+- Local traffic state and history (`~/Library/Application Support/NCHUNetGuard/netguard.sqlite`, `~/.nchu_network_snapshot.json`; legacy archival paths: `~/.nchu_traffic_state.json`, `~/.nchu_network_snapshot_legacy.json`).
 - Accuracy of campus quota and blocklist status.
 
 ## Threats & Mitigations

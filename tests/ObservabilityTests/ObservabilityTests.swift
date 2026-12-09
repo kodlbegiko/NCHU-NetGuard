@@ -126,6 +126,14 @@ final class ObservabilityTests: XCTestCase {
         XCTAssertTrue(cssRes.isBlocked)
         XCTAssertEqual(cssRes.reason, "惡意掃描")
 
+        // A3: IP-first single-line HTML where another IP's red text precedes targetIP must NOT falsely flag targetIP
+        let ipFirstPrecedingRed = #"<html><body>140.120.1.1 <font color=red>他人鎖卡原因</font> | 140.120.1.99</body></html>"#
+        let secondIPNotBlocked = NCHUHTMLParser.parseBlocklist(html: ipFirstPrecedingRed, targetIP: "140.120.1.99", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertFalse(secondIPNotBlocked.isBlocked)
+        let firstIPBlocked = NCHUHTMLParser.parseBlocklist(html: ipFirstPrecedingRed, targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertTrue(firstIPBlocked.isBlocked)
+        XCTAssertEqual(firstIPBlocked.reason, "他人鎖卡原因")
+
         let emptyResp = NCHUHTMLParser.parseBlocklist(html: "   ", targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertEqual(emptyResp.freshness, .unknown)
     }

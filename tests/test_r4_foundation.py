@@ -158,6 +158,11 @@ class TestCLITLSAndContract(unittest.TestCase):
         self.assertIn("public var automationAuthorized: Bool = false", vm_src)
         self.assertIn("tracker.resetAll()", vm_src)
         self.assertNotIn("latencyMs: 15.0", vm_src)
+        # A1/A2/A4: Real power/idle signals, lidGuardEnabled consumer, and no inverted workflow isEmpty guard
+        self.assertIn("AppleClamshellState", vm_src)
+        self.assertIn("secondsSinceLastEventType", vm_src)
+        self.assertIn("if lidGuardEnabled && rec == .recommendPauseBackgroundTraffic", vm_src)
+        self.assertNotIn("activeProtectedWorkflowNames.isEmpty ||", vm_src)
 
 
 if __name__ == "__main__":

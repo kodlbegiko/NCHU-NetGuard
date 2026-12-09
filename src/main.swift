@@ -1669,7 +1669,7 @@ class RealtimeTrafficApp: NSObject, NSApplicationDelegate {
             self?.syncWithTop100Server()
             self?.measurePingLatency()
             self?.inspectTopAppConsumers()
-            self?.evaluateDualNetworkSpeedAndSwitch(forceSpeedBurst: true, manualTrigger: false)
+            self?.evaluateDualNetworkSpeedAndSwitch(forceSpeedBurst: false, manualTrigger: false)
         }
     }
 

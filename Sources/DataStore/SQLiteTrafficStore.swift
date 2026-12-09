@@ -74,13 +74,17 @@ public actor SQLiteTrafficStore {
                     redacted INTEGER NOT NULL,
                     metadata_json TEXT NOT NULL DEFAULT '{}'
                 );
+                CREATE INDEX IF NOT EXISTS idx_event_audit_timestamp ON event_audit(timestamp DESC);
                 PRAGMA user_version = 2;
             """)
         } else if version < 2 {
             try exec(db: db, sql: """
                 ALTER TABLE event_audit ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';
+                CREATE INDEX IF NOT EXISTS idx_event_audit_timestamp ON event_audit(timestamp DESC);
                 PRAGMA user_version = 2;
             """)
+        } else {
+            try exec(db: db, sql: "CREATE INDEX IF NOT EXISTS idx_event_audit_timestamp ON event_audit(timestamp DESC);")
         }
     }
 

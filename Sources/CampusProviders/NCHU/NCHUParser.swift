@@ -169,14 +169,17 @@ public enum NCHUHTMLParser {
                             return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
                         }
                     }
-                    // Also check preceding segment (between previous IPv4 and targetIP) for reason-before-IP layouts
-                    let prevIPEnd = (idx > 0) ? (ipMatches[idx - 1].range.location + ipMatches[idx - 1].range.length) : 0
-                    let backwardLen = min(startLoc - prevIPEnd, 512)
-                    if backwardLen > 0 {
-                        let backwardStart = startLoc - backwardLen
-                        let backwardSeg = nsHTML.substring(with: NSRange(location: backwardStart, length: backwardLen))
-                        if let reason = extractRedText(in: backwardSeg) {
-                            return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+                    // A3: Only check preceding segment when targetIP is the FIRST IPv4 on the page (idx == 0).
+                    // When idx > 0, red text between ip[idx-1] and ip[idx] belongs to ip[idx-1] in IP-first layouts,
+                    // so checking backward would falsely attribute another host's block reason to targetIP.
+                    if idx == 0 {
+                        let backwardLen = min(startLoc, 512)
+                        if backwardLen > 0 {
+                            let backwardStart = startLoc - backwardLen
+                            let backwardSeg = nsHTML.substring(with: NSRange(location: backwardStart, length: backwardLen))
+                            if let reason = extractRedText(in: backwardSeg) {
+                                return NCHUBlockStatus(isBlocked: true, reason: reason, observedAt: observedAt, freshness: .fresh)
+                            }
                         }
                     }
                 }

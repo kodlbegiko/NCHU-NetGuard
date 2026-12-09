@@ -1,5 +1,6 @@
 import AppKit
 import AppMonitor
+import CoreGraphics
 import DataStore
 import Diagnostics
 import Foundation
@@ -102,11 +103,13 @@ public final class NetGuardViewModel {
     private let networkAdapter = MacOSNetworkAdapter()
     private let snapshotStore: FileRecoverySnapshotStore
     private let recoveryCoordinator: TransactionalRecoveryCoordinator
-    private let networkOrchestrator: NetworkOrchestrator
     private var store: SQLiteTrafficStore?
     private var timerTask: Task<Void, Never>?
     private var throughputHistory: [ThroughputSample] = []
     private var lastAutoFailoverAttemptAt: Date?
+    private var isSystemAsleep: Bool = false
+    private var isDisplayAsleep: Bool = false
+    private var lastPowerAdvisoryAt: Date?
 
     public var language: AppLanguage = AppLanguage(rawValue: UserDefaults.standard.string(forKey: "netguard_language") ?? "") ?? .zhHant {
         didSet {
@@ -237,7 +240,24 @@ public final class NetGuardViewModel {
         let coordinator = TransactionalRecoveryCoordinator(adapter: networkAdapter, snapshotStore: snapStore)
         self.snapshotStore = snapStore
         self.recoveryCoordinator = coordinator
-        self.networkOrchestrator = NetworkOrchestrator(recoveryCoordinator: coordinator)
+
+        // Observe real macOS sleep/wake and screen sleep/wake notifications for PowerStateCoordinator (A1)
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.isSystemAsleep = true }
+        }
+        wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.isSystemAsleep = false
+                self?.isDisplayAsleep = false
+            }
+        }
+        wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.isDisplayAsleep = true }
+        }
+        wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.isDisplayAsleep = false }
+        }
 
         // Restore persisted protected workflow opt-ins (P2)
         if let savedIDs = UserDefaults.standard.stringArray(forKey: "netguard_optin_workflow_ids") {
@@ -434,10 +454,10 @@ public final class NetGuardViewModel {
 
         hasPendingRecoverySnapshot = hasPendingSnapshot
 
-        // R5.0: Evaluate PolicyEngine deterministically on every refresh tick
+        // R5.0: Evaluate PolicyEngine deterministically on every refresh tick (A4: require matched running workflow, never isEmpty)
         let policyRules = buildActivePolicyRules()
         let activeOptInWorkflows = protectedWorkflows.filter { wf in
-            wf.isActive(at: now) && (activeProtectedWorkflowNames.isEmpty || activeProtectedWorkflowNames.contains(wf.name))
+            wf.isActive(at: now) && activeProtectedWorkflowNames.contains(wf.name)
         }
         latestPolicyDecision = PolicyEvaluator.evaluate(
             rules: policyRules,
@@ -699,6 +719,16 @@ public final class NetGuardViewModel {
                 if cur.tx < row.txBytes { cur.tx = row.txBytes }
                 scopeLedgers[row.scope] = cur
             }
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "讀取今日 SQLite 紀錄失敗：\(error.localizedDescription)",
+                "Failed to load today's SQLite records: \(error.localizedDescription)"
+            )
+        }
+
+        // A6: Isolate audit log loading so a single corrupt audit row never blocks today's traffic ledger restoration
+        do {
             let recentEvents = try await store.fetchRecentAuditEvents(limit: 50)
             if !recentEvents.isEmpty {
                 let existingIDs = Set(eventLog.map(\.id))
@@ -709,14 +739,14 @@ public final class NetGuardViewModel {
                     eventLog.removeLast(eventLog.count - maxEventLogSize)
                 }
             }
-            await refreshAsync()
         } catch {
             statusBannerIsError = true
             statusBannerMessage = t(
-                "讀取今日 SQLite 紀錄失敗：\(error.localizedDescription)",
-                "Failed to load today's SQLite records: \(error.localizedDescription)"
+                "讀取稽核事件紀錄失敗：\(error.localizedDescription)",
+                "Failed to load audit events: \(error.localizedDescription)"
             )
         }
+        await refreshAsync()
     }
 
     private func appendEvent(_ event: EventRecord) {
@@ -725,11 +755,14 @@ public final class NetGuardViewModel {
             eventLog.removeLast(eventLog.count - maxEventLogSize)
         }
         if let store {
+            let gen = storageGeneration
             Task {
+                guard await MainActor.run(body: { !self.isDeletingAllData && self.storageGeneration == gen }) else { return }
                 do {
                     try await store.appendAuditEvent(event)
                 } catch {
                     await MainActor.run {
+                        guard self.storageGeneration == gen else { return }
                         self.statusBannerIsError = true
                         self.statusBannerMessage = self.t(
                             "寫入稽核事件失敗：\(error.localizedDescription)",
@@ -1073,7 +1106,13 @@ public final class NetGuardViewModel {
         do {
             let result = try await recoveryCoordinator.recoverFromPendingSnapshot()
             isInSafeMode = await recoveryCoordinator.isInSafeMode
-            hasPendingRecoverySnapshot = isInSafeMode
+            // A7: Check real snapshot file presence on disk rather than assuming it equals isInSafeMode
+            let snapExists = await Task.detached(priority: .utility) {
+                let snapPath = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent(".nchu_network_snapshot.json").path
+                return FileManager.default.fileExists(atPath: snapPath)
+            }.value
+            hasPendingRecoverySnapshot = snapExists
             appendEvent(result.event)
             statusBannerIsError = (result.outcome == .failed)
             statusBannerMessage = result.outcome == .rolledBack
@@ -1113,40 +1152,80 @@ public final class NetGuardViewModel {
         refreshNow()
     }
 
-    /// Evaluates active opt-in `ProtectedWorkflow` processes via `WorkflowDetector` and power state via `PowerStateCoordinator`.
+    /// Evaluates active opt-in `ProtectedWorkflow` processes via `WorkflowDetector` and REAL macOS power/idle/audio signals via `PowerStateCoordinator` (A1/A2/A8).
     public func evaluatePowerAndWorkflows() async {
         let now = Date()
         let workflows = protectedWorkflows
-        let psOut = (try? await BoundedSubprocess.run("/bin/ps", arguments: ["-axo", "pid=,comm="], timeoutSeconds: 4.0).stdout) ?? ""
+        // A8: Use full command-line args (`pid=,args=`) so node/python-hosted tools like codex match accurately
+        let psOut = (try? await BoundedSubprocess.run("/bin/ps", arguments: ["-axo", "pid=,args="], timeoutSeconds: 4.0).stdout) ?? ""
         var processes: [ProcessDescriptor] = []
         for line in psOut.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
             let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
             if parts.count == 2, let pid = Int32(parts[0]) {
-                let comm = String(parts[1])
-                let name = URL(fileURLWithPath: comm).lastPathComponent
-                processes.append(ProcessDescriptor(pid: pid, name: name, commandLine: comm))
+                let cmdLine = String(parts[1])
+                let firstToken = cmdLine.split(separator: " ").first.map(String.init) ?? cmdLine
+                let name = URL(fileURLWithPath: firstToken).lastPathComponent
+                processes.append(ProcessDescriptor(pid: pid, name: name, commandLine: cmdLine))
             }
         }
 
         let match = WorkflowDetector.match(processes: processes, workflows: workflows, at: now)
         activeProtectedWorkflowNames = match.activeWorkflows.map(\.name)
 
+        // A1: Read real macOS clamshell, HID idle, and audio assertion signals off MainActor
+        let ioregOut = (try? await BoundedSubprocess.run("/usr/sbin/ioreg", arguments: ["-r", "-k", "AppleClamshellState", "-d", "4"], timeoutSeconds: 3.0).stdout) ?? ""
+        let clamshellClosed = ioregOut.contains("\"AppleClamshellState\" = Yes")
+
+        let pmsetOut = (try? await BoundedSubprocess.run("/usr/bin/pmset", arguments: ["-g", "assertions"], timeoutSeconds: 3.0).stdout) ?? ""
+        let lowerPmset = pmsetOut.lowercased()
+        let audioActive = lowerPmset.contains("coreaudiod") || lowerPmset.contains("audio") && lowerPmset.contains("preventuseridle")
+
+        let idleSeconds: Double = {
+            if let anyEvent = CGEventType(rawValue: ~0) {
+                let raw = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+                return raw.isFinite && raw >= 0 ? raw : 0
+            }
+            return 0
+        }()
+
         let hasExternalDisplay = NSScreen.screens.count > 1
         let env = PowerEnvironment(
-            isClamshellClosed: false,
+            isClamshellClosed: clamshellClosed,
             hasExternalDisplay: hasExternalDisplay,
-            isDisplayAsleep: false,
-            isSystemAsleep: false,
-            idleSeconds: 0,
-            isAudioActive: false
+            isDisplayAsleep: isDisplayAsleep,
+            isSystemAsleep: isSystemAsleep,
+            idleSeconds: idleSeconds,
+            isAudioActive: audioActive
         )
+        let previousRec = latestPowerRecommendation
         let rec = PowerStateCoordinator.evaluate(
             environment: env,
             hasProtectedWorkflowActive: !match.activeWorkflows.isEmpty
         )
         latestPowerRecommendation = rec
+
+        // A2: Real consumer for lidGuardEnabled — emits advisory audit event & banner on idle/sleep transition (never kills processes)
+        if lidGuardEnabled && rec == .recommendPauseBackgroundTraffic {
+            let cooldownElapsed = lastPowerAdvisoryAt.map { now.timeIntervalSince($0) >= 600.0 } ?? true
+            if previousRec != .recommendPauseBackgroundTraffic || cooldownElapsed {
+                lastPowerAdvisoryAt = now
+                let evt = EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: now,
+                    category: .policy,
+                    reason: String(format: "Lid/Idle Guard advisory: recommend pausing background traffic (idle=%.0fs, clamshell=%@, audio=%@)", idleSeconds, clamshellClosed ? "closed" : "open", audioActive ? "active" : "idle"),
+                    outcome: .observed
+                )
+                appendEvent(evt)
+                statusBannerIsError = false
+                statusBannerMessage = t(
+                    "離座/闔蓋守護建議：偵測到系統長時間閒置且無音訊活動，建議暫停大型背景下載。",
+                    "Lid/Idle Guard advisory: system appears unattended with no active audio; consider pausing background downloads."
+                )
+            }
+        }
     }
 
     /// Executes an on-demand Dry-Run preview through `TransactionalRecoveryCoordinator` (never mutates OS state).
