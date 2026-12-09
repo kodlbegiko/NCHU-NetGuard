@@ -114,6 +114,16 @@ public final class NetGuardViewModel {
         }
     }
 
+    public var retentionDays: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "netguard_retention_days")
+        return saved > 0 ? saved : 90
+    }() {
+        didSet {
+            UserDefaults.standard.set(retentionDays, forKey: "netguard_retention_days")
+        }
+    }
+    public var legacyMigrationStatus: String?
+
     public func t(_ zh: String, _ en: String) -> String {
         language == .en ? en : zh
     }
@@ -465,6 +475,8 @@ public final class NetGuardViewModel {
     }
 
     public func loadHistoryAndRefreshProviders() async {
+        // R4.1: Migrate legacy v3.x ~/.nchu_traffic_state.json monotonically if present
+        await migrateLegacyStateIfPresent(force: false)
         // CRITICAL: Load today's persisted SQLite totals BEFORE any write so restart never overwrites with (0, 0).
         if !hasLoadedTodayFromSQLite {
             await loadTodayLedgersFromSQLite()
@@ -476,6 +488,158 @@ public final class NetGuardViewModel {
         await sampleAppTraffic()
         await refreshCampusProviders()
         await evaluatePowerAndWorkflows()
+    }
+
+    /// Migrates legacy `~/.nchu_traffic_state.json` into SQLite monotonically via `LegacyTrafficState` (R4.1).
+    public func migrateLegacyStateIfPresent(force: Bool = false) async {
+        guard let store else {
+            if force {
+                statusBannerIsError = true
+                statusBannerMessage = t("SQLite 資料庫未就緒，無法匯入舊版資料。", "SQLite store unavailable; cannot migrate legacy data.")
+            }
+            return
+        }
+        let legacyData: Data? = await Task.detached(priority: .utility) {
+            let legacyURL = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".nchu_traffic_state.json")
+            guard FileManager.default.fileExists(atPath: legacyURL.path) else { return nil }
+            return try? Data(contentsOf: legacyURL)
+        }.value
+
+        guard let legacyData else {
+            if force {
+                legacyMigrationStatus = t("未找到 ~/.nchu_traffic_state.json", "No ~/.nchu_traffic_state.json found")
+                statusBannerIsError = false
+                statusBannerMessage = t("本機未發現舊版 v3.x 狀態檔（~/.nchu_traffic_state.json）。", "No legacy v3.x state file found at ~/.nchu_traffic_state.json.")
+            }
+            return
+        }
+
+        do {
+            let legacy = try JSONDecoder().decode(LegacyTrafficState.self, from: legacyData)
+            let alreadyMigratedDate = UserDefaults.standard.string(forKey: "netguard_legacy_migrated_date")
+            if !force && alreadyMigratedDate == legacy.date {
+                return
+            }
+
+            let snapshots = legacy.toSnapshots(capturedAt: Date(), monotonicSeconds: ProcessInfo.processInfo.systemUptime)
+            let scopeMapping: [(scope: String, snap: TrafficSnapshot)] = [
+                (QuotaScope.dormWired.rawValue, snapshots[0]),
+                (QuotaScope.campusWifi.rawValue, snapshots[1]),
+                (QuotaScope.externalUnmetered.rawValue, snapshots[2])
+            ]
+
+            var importedScopes = 0
+            for item in scopeMapping where (item.snap.rxBytes > 0 || item.snap.txBytes > 0) {
+                let row = DailyTrafficRow(
+                    dateKey: legacy.date,
+                    scope: item.scope,
+                    rxBytes: item.snap.rxBytes,
+                    txBytes: item.snap.txBytes
+                )
+                try await store.upsertDailyMonotonic(row)
+                importedScopes += 1
+            }
+
+            UserDefaults.standard.set(legacy.date, forKey: "netguard_legacy_migrated_date")
+            let summary = t(
+                "已從舊版狀態檔遷移 \(legacy.date)（\(importedScopes) 個分類）",
+                "Migrated legacy state for \(legacy.date) (\(importedScopes) scope(s))"
+            )
+            legacyMigrationStatus = summary
+            appendEvent(
+                EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: Date(),
+                    category: .traffic,
+                    reason: "Migrated legacy ~/.nchu_traffic_state.json (\(legacy.date), \(importedScopes) scopes)",
+                    outcome: .succeeded
+                )
+            )
+            if force {
+                statusBannerIsError = false
+                statusBannerMessage = summary
+                await reloadSQLiteHistory()
+            }
+        } catch {
+            if force {
+                statusBannerIsError = true
+                statusBannerMessage = t(
+                    "舊版狀態檔解析失敗：\(error.localizedDescription)",
+                    "Failed to migrate legacy state file: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    /// Prunes SQLite rows older than `retentionDays` and trims audit log to bounded retention (R4.5).
+    public func applyRetentionPolicyNow() async {
+        guard let store else {
+            statusBannerIsError = true
+            statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
+            return
+        }
+        guard let cutoffDate = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) else { return }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let cutoffKey = formatter.string(from: cutoffDate)
+        do {
+            try await store.pruneOlderThan(cutoffDateKey: cutoffKey)
+            try await store.pruneAuditEvents(keepLatest: SQLiteTrafficStore.defaultMaxAuditEvents)
+            appendEvent(
+                EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: Date(),
+                    category: .traffic,
+                    reason: "Pruned SQLite traffic records older than \(cutoffKey) (\(retentionDays)d retention)",
+                    outcome: .succeeded
+                )
+            )
+            await reloadSQLiteHistory()
+            statusBannerIsError = false
+            statusBannerMessage = t(
+                "已完成資料保留清理（移除 \(cutoffKey) 以前的舊紀錄）。",
+                "Retention cleanup complete (pruned records before \(cutoffKey))."
+            )
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "清理逾期資料失敗：\(error.localizedDescription)",
+                "Failed to prune expired data: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// Deletes all local traffic history and audit logs from SQLite and resets in-memory ledgers (R4.5).
+    public func deleteAllLocalDataNow() async {
+        guard let store else {
+            statusBannerIsError = true
+            statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
+            return
+        }
+        do {
+            try await store.deleteAllData()
+            dailyHistoryRows.removeAll()
+            eventLog.removeAll()
+            scopeLedgers.removeAll()
+            lastObservedTrackerTotals.removeAll()
+            activeScopeRxBytes = 0
+            activeScopeTxBytes = 0
+            physicalRxBytes = 0
+            physicalTxBytes = 0
+            unclassifiedTotalBytes = 0
+            UserDefaults.standard.removeObject(forKey: "netguard_legacy_migrated_date")
+            legacyMigrationStatus = nil
+            statusBannerIsError = false
+            statusBannerMessage = t("已清除所有本機 SQLite 流量與稽核紀錄。", "Deleted all local SQLite traffic history and audit logs.")
+            refreshNow()
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "清除本機資料失敗：\(error.localizedDescription)",
+                "Failed to delete local data: \(error.localizedDescription)"
+            )
+        }
     }
 
     /// Queries both NCHU Top 1000 (wired into `providerObservation` for P0-2 & R1) and IP Blocklist (P0-3 & R2).

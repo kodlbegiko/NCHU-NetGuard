@@ -132,6 +132,14 @@ final class NetGuardCoreTests: XCTestCase {
         let clampedOverflow = overflow.toSnapshots(capturedAt: Date(timeIntervalSince1970: 0), monotonicSeconds: 0)
         XCTAssertEqual(clampedOverflow[0].rxBytes, UInt64.max)
         XCTAssertEqual(clampedOverflow[0].txBytes, 0)
+
+        // Partial legacy v3.x JSON missing wifi/ext fields must decode with 0 defaults
+        let partialJSON = #"{"date":"2026-12-09","dorm_in":123456.0}"#.data(using: .utf8)!
+        let partial = try JSONDecoder().decode(LegacyTrafficState.self, from: partialJSON)
+        XCTAssertEqual(partial.date, "2026-12-09")
+        XCTAssertEqual(partial.dormIn, 123456.0)
+        XCTAssertEqual(partial.wifiIn, 0)
+        XCTAssertEqual(partial.extIn, 0)
     }
 
     func testProtectedWorkflowDefaultsOffUntilOptIn() {

@@ -107,6 +107,7 @@ struct MainDashboardView: View {
     @Bindable var viewModel: NetGuardViewModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSection: DashboardSection = .overview
+    @State private var showDeleteAllConfirm: Bool = false
 
     private let downloadBlue = Color(red: 0.14, green: 0.62, blue: 1.0)
     private let uploadMagenta = Color(red: 0.88, green: 0.28, blue: 0.96)
@@ -644,6 +645,86 @@ struct MainDashboardView: View {
                         }
                         .frame(height: 220)
                         .accessibilityLabel("每日流量趨勢柱狀圖")
+                    }
+                }
+            }
+
+            // R4.1 Legacy Migration & R4.5 Data Retention / Deletion Controls
+            GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        IconBubble(systemName: "externaldrive.badge.timemachine", tint: totalIndigo)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(viewModel.t("資料保留、舊版遷移與隱私清除", "Data Retention, Legacy Migration & Deletion"))
+                                .font(.subheadline.weight(.semibold))
+                            Text(viewModel.t("所有流量與稽核紀錄皆僅存於本機 SQLite，可隨時依天數清理或完整刪除。", "All traffic and audit logs stay local in SQLite; prune by retention window or wipe anytime."))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+
+                    Divider().overlay(Color.white.opacity(0.08))
+
+                    HStack(spacing: 12) {
+                        Text(viewModel.t("保留天數：", "Retention Window:"))
+                            .font(.caption.weight(.medium))
+                        Picker("", selection: $viewModel.retentionDays) {
+                            Text("30 \(viewModel.t("天", "days"))").tag(30)
+                            Text("90 \(viewModel.t("天", "days"))").tag(90)
+                            Text("180 \(viewModel.t("天", "days"))").tag(180)
+                            Text("365 \(viewModel.t("天", "days"))").tag(365)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 280)
+
+                        Button {
+                            Task { await viewModel.applyRetentionPolicyNow() }
+                        } label: {
+                            Label(viewModel.t("立即清理逾期資料", "Prune Now"), systemImage: "scissors")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        Spacer()
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await viewModel.migrateLegacyStateIfPresent(force: true) }
+                        } label: {
+                            Label(viewModel.t("匯入舊版 v3.x 流量狀態", "Import Legacy v3.x State"), systemImage: "square.and.arrow.down")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+
+                        if let status = viewModel.legacyMigrationStatus {
+                            Text(status)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            showDeleteAllConfirm = true
+                        } label: {
+                            Label(viewModel.t("清除所有本機資料", "Delete All Local Data"), systemImage: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(dangerRed)
+                        .confirmationDialog(
+                            viewModel.t("確定要刪除所有本機流量與稽核紀錄嗎？", "Delete all local traffic history and audit logs?"),
+                            isPresented: $showDeleteAllConfirm,
+                            titleVisibility: .visible
+                        ) {
+                            Button(viewModel.t("確認清除", "Delete All"), role: .destructive) {
+                                Task { await viewModel.deleteAllLocalDataNow() }
+                            }
+                            Button(viewModel.t("取消", "Cancel"), role: .cancel) {}
+                        } message: {
+                            Text(viewModel.t("此操作會清空 SQLite 內的歷史流量與稽核事件，且無法復原。", "This permanently clears local SQLite traffic rows and audit events."))
+                        }
                     }
                 }
             }

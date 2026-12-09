@@ -46,6 +46,19 @@ public struct LegacyTrafficState: Codable, Sendable, Equatable {
         self.currentIP = currentIP
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.date = try c.decode(String.self, forKey: .date)
+        self.dormIn = try c.decodeIfPresent(Double.self, forKey: .dormIn) ?? 0
+        self.dormOut = try c.decodeIfPresent(Double.self, forKey: .dormOut) ?? 0
+        self.wifiIn = try c.decodeIfPresent(Double.self, forKey: .wifiIn) ?? 0
+        self.wifiOut = try c.decodeIfPresent(Double.self, forKey: .wifiOut) ?? 0
+        self.extIn = try c.decodeIfPresent(Double.self, forKey: .extIn) ?? 0
+        self.extOut = try c.decodeIfPresent(Double.self, forKey: .extOut) ?? 0
+        self.activeInterface = try c.decodeIfPresent(String.self, forKey: .activeInterface)
+        self.currentIP = try c.decodeIfPresent(String.self, forKey: .currentIP)
+    }
+
     /// Converts legacy floating-point byte counters into integer-byte `TrafficSnapshot`s (NG-012).
     public func toSnapshots(capturedAt: Date, monotonicSeconds: Double) -> [TrafficSnapshot] {
         func clampUInt64(_ value: Double) -> UInt64 {
