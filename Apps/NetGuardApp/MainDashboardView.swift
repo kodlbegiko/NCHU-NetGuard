@@ -245,12 +245,27 @@ struct MainDashboardView: View {
                         HStack(spacing: 8) {
                             Text(viewModel.selectedProfileChoice.title(for: viewModel.language))
                                 .font(.title3.weight(.bold))
-                            StatusPill(
-                                text: viewModel.t("僅觀察模式 (Observe-Only)", "Observe-Only Mode"),
-                                tint: downloadBlue
-                            )
-                            if viewModel.hasPendingRecoverySnapshot {
-                                StatusPill(text: viewModel.t("Safe Mode 建議", "Safe Mode Advised"), tint: dangerRed)
+                            let modePillText: String = {
+                                if viewModel.isInSafeMode {
+                                    return viewModel.t("Safe Mode（已鎖定修改）", "Safe Mode (Mutations Blocked)")
+                                }
+                                if viewModel.autoFailoverEnabled && viewModel.automationAuthorized && !viewModel.dryRunOnly {
+                                    return viewModel.t("自動化已授權（Live）", "Automation Live (Authorized)")
+                                }
+                                if viewModel.autoFailoverEnabled || viewModel.lidGuardEnabled {
+                                    return viewModel.t("策略預演（Dry-Run）", "Dry-Run Preview")
+                                }
+                                return viewModel.t("僅觀察模式 (Observe-Only)", "Observe-Only Mode")
+                            }()
+                            let modePillTint: Color = {
+                                if viewModel.isInSafeMode { return dangerRed }
+                                if viewModel.autoFailoverEnabled && viewModel.automationAuthorized && !viewModel.dryRunOnly { return safeEmerald }
+                                if viewModel.autoFailoverEnabled || viewModel.lidGuardEnabled { return warnAmber }
+                                return downloadBlue
+                            }()
+                            StatusPill(text: modePillText, tint: modePillTint)
+                            if viewModel.hasPendingRecoverySnapshot && !viewModel.isInSafeMode {
+                                StatusPill(text: viewModel.t("待復原快照", "Pending Snapshot"), tint: dangerRed)
                             }
                         }
                         Text(viewModel.t("64-bit 實體網卡去重統計（自動排除 VPN / 虛擬介面）", "64-bit physical NIC accounting (VPN & virtual tunnels deduplicated)"))
@@ -769,51 +784,116 @@ struct MainDashboardView: View {
             }
 
             GlassCard {
-                HStack(spacing: 12) {
-                    IconBubble(systemName: "shield.checkered", tint: downloadBlue)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(viewModel.t("僅觀察模式（Observe-Only）", "Observe-Only Mode"))
-                                .font(.subheadline.weight(.semibold))
-                            StatusPill(text: viewModel.t("目前強制啟用", "Enforced"), tint: downloadBlue)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        IconBubble(systemName: "shield.checkered", tint: viewModel.dryRunOnly ? downloadBlue : safeEmerald)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(viewModel.t("執行模式與系統授權（R5.0 交易式引擎）", "Execution Mode & Consent (R5.0 Transactional Engine)"))
+                                    .font(.subheadline.weight(.semibold))
+                                let execPillText = viewModel.isInSafeMode
+                                    ? "SAFE MODE"
+                                    : (viewModel.dryRunOnly || !viewModel.automationAuthorized ? "DRY-RUN" : "LIVE")
+                                let execPillTint = viewModel.isInSafeMode
+                                    ? dangerRed
+                                    : (viewModel.dryRunOnly || !viewModel.automationAuthorized ? warnAmber : safeEmerald)
+                                StatusPill(text: execPillText, tint: execPillTint)
+                            }
+                            Text(viewModel.t("須同時關閉 Dry-Run 並開啟系統授權，才會透過 networksetup 寫入變更；寫入前必先建立可回滾快照。", "Live OS mutations require BOTH Dry-Run OFF and explicit authorization; every mutation captures a rollback snapshot first."))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        Text(viewModel.t("目前版本僅進行量測、預測與診斷，尚未啟用自動路由修改或進程控制。", "This build performs observation, forecasting, and diagnostics only; automatic mutations are not wired yet."))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            Task { await viewModel.runAutomationDryRunPreview() }
+                        } label: {
+                            Label(viewModel.t("立即預演", "Dry-Run Preview"), systemImage: "play.circle")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isRunningAutomationStep)
                     }
-                    Spacer()
+
+                    Divider().overlay(Color.white.opacity(0.08))
+
+                    automationToggleRow(
+                        icon: "doc.text.magnifyingglass",
+                        tint: downloadBlue,
+                        title: viewModel.t("僅預演模式（Dry-Run Only，預設開啟）", "Dry-Run Only Mode (Default ON)"),
+                        subtitle: viewModel.t("僅評估策略並寫入稽核紀錄，不修改任何 macOS 網路設定。", "Evaluates policies and logs audit events without modifying macOS settings."),
+                        isOn: $viewModel.dryRunOnly
+                    )
+                    automationToggleRow(
+                        icon: "checkmark.seal.fill",
+                        tint: safeEmerald,
+                        title: viewModel.t("授權執行系統網路修改（networksetup）", "Authorize System Network Mutations (networksetup)"),
+                        subtitle: viewModel.t("明確授權於自動切換時調整網路服務順序；失敗將自動回滾並進入 Safe Mode。", "Explicit opt-in for service-order failover with automatic rollback and Safe Mode protection."),
+                        isOn: $viewModel.automationAuthorized
+                    )
+
+                    if let decision = viewModel.latestPolicyDecision {
+                        Divider().overlay(Color.white.opacity(0.08))
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(viewModel.t("即時策略評估：", "Latest Policy Decision:"))
+                                    .font(.caption.weight(.semibold))
+                                StatusPill(text: decision.actionKind.rawValue.uppercased(), tint: downloadBlue)
+                                StatusPill(text: viewModel.latestPowerRecommendation.rawValue, tint: totalIndigo)
+                            }
+                            Text(decision.reason)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            if !viewModel.activeProtectedWorkflowNames.isEmpty {
+                                Text("\(viewModel.t("偵測到受保護工作流（非必要切換將延後）：", "Active protected workflows (non-essential failover deferred): "))\(viewModel.activeProtectedWorkflowNames.joined(separator: ", "))")
+                                    .font(.caption2)
+                                    .foregroundStyle(safeEmerald)
+                            }
+                        }
+                    }
                 }
             }
 
             GlassCard {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
-                        Text(viewModel.t("進階防護開關（R5.0 整合中，目前停用）", "Advanced Guards (Planned for R5.0, Disabled)"))
+                        Text(viewModel.t("已接線自動化守護（Policy / Recovery / Power）", "Wired Automation Guards (Policy / Recovery / Power)"))
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        StatusPill(text: viewModel.t("已接線", "Wired"), tint: safeEmerald)
+                    }
+                    Divider().overlay(Color.white.opacity(0.08))
+                    automationToggleRow(
+                        icon: "wifi",
+                        tint: downloadBlue,
+                        title: viewModel.t("配額 ≥ 95% 自動切換 Wi-Fi", "Auto Wi-Fi Failover at ≥ 95% Quota"),
+                        subtitle: viewModel.t("透過 PolicyEvaluator 與 TransactionalRecoveryCoordinator 執行，失敗自動回滾。", "Evaluated by PolicyEvaluator and executed via TransactionalRecoveryCoordinator with rollback."),
+                        isOn: $viewModel.autoFailoverEnabled
+                    )
+                    automationToggleRow(
+                        icon: "moon.zzz.fill",
+                        tint: uploadMagenta,
+                        title: viewModel.t("闔蓋與離座閒置守護（僅建議，不終止程序）", "Lid & Idle Traffic Guard (Advisory Only)"),
+                        subtitle: viewModel.t("透過 PowerStateCoordinator 與 WorkflowDetector 區分外接螢幕桌面模式。", "Uses PowerStateCoordinator and WorkflowDetector to distinguish clamshell desktop mode."),
+                        isOn: $viewModel.lidGuardEnabled
+                    )
+                }
+            }
+
+            GlassCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text(viewModel.t("進階實驗開關（規劃中，目前停用）", "Advanced Experimental Guards (Planned, Disabled)"))
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         StatusPill(text: viewModel.t("尚未接線", "Not Wired"), tint: warnAmber)
                     }
                     Divider().overlay(Color.white.opacity(0.08))
                     automationToggleRow(
-                        icon: "wifi",
-                        tint: downloadBlue,
-                        title: viewModel.t("配額將盡時自動切換 Wi-Fi", "Auto Wi-Fi Failover on Quota Exhaustion"),
-                        subtitle: viewModel.t("執行前自動建立網路快照，失敗自動回滾。", "Captures a pre-action snapshot and rolls back automatically on failure."),
-                        isOn: $viewModel.autoFailoverEnabled
-                    )
-                    automationToggleRow(
                         icon: "arrow.triangle.branch",
                         tint: totalIndigo,
                         title: viewModel.t("雙網卡智慧分流（Split Routing）", "Dual-Interface Split Routing"),
                         subtitle: viewModel.t("僅在偵測到有效閘道時套用白名單路由。", "Applies allowlisted routes only when a valid gateway is discovered."),
                         isOn: $viewModel.splitRoutingEnabled
-                    )
-                    automationToggleRow(
-                        icon: "moon.zzz.fill",
-                        tint: uploadMagenta,
-                        title: viewModel.t("闔蓋與離座閒置守護", "Lid & Idle Traffic Guard"),
-                        subtitle: viewModel.t("區分外接螢幕桌面模式，避免誤判休眠。", "Distinguishes clamshell desktop mode from unattended sleep."),
-                        isOn: $viewModel.lidGuardEnabled
                     )
                     automationToggleRow(
                         icon: "hand.raised.fill",
@@ -847,6 +927,50 @@ struct MainDashboardView: View {
     // MARK: - 6. 診斷與復原 (Diagnostics)
     private var diagnosticsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
+            GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        IconBubble(systemName: "arrow.counterclockwise.circle.fill", tint: viewModel.isInSafeMode ? dangerRed : safeEmerald)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(viewModel.t("交易復原與 Safe Mode 控制", "Transactional Recovery & Safe Mode"))
+                                    .font(.subheadline.weight(.semibold))
+                                StatusPill(
+                                    text: viewModel.isInSafeMode ? "SAFE MODE ACTIVE" : "READY",
+                                    tint: viewModel.isInSafeMode ? dangerRed : safeEmerald
+                                )
+                            }
+                            Text(viewModel.hasPendingRecoverySnapshot
+                                 ? viewModel.t("偵測到尚未提交的網路交易快照，可點擊下方按鈕還原至修改前狀態。", "An uncommitted network snapshot exists on disk; click Recover to restore original settings.")
+                                 : viewModel.t("目前無未完成之交易快照，系統處於正常可復原狀態。", "No pending recovery snapshot on disk."))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await viewModel.recoverFromPendingSnapshotNow() }
+                        } label: {
+                            Label(viewModel.t("從快照復原網路設定", "Recover from Pending Snapshot"), systemImage: "arrow.uturn.backward.circle")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(dangerRed)
+                        .disabled(!viewModel.hasPendingRecoverySnapshot || viewModel.isRunningAutomationStep)
+
+                        Button {
+                            Task { await viewModel.exitSafeModeManuallyNow() }
+                        } label: {
+                            Label(viewModel.t("手動解除 Safe Mode", "Exit Safe Mode Manually"), systemImage: "lock.open")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!viewModel.isInSafeMode || viewModel.isRunningAutomationStep)
+                    }
+                }
+            }
+
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {

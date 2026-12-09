@@ -7,9 +7,13 @@ import NCHUCampusProvider
 import NetGuardCore
 import NetworkEngine
 import Observation
+import PlatformAdapters
+import PolicyEngine
+import PowerGuard
 import PredictionEngine
 import RecoveryEngine
 import TrafficEngine
+import WorkflowGuard
 
 public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     case zhHant = "zh-Hant"
@@ -95,9 +99,14 @@ public final class NetGuardViewModel {
     private let tracker = InterfaceCounterTracker()
     private let campusProvider = NCHUCampusProvider()
     private let speedTestSession = URLSession(configuration: .ephemeral)
+    private let networkAdapter = MacOSNetworkAdapter()
+    private let snapshotStore: FileRecoverySnapshotStore
+    private let recoveryCoordinator: TransactionalRecoveryCoordinator
+    private let networkOrchestrator: NetworkOrchestrator
     private var store: SQLiteTrafficStore?
     private var timerTask: Task<Void, Never>?
     private var throughputHistory: [ThroughputSample] = []
+    private var lastAutoFailoverAttemptAt: Date?
 
     public var language: AppLanguage = AppLanguage(rawValue: UserDefaults.standard.string(forKey: "netguard_language") ?? "") ?? .zhHant {
         didSet {
@@ -182,12 +191,20 @@ public final class NetGuardViewModel {
     private let qualityEvaluator = LinkQualityEvaluator()
 
     // Opt-in automation flags (all default OFF per R4.0/R4.3 safety invariants)
-    // R5.0 reserved: UI currently enforces Observe-Only mode
     public var dryRunOnly: Bool = true
+    public var automationAuthorized: Bool = false
     public var autoFailoverEnabled: Bool = false
     public var splitRoutingEnabled: Bool = false
     public var lidGuardEnabled: Bool = false
     public var p2pAutoTerminateEnabled: Bool = false
+
+    // Live R5.0 orchestration & recovery state
+    public var isInSafeMode: Bool = false
+    public var latestPolicyDecision: PolicyDecision?
+    public var latestPowerRecommendation: PowerGuardRecommendation = .normal
+    public var activeProtectedWorkflowNames: [String] = []
+    public var lastAutomationSummary: String?
+    public var isRunningAutomationStep: Bool = false
 
     public var protectedWorkflows: [ProtectedWorkflow] = [
         ProtectedWorkflow(
@@ -202,6 +219,29 @@ public final class NetGuardViewModel {
     public var eventLog: [EventRecord] = []
 
     public init() {
+        let snapURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".nchu_network_snapshot.json")
+        let snapStore = FileRecoverySnapshotStore(fileURL: snapURL)
+        let coordinator = TransactionalRecoveryCoordinator(adapter: networkAdapter, snapshotStore: snapStore)
+        self.snapshotStore = snapStore
+        self.recoveryCoordinator = coordinator
+        self.networkOrchestrator = NetworkOrchestrator(recoveryCoordinator: coordinator)
+
+        // Restore persisted protected workflow opt-ins (P2)
+        if let savedIDs = UserDefaults.standard.stringArray(forKey: "netguard_optin_workflow_ids") {
+            let optInSet = Set(savedIDs)
+            self.protectedWorkflows = self.protectedWorkflows.map { wf in
+                ProtectedWorkflow(
+                    id: wf.id,
+                    name: wf.name,
+                    matchKeywords: wf.matchKeywords,
+                    optIn: optInSet.contains(wf.id),
+                    expiresAt: wf.expiresAt,
+                    allowDeferNonEssential: wf.allowDeferNonEssential
+                )
+            }
+        }
+
         let dbURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/NCHUNetGuard/netguard.sqlite")
         do {
@@ -233,6 +273,8 @@ public final class NetGuardViewModel {
                     await self?.sampleAppTraffic()
                     await self?.probeNetworkQualityAndIdentity()
                     await self?.refreshCampusProviders()
+                    await self?.evaluatePowerAndWorkflows()
+                    await self?.evaluateAutomatedFailoverIfNeeded()
                 }
             }
         }
@@ -380,6 +422,19 @@ public final class NetGuardViewModel {
 
         hasPendingRecoverySnapshot = hasPendingSnapshot
 
+        // R5.0: Evaluate PolicyEngine deterministically on every refresh tick
+        let policyRules = buildActivePolicyRules()
+        let activeOptInWorkflows = protectedWorkflows.filter { wf in
+            wf.isActive(at: now) && (activeProtectedWorkflowNames.isEmpty || activeProtectedWorkflowNames.contains(wf.name))
+        }
+        latestPolicyDecision = PolicyEvaluator.evaluate(
+            rules: policyRules,
+            quotaStatus: reconciled,
+            activeWorkflows: activeOptInWorkflows,
+            at: now,
+            dryRunOnly: dryRunOnly
+        )
+
         let hasVPN = summaries.contains(where: { $0.kind == .vpnTunnel && ($0.rxBytes > 0 || $0.txBytes > 0) })
         let primaryIface = primaryInterfaceName != "—" ? primaryInterfaceName : summaries.first(where: { $0.kind.isCountedInPhysicalTotal })?.interfaceName
         let inferredReachability: ReachabilityState = {
@@ -402,7 +457,7 @@ public final class NetGuardViewModel {
         )
         diagnosticsReport = DiagnosticsEngine.evaluate(
             network: netSnap,
-            safeModeActive: hasPendingRecoverySnapshot,
+            safeModeActive: isInSafeMode || hasPendingRecoverySnapshot,
             providerFreshness: reconciled.providerFreshness,
             at: now
         )
@@ -415,10 +470,12 @@ public final class NetGuardViewModel {
             await loadTodayLedgersFromSQLite()
             hasLoadedTodayFromSQLite = true
         }
+        await checkCrashRecoveryOnStartup()
         await probeNetworkQualityAndIdentity()
         await reloadSQLiteHistory()
         await sampleAppTraffic()
         await refreshCampusProviders()
+        await evaluatePowerAndWorkflows()
     }
 
     /// Queries both NCHU Top 1000 (wired into `providerObservation` for P0-2 & R1) and IP Blocklist (P0-3 & R2).
@@ -767,6 +824,266 @@ public final class NetGuardViewModel {
             expiresAt: old.expiresAt,
             allowDeferNonEssential: old.allowDeferNonEssential
         )
+        let optInIDs = protectedWorkflows.filter(\.optIn).map(\.id)
+        UserDefaults.standard.set(optInIDs, forKey: "netguard_optin_workflow_ids")
+        Task { await evaluatePowerAndWorkflows() }
+    }
+
+    // MARK: - R5.0 Automation, Workflow, Power & Transactional Recovery Wiring
+
+    private func buildActivePolicyRules() -> [PolicyRule] {
+        [
+            PolicyRule(
+                id: "quota-warn-70",
+                name: "Quota Warning (70%)",
+                priority: 10,
+                enabled: true,
+                minQuotaUsageRatio: 0.70,
+                actionKind: .notifyOnly,
+                requiresAuthorization: false,
+                isMandatory: false
+            ),
+            PolicyRule(
+                id: "quota-failover-95",
+                name: "Auto Wi-Fi Failover (95%)",
+                priority: 100,
+                enabled: autoFailoverEnabled,
+                minQuotaUsageRatio: 0.95,
+                actionKind: .reorderServices,
+                requiresAuthorization: true,
+                isMandatory: false
+            )
+        ]
+    }
+
+    /// Checks for any unfinished transactional recovery snapshot left from a prior crash.
+    public func checkCrashRecoveryOnStartup() async {
+        do {
+            if let pending = try await recoveryCoordinator.checkForCrashRecovery() {
+                isInSafeMode = await recoveryCoordinator.isInSafeMode
+                hasPendingRecoverySnapshot = true
+                let evt = EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: Date(),
+                    category: .recovery,
+                    reason: "Detected pending recovery snapshot \(pending.transactionID); Safe Mode engaged",
+                    outcome: .unknown,
+                    metadata: ["transactionID": pending.transactionID]
+                )
+                appendEvent(evt)
+                statusBannerIsError = true
+                statusBannerMessage = t(
+                    "偵測到未完成的網路交易快照，已進入 Safe Mode。請至「診斷與復原」執行復原。",
+                    "Detected an unfinished network transaction snapshot; Safe Mode is active. Open Diagnostics to recover."
+                )
+            } else {
+                isInSafeMode = await recoveryCoordinator.isInSafeMode
+            }
+        } catch {
+            isInSafeMode = true
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "讀取復原快照失敗（可能格式損毀），已保守進入 Safe Mode：\(error.localizedDescription)",
+                "Failed to read recovery snapshot (possibly corrupted); engaged Safe Mode: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// Explicitly rolls back a pending recovery snapshot via `TransactionalRecoveryCoordinator`.
+    public func recoverFromPendingSnapshotNow() async {
+        guard !isRunningAutomationStep else { return }
+        isRunningAutomationStep = true
+        defer { isRunningAutomationStep = false }
+        do {
+            let result = try await recoveryCoordinator.recoverFromPendingSnapshot()
+            isInSafeMode = await recoveryCoordinator.isInSafeMode
+            hasPendingRecoverySnapshot = isInSafeMode
+            appendEvent(result.event)
+            statusBannerIsError = (result.outcome == .failed)
+            statusBannerMessage = result.outcome == .rolledBack
+                ? t("已從交易快照成功復原網路設定並解除 Safe Mode。", "Successfully recovered network state from snapshot and exited Safe Mode.")
+                : t("快照復原結果：\(result.event.reason)", "Snapshot recovery result: \(result.event.reason)")
+            refreshNow()
+        } catch {
+            isInSafeMode = true
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "從快照復原失敗：\(error.localizedDescription)",
+                "Failed to recover from snapshot: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// Manually clears Safe Mode after user inspection.
+    public func exitSafeModeManuallyNow() async {
+        let cleared = await recoveryCoordinator.exitSafeModeManually()
+        isInSafeMode = await recoveryCoordinator.isInSafeMode
+        if cleared {
+            appendEvent(
+                EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: Date(),
+                    category: .recovery,
+                    reason: "Safe Mode cleared manually by user",
+                    outcome: .observed
+                )
+            )
+            statusBannerIsError = false
+            statusBannerMessage = t("已手動解除 Safe Mode。", "Safe Mode cleared manually.")
+        } else {
+            statusBannerIsError = true
+            statusBannerMessage = t("目前有交易進行中，無法解除 Safe Mode。", "Cannot exit Safe Mode while a transaction is in flight.")
+        }
+        refreshNow()
+    }
+
+    /// Evaluates active opt-in `ProtectedWorkflow` processes via `WorkflowDetector` and power state via `PowerStateCoordinator`.
+    public func evaluatePowerAndWorkflows() async {
+        let now = Date()
+        let workflows = protectedWorkflows
+        let psOut = (try? await BoundedSubprocess.run("/bin/ps", arguments: ["-axo", "pid=,comm="], timeoutSeconds: 4.0).stdout) ?? ""
+        var processes: [ProcessDescriptor] = []
+        for line in psOut.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            if parts.count == 2, let pid = Int32(parts[0]) {
+                let comm = String(parts[1])
+                let name = URL(fileURLWithPath: comm).lastPathComponent
+                processes.append(ProcessDescriptor(pid: pid, name: name, commandLine: comm))
+            }
+        }
+
+        let match = WorkflowDetector.match(processes: processes, workflows: workflows, at: now)
+        activeProtectedWorkflowNames = match.activeWorkflows.map(\.name)
+
+        let hasExternalDisplay = NSScreen.screens.count > 1
+        let env = PowerEnvironment(
+            isClamshellClosed: false,
+            hasExternalDisplay: hasExternalDisplay,
+            isDisplayAsleep: false,
+            isSystemAsleep: false,
+            idleSeconds: 0,
+            isAudioActive: false
+        )
+        let rec = PowerStateCoordinator.evaluate(
+            environment: env,
+            hasProtectedWorkflowActive: !match.activeWorkflows.isEmpty
+        )
+        latestPowerRecommendation = rec
+    }
+
+    /// Executes an on-demand Dry-Run preview through `TransactionalRecoveryCoordinator` (never mutates OS state).
+    public func runAutomationDryRunPreview() async {
+        guard !isRunningAutomationStep else { return }
+        isRunningAutomationStep = true
+        defer { isRunningAutomationStep = false }
+
+        await evaluatePowerAndWorkflows()
+        let currentServices = (try? await networkAdapter.currentServiceOrder()) ?? []
+        var targetOrder = currentServices
+        if let wifiIdx = targetOrder.firstIndex(of: "Wi-Fi"), wifiIdx != 0 {
+            let wifi = targetOrder.remove(at: wifiIdx)
+            targetOrder.insert(wifi, at: 0)
+        }
+        let action = NetworkAction(
+            id: UUID().uuidString,
+            kind: .reorderServices,
+            targetService: targetOrder.first ?? "Wi-Fi",
+            preconditions: ["wifi_service_present"],
+            postconditions: ["service_order_matches_target"]
+        )
+        let req = MutationRequest(
+            action: action,
+            targetOrder: targetOrder.isEmpty ? nil : targetOrder,
+            authorized: false,
+            dryRun: true
+        )
+        let result = await recoveryCoordinator.execute(req)
+        isInSafeMode = await recoveryCoordinator.isInSafeMode
+        appendEvent(result.event)
+        lastAutomationSummary = result.event.reason
+        statusBannerIsError = false
+        statusBannerMessage = t(
+            "策略預演完成（Dry-Run，未修改系統設定）：\(result.event.reason)",
+            "Dry-run preview complete (no system changes): \(result.event.reason)"
+        )
+    }
+
+    /// Invoked on periodic tick when `autoFailoverEnabled` is ON and `PolicyEvaluator` emits `.reorderServices`.
+    /// Respects `dryRunOnly`, `automationAuthorized`, Safe Mode, and a 5-minute cooldown.
+    public func evaluateAutomatedFailoverIfNeeded() async {
+        guard autoFailoverEnabled,
+              !isInSafeMode,
+              !isRunningAutomationStep,
+              let decision = latestPolicyDecision,
+              decision.actionKind == .reorderServices else {
+            return
+        }
+        let now = Date()
+        if let lastAttempt = lastAutoFailoverAttemptAt, now.timeIntervalSince(lastAttempt) < 300.0 {
+            return
+        }
+        lastAutoFailoverAttemptAt = now
+        isRunningAutomationStep = true
+        defer { isRunningAutomationStep = false }
+
+        do {
+            let currentServices = try await networkAdapter.currentServiceOrder()
+            guard let wifiIdx = currentServices.firstIndex(of: "Wi-Fi"), wifiIdx != 0 else {
+                lastAutomationSummary = "Wi-Fi already primary or unavailable"
+                return
+            }
+            var targetOrder = currentServices
+            let wifi = targetOrder.remove(at: wifiIdx)
+            targetOrder.insert(wifi, at: 0)
+
+            let primarySample = LinkProbeSample(
+                interfaceName: primaryInterfaceName,
+                reachable: false,
+                latencyMs: pingLatencyMs,
+                packetLossRatio: 1.0,
+                probeBytesUsed: 0,
+                sampledAt: now
+            )
+            let fallbackSample = LinkProbeSample(
+                interfaceName: "en0",
+                reachable: true,
+                latencyMs: 15.0,
+                packetLossRatio: 0.0,
+                probeBytesUsed: 0,
+                sampledAt: now
+            )
+            let activeOptInWorkflows = protectedWorkflows.filter { wf in
+                wf.isActive(at: now) && activeProtectedWorkflowNames.contains(wf.name)
+            }
+            let effectiveDryRun = dryRunOnly || !automationAuthorized
+            let outcome = await networkOrchestrator.evaluateAndOrchestrateFailover(
+                primary: primarySample,
+                fallback: fallbackSample,
+                targetServiceOrder: targetOrder,
+                protectedWorkflows: activeOptInWorkflows,
+                authorized: automationAuthorized && !dryRunOnly,
+                dryRun: effectiveDryRun,
+                isMandatoryPolicy: false,
+                at: now
+            )
+            isInSafeMode = await recoveryCoordinator.isInSafeMode
+            if let tx = outcome.transaction {
+                appendEvent(tx.event)
+                lastAutomationSummary = tx.event.reason
+                statusBannerIsError = (tx.outcome == .failed || tx.enteredSafeMode)
+                statusBannerMessage = tx.event.reason
+            } else {
+                lastAutomationSummary = outcome.decision.reason
+            }
+        } catch {
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "讀取網路服務順序失敗：\(error.localizedDescription)",
+                "Failed to query network service order: \(error.localizedDescription)"
+            )
+        }
     }
 
     private func persistTodayToSQLite() async {
