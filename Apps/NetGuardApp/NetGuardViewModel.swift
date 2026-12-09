@@ -1143,40 +1143,73 @@ public final class NetGuardViewModel {
         }
     }
 
-    /// Quarantines a corrupted recovery snapshot on disk and exits Safe Mode so the user is never stuck (N4).
+    /// Quarantines a corrupted recovery snapshot on disk and exits Safe Mode only if removal succeeds (N4).
     public func discardCorruptedSnapshotNow() async {
         guard !isRunningAutomationStep else { return }
         isRunningAutomationStep = true
         defer { isRunningAutomationStep = false }
-        let quarantined: Bool = await Task.detached(priority: .utility) {
+
+        enum QuarantineOutcome: Sendable, Equatable {
+            case missing
+            case quarantined
+            case failed(String)
+        }
+
+        let outcome: QuarantineOutcome = await Task.detached(priority: .utility) {
             let home = FileManager.default.homeDirectoryForCurrentUser
             let snapURL = home.appendingPathComponent(".nchu_network_snapshot.json")
-            guard FileManager.default.fileExists(atPath: snapURL.path) else { return false }
+            guard FileManager.default.fileExists(atPath: snapURL.path) else { return .missing }
             let stamp = Int(Date().timeIntervalSince1970)
             let quarantineURL = home.appendingPathComponent(".nchu_network_snapshot.corrupted-\(stamp).json")
             do {
                 try FileManager.default.moveItem(at: snapURL, to: quarantineURL)
-                return true
-            } catch {
-                try? FileManager.default.removeItem(at: snapURL)
-                return true
+                return .quarantined
+            } catch let moveError {
+                do {
+                    try FileManager.default.removeItem(at: snapURL)
+                    return .quarantined
+                } catch let removeError {
+                    return .failed("move failed (\(moveError.localizedDescription)); remove failed (\(removeError.localizedDescription))")
+                }
             }
         }.value
-        _ = await recoveryCoordinator.exitSafeModeManually()
-        isInSafeMode = await recoveryCoordinator.isInSafeMode
-        hasPendingRecoverySnapshot = false
-        appendEvent(
-            EventRecord(
-                id: UUID().uuidString,
-                timestamp: Date(),
-                category: .recovery,
-                reason: quarantined ? "Quarantined corrupted recovery snapshot and cleared Safe Mode" : "Cleared Safe Mode (no snapshot file on disk)",
-                outcome: .observed
+
+        switch outcome {
+        case .failed(let detail):
+            isInSafeMode = true
+            hasPendingRecoverySnapshot = true
+            appendEvent(
+                EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: Date(),
+                    category: .recovery,
+                    reason: "Failed to quarantine corrupted recovery snapshot; Safe Mode retained: \(detail)",
+                    outcome: .failed
+                )
             )
-        )
-        statusBannerIsError = false
-        statusBannerMessage = t("已隔離損毀快照並解除 Safe Mode。", "Quarantined corrupted snapshot and cleared Safe Mode.")
-        refreshNow()
+            statusBannerIsError = true
+            statusBannerMessage = t(
+                "無法隔離或刪除損毀快照，已維持 Safe Mode：\(detail)",
+                "Failed to quarantine or remove corrupted snapshot; Safe Mode retained: \(detail)"
+            )
+            refreshNow()
+        case .quarantined, .missing:
+            _ = await recoveryCoordinator.exitSafeModeManually()
+            isInSafeMode = await recoveryCoordinator.isInSafeMode
+            hasPendingRecoverySnapshot = false
+            appendEvent(
+                EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: Date(),
+                    category: .recovery,
+                    reason: (outcome == .quarantined) ? "Quarantined corrupted recovery snapshot and cleared Safe Mode" : "Cleared Safe Mode (no snapshot file on disk)",
+                    outcome: .observed
+                )
+            )
+            statusBannerIsError = false
+            statusBannerMessage = t("已隔離損毀快照並解除 Safe Mode。", "Quarantined corrupted snapshot and cleared Safe Mode.")
+            refreshNow()
+        }
     }
 
     /// Manually clears Safe Mode after user inspection.
