@@ -127,12 +127,14 @@ final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
         let host = NSHostingController(rootView: MainDashboardView(viewModel: vm))
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 860, height: 600),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         win.title = "NCHU-NetGuard"
+        win.toolbarStyle = .unified
+        win.minSize = NSSize(width: 900, height: 620)
         win.contentViewController = host
         win.isReleasedWhenClosed = false
         win.delegate = self

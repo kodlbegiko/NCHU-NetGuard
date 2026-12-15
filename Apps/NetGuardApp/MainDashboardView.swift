@@ -93,6 +93,8 @@ private struct StatusPill: View {
     var body: some View {
         Text(text)
             .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
@@ -143,43 +145,43 @@ struct MainDashboardView: View {
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 210)
         } detail: {
-            ZStack {
-                ambientBackground
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        if let banner = viewModel.statusBannerMessage {
-                            let bannerTint = viewModel.statusBannerIsError ? dangerRed : safeEmerald
-                            HStack(spacing: 8) {
-                                Image(systemName: viewModel.statusBannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                    .foregroundStyle(bannerTint)
-                                Text(banner).font(.caption)
-                                Spacer()
-                                Button(viewModel.t("關閉", "Dismiss")) { viewModel.statusBannerMessage = nil }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                            }
-                            .padding(10)
-                            .background(bannerTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let banner = viewModel.statusBannerMessage {
+                        let bannerTint = viewModel.statusBannerIsError ? dangerRed : safeEmerald
+                        HStack(spacing: 8) {
+                            Image(systemName: viewModel.statusBannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(bannerTint)
+                            Text(banner).font(.caption)
+                            Spacer()
+                            Button(viewModel.t("關閉", "Dismiss")) { viewModel.statusBannerMessage = nil }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
                         }
-
-                        switch selectedSection {
-                        case .overview:
-                            overviewSection
-                        case .analytics:
-                            analyticsSection
-                        case .connections:
-                            connectionsSection
-                        case .applications:
-                            applicationsSection
-                        case .automation:
-                            automationSection
-                        case .diagnostics:
-                            diagnosticsSection
-                        }
+                        .padding(10)
+                        .background(bannerTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .padding(22)
+
+                    switch selectedSection {
+                    case .overview:
+                        overviewSection
+                    case .analytics:
+                        analyticsSection
+                    case .connections:
+                        connectionsSection
+                    case .applications:
+                        applicationsSection
+                    case .automation:
+                        automationSection
+                    case .diagnostics:
+                        diagnosticsSection
+                    }
                 }
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+                .padding(.bottom, 22)
             }
+            .background { ambientBackground }
             .navigationTitle(selectedSection.title(for: viewModel.language))
             .toolbar {
                 ToolbarItemGroup {
@@ -244,45 +246,50 @@ struct MainDashboardView: View {
         VStack(alignment: .leading, spacing: 16) {
             // Hero Header Card
             GlassCard {
-                HStack(spacing: 14) {
-                    IconBubble(systemName: "shield.lefthalf.filled", tint: downloadBlue)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text(viewModel.selectedProfileChoice.title(for: viewModel.language))
-                                .font(.title3.weight(.bold))
-                            let modePillText = viewModel.executionModeLabel
-                            let modePillTint: Color = {
-                                if viewModel.isInSafeMode { return dangerRed }
-                                if viewModel.autoFailoverEnabled && viewModel.automationAuthorized && !viewModel.dryRunOnly { return safeEmerald }
-                                if viewModel.autoFailoverEnabled || viewModel.lidGuardEnabled { return warnAmber }
-                                return downloadBlue
-                            }()
-                            StatusPill(text: modePillText, tint: modePillTint)
-                            let confLabel: String = {
-                                switch viewModel.classificationConfidence {
-                                case .confirmed: return viewModel.t("分類已確認", "Confirmed")
-                                case .inferred: return viewModel.t("分類推論", "Inferred")
-                                case .unknown: return viewModel.t("未確認", "Unverified")
-                                }
-                            }()
-                            let confTint: Color = viewModel.classificationConfidence == .confirmed ? safeEmerald : (viewModel.classificationConfidence == .inferred ? totalIndigo : warnAmber)
-                            StatusPill(text: confLabel, tint: confTint)
-                            if viewModel.hasPendingRecoverySnapshot && !viewModel.isInSafeMode {
-                                StatusPill(text: viewModel.t("待復原快照", "Pending Snapshot"), tint: dangerRed)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        IconBubble(systemName: "shield.lefthalf.filled", tint: downloadBlue)
+                        Text(viewModel.selectedProfileChoice.title(for: viewModel.language))
+                            .font(.title3.weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 12)
+                        Picker(viewModel.t("網路分類", "Network"), selection: $viewModel.selectedProfileChoice) {
+                            ForEach(NetworkProfileChoice.allCases) { choice in
+                                Text(choice.title(for: viewModel.language)).tag(choice)
                             }
                         }
+                        .pickerStyle(.menu)
+                        .frame(width: 230)
+                    }
+
+                    HStack(spacing: 8) {
+                        let modePillText = viewModel.executionModeLabel
+                        let modePillTint: Color = {
+                            if viewModel.isInSafeMode { return dangerRed }
+                            if viewModel.autoFailoverEnabled && viewModel.automationAuthorized && !viewModel.dryRunOnly { return safeEmerald }
+                            if viewModel.autoFailoverEnabled || viewModel.lidGuardEnabled { return warnAmber }
+                            return downloadBlue
+                        }()
+                        StatusPill(text: modePillText, tint: modePillTint)
+                        let confLabel: String = {
+                            switch viewModel.classificationConfidence {
+                            case .confirmed: return viewModel.t("分類已確認", "Confirmed")
+                            case .inferred: return viewModel.t("分類推論", "Inferred")
+                            case .unknown: return viewModel.t("未確認", "Unverified")
+                            }
+                        }()
+                        let confTint: Color = viewModel.classificationConfidence == .confirmed ? safeEmerald : (viewModel.classificationConfidence == .inferred ? totalIndigo : warnAmber)
+                        StatusPill(text: confLabel, tint: confTint)
+                        if viewModel.hasPendingRecoverySnapshot && !viewModel.isInSafeMode {
+                            StatusPill(text: viewModel.t("待復原快照", "Pending Snapshot"), tint: dangerRed)
+                        }
+                        Spacer(minLength: 8)
                         Text(viewModel.t("64-bit 實體網卡去重統計（自動排除 VPN / 虛擬介面）", "64-bit physical NIC accounting (VPN & virtual tunnels deduplicated)"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    Spacer()
-                    Picker(viewModel.t("網路分類", "Network"), selection: $viewModel.selectedProfileChoice) {
-                        ForEach(NetworkProfileChoice.allCases) { choice in
-                            Text(choice.title(for: viewModel.language)).tag(choice)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .frame(width: 210)
                 }
             }
 
@@ -524,6 +531,8 @@ struct MainDashboardView: View {
 
                 Text(NetGuardViewModel.formatBytes(dimension.localUsedBytes))
                     .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
                     .foregroundStyle(accent)
 
                 ProgressView(value: min(max(dimension.usageRatio ?? 0, 0), 1))
