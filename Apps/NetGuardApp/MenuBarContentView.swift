@@ -23,6 +23,8 @@ struct MenuBarContentView: View {
         }
         .padding(14)
         .frame(width: 368)
+        .onAppear { viewModel.beginUISurface() }
+        .onDisappear { viewModel.endUISurface() }
     }
 
     // MARK: - Header

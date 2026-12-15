@@ -53,7 +53,7 @@ public actor SQLiteTrafficStore {
     }
 
     private static func migrate(db: OpaquePointer) throws {
-        try exec(db: db, sql: "PRAGMA journal_mode=WAL;")
+        try exec(db: db, sql: "PRAGMA journal_mode=WAL; PRAGMA cache_size=-1024;")
         let version = try queryUserVersion(db: db)
         if version < 1 {
             try exec(db: db, sql: """

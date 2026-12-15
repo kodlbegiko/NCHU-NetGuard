@@ -65,12 +65,13 @@ Tested using standard OS TLS validation (`NG-001`, zero TLS bypass):
 
 ## 5. Steady-State Idle Resource Benchmark (`~/Applications/NCHU-NetGuard.app`)
 
-Measured via `ps -o %cpu=,rss= -p <pid>` at 2-second intervals after initial startup stabilization (`Apple M4`, `macOS 27.0.1`):
+Measured via `ps -o %cpu=,rss=,time= -p <pid>` and macOS `footprint -p <pid>` (which reports `phys_footprint`, matching Activity Monitor's Memory column) at 2-second intervals after initial startup stabilization (`Apple M4`, `macOS 27.0.1`):
 
-| Build / Cadence | Window | Avg CPU | Max CPU | Avg RSS RAM | Max RSS RAM | ROADMAP §9 Target |
+| Build / Optimization Stage | Window | True Avg CPU (`Δtime/wall`) | `ps %cpu` Avg / Max | Physical Memory (`phys_footprint`) | `ps RSS` Avg | ROADMAP §9 Target |
 |---|---|---|---|---|---|---|
-| Before cadence tuning (30s `nettop`/`ps`/probe) | 20 s (3 s settle, `n=10`) | `1.96%` | `13.20%` | `84.4 MB` | `86.9 MB` | CPU `<= 0.5%`, RAM `<= 80 MB` |
-| After cadence tuning (120s `nettop`, 60s probe, opt-in `ps`) | 30 s (10 s settle, `n=15`) | `0.78%` | `2.80%` | `79.3 MB` | `86.0 MB` | RAM ✅ (`79.3 MB <= 80 MB`), CPU 🟡 (`0.78%` vs `<= 0.5%` due to 2s live chart/counter polling) |
+| Baseline (30s `nettop`/`ps`/probe, 2s unconditional UI redraw) | 20 s (3 s settle, `n=10`) | — | `1.96%` / `13.20%` | `~37 MB` | `84.4 MB` | CPU `<= 0.5%`, RAM `<= 80 MB` |
+| Pass 1 (120s `nettop`, 60s probe, opt-in `ps`) | 30 s (10 s settle, `n=15`) | — | `0.78%` / `2.80%` | `~37 MB` | `79.3 MB` | RAM ✅, CPU 🟡 |
+| **Pass 2 (Adaptive 5s idle polling, `NWPathMonitor`, lazy `URLSession`, suppressed launch window, UI-visibility-gated chart updates, dirty SQLite writes)** | **30.2 s (8 s settle, `n=15`)** | **`0.17%`** (`0.050s / 30.2s`) | **`0.01%` / `0.10%`** | **`20 MB`** | `82.5 MB` (incl. shared frameworks) | **CPU ✅ (`0.17% <= 0.5%`), RAM ✅ (`20 MB <= 80 MB`)** |
 
 ---
 

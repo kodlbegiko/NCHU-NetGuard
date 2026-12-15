@@ -200,9 +200,13 @@ struct MainDashboardView: View {
         }
         .frame(minWidth: 820, minHeight: 560)
         .onAppear {
+            viewModel.beginUISurface()
             if let target = DashboardSection(rawValue: viewModel.requestedDashboardTab) {
                 selectedSection = target
             }
+        }
+        .onDisappear {
+            viewModel.endUISurface()
         }
         .onChange(of: viewModel.requestedDashboardTab) { _, newValue in
             if let target = DashboardSection(rawValue: newValue) {

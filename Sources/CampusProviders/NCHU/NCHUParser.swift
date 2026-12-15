@@ -199,7 +199,7 @@ public enum NCHUHTMLParser {
 public actor NCHUCampusProvider {
     private let minIntervalSeconds: TimeInterval
     private let cacheTTLSeconds: TimeInterval
-    private let session: URLSession
+    private var _session: URLSession?
     private var lastFetchAt: Date?
     private var lastBlocklistFetchAt: Date?
     private var cachedObservation: ProviderUsageObservation?
@@ -210,7 +210,15 @@ public actor NCHUCampusProvider {
     public init(minIntervalSeconds: TimeInterval = 60.0, cacheTTLSeconds: TimeInterval = 300.0) {
         self.minIntervalSeconds = minIntervalSeconds
         self.cacheTTLSeconds = cacheTTLSeconds
-        self.session = URLSession(configuration: .ephemeral)
+    }
+
+    private func getSession() -> URLSession {
+        if let s = _session { return s }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        let s = URLSession(configuration: cfg)
+        _session = s
+        return s
     }
 
     public func freshness(at now: Date) -> DataFreshness {
@@ -266,7 +274,7 @@ public actor NCHUCampusProvider {
         request.setValue("NCHU-NetGuard/4.5", forHTTPHeaderField: "User-Agent")
 
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await getSession().data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
                 recordObservation(unknown, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
@@ -310,7 +318,7 @@ public actor NCHUCampusProvider {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5.0)
         request.setValue("NCHU-NetGuard/4.5", forHTTPHeaderField: "User-Agent")
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await getSession().data(for: request)
             lastBlocklistFetchAt = now
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let st = NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)

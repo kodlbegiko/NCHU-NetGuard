@@ -1,7 +1,20 @@
+import AppKit
 import SwiftUI
+
+final class NetGuardAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Keep cold launch lightweight as a pure menu bar agent without auto-restoring the Dashboard window.
+        DispatchQueue.main.async {
+            for window in NSApp.windows where window.title == "NCHU-NetGuard" {
+                window.close()
+            }
+        }
+    }
+}
 
 @main
 struct NetGuardApp: App {
+    @NSApplicationDelegateAdaptor(NetGuardAppDelegate.self) private var appDelegate
     @State private var viewModel = NetGuardViewModel()
 
     var body: some Scene {

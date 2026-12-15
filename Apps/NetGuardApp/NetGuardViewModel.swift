@@ -6,6 +6,7 @@ import Diagnostics
 import Foundation
 import NCHUCampusProvider
 import NetGuardCore
+import Network
 import NetworkEngine
 import Observation
 import PlatformAdapters
@@ -99,17 +100,55 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
 public final class NetGuardViewModel {
     private let tracker = InterfaceCounterTracker()
     private let campusProvider = NCHUCampusProvider()
-    private let speedTestSession = URLSession(configuration: .ephemeral)
+    @ObservationIgnored private var _speedTestSession: URLSession?
     private let networkAdapter = MacOSNetworkAdapter()
     private let snapshotStore: FileRecoverySnapshotStore
     private let recoveryCoordinator: TransactionalRecoveryCoordinator
-    private var store: SQLiteTrafficStore?
-    private var timerTask: Task<Void, Never>?
-    private var throughputHistory: [ThroughputSample] = []
-    private var lastAutoFailoverAttemptAt: Date?
-    private var isSystemAsleep: Bool = false
-    private var isDisplayAsleep: Bool = false
-    private var lastPowerAdvisoryAt: Date?
+    @ObservationIgnored private var store: SQLiteTrafficStore?
+    @ObservationIgnored private var timerTask: Task<Void, Never>?
+    @ObservationIgnored private var throughputHistory: [ThroughputSample] = []
+    @ObservationIgnored private var lastAutoFailoverAttemptAt: Date?
+    @ObservationIgnored private var isSystemAsleep: Bool = false
+    @ObservationIgnored private var isDisplayAsleep: Bool = false
+    @ObservationIgnored private var lastPowerAdvisoryAt: Date?
+    @ObservationIgnored private var activeVisibleSurfaces: Int = 0
+    @ObservationIgnored private var lastPersistedLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var lastPathSignature: String = ""
+    @ObservationIgnored private var lastPingAt: Date?
+    private static let dayKeyFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private func getSpeedTestSession() -> URLSession {
+        if let s = _speedTestSession { return s }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        let s = URLSession(configuration: cfg)
+        _speedTestSession = s
+        return s
+    }
+
+    /// Stored menu bar title updated ONLY when the formatted string changes so SwiftUI skips idle redraws.
+    public private(set) var menuBarTitle: String = "0 B"
+
+    public func beginUISurface() {
+        let wasHidden = (activeVisibleSurfaces == 0)
+        activeVisibleSurfaces += 1
+        refreshNow()
+        if wasHidden {
+            let stalePing = lastPingAt.map { Date().timeIntervalSince($0) > 45.0 } ?? true
+            if stalePing {
+                Task { await probeNetworkQualityAndIdentity(includePing: true) }
+            }
+        }
+    }
+
+    public func endUISurface() {
+        activeVisibleSurfaces = max(0, activeVisibleSurfaces - 1)
+    }
 
     public var language: AppLanguage = AppLanguage(rawValue: UserDefaults.standard.string(forKey: "netguard_language") ?? "") ?? .zhHant {
         didSet {
@@ -304,30 +343,57 @@ public final class NetGuardViewModel {
             )
         }
         refreshNow()
+        startNetworkPathMonitor()
         Task { await loadHistoryAndRefreshProviders() }
         startPolling()
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "tw.edu.nchu.netguard.pathmonitor", qos: .utility)
+        monitor.pathUpdateHandler = { [weak self] path in
+            let sig = "\(path.status)|\(path.availableInterfaces.map(\.name).sorted().joined(separator: ","))"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.lastPathSignature.isEmpty && self.lastPathSignature != sig {
+                    await self.probeNetworkQualityAndIdentity(includePing: self.activeVisibleSurfaces > 0)
+                }
+                self.lastPathSignature = sig
+            }
+        }
+        monitor.start(queue: queue)
+        self.pathMonitor = monitor
     }
 
     public func startPolling() {
         timerTask?.cancel()
         timerTask = Task { [weak self] in
-            var tickCount = 0
+            var elapsedSeconds = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                let uiOpen = await MainActor.run { (self?.activeVisibleSurfaces ?? 0) > 0 }
+                let sleepSec = uiOpen ? 2 : 5
+                try? await Task.sleep(for: .seconds(sleepSec))
                 guard !Task.isCancelled else { break }
+                elapsedSeconds += sleepSec
                 await self?.refreshAsync()
-                tickCount += 1
-                if tickCount % 15 == 0 {
+                if elapsedSeconds % 60 < sleepSec {
                     await self?.persistTodayToSQLite()
-                    await self?.refreshCampusProviders()
-                }
-                if tickCount % 30 == 0 {
-                    await self?.probeNetworkQualityAndIdentity()
-                    await self?.evaluatePowerAndWorkflows()
+                    await self?.refreshCampusProviders(manual: false)
+                    let needsPowerCheck = await MainActor.run { (self?.lidGuardEnabled ?? false) || (self?.activeVisibleSurfaces ?? 0) > 0 }
+                    if needsPowerCheck {
+                        await self?.evaluatePowerAndWorkflows()
+                    }
                     await self?.evaluateAutomatedFailoverIfNeeded()
                 }
-                if tickCount % 60 == 0 {
-                    await self?.sampleAppTraffic()
+                if elapsedSeconds % 120 < sleepSec {
+                    let uiVisible = await MainActor.run { (self?.activeVisibleSurfaces ?? 0) > 0 }
+                    if uiVisible {
+                        await self?.probeNetworkQualityAndIdentity(includePing: true)
+                    }
+                    let needsBgPower = await MainActor.run { !(self?.lidGuardEnabled ?? false) && (self?.activeVisibleSurfaces ?? 0) == 0 }
+                    if needsBgPower {
+                        await self?.evaluatePowerAndWorkflows()
+                    }
                 }
             }
         }
@@ -359,6 +425,7 @@ public final class NetGuardViewModel {
             let finishedLedgers = scopeLedgers
             scopeLedgers.removeAll()
             lastObservedTrackerTotals.removeAll()
+            lastPersistedLedgers.removeAll()
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
@@ -373,7 +440,6 @@ public final class NetGuardViewModel {
             }
             return lhs.interfaceName < rhs.interfaceName
         }
-        interfaceSummaries = summaries
 
         // Attribute each physical interface's delta to its OWN scope ledger (prevents wired & Wi-Fi mixing)
         for item in summaries where item.kind.isCountedInPhysicalTotal {
@@ -393,32 +459,17 @@ public final class NetGuardViewModel {
 
         let activeKey = selectedProfileChoice.ledgerKey
         let activeTotals = scopeLedgers[activeKey] ?? (0, 0)
-        activeScopeRxBytes = activeTotals.rx
-        activeScopeTxBytes = activeTotals.tx
         let unclassTotals = scopeLedgers[QuotaScope.unclassified.rawValue] ?? (0, 0)
-        unclassifiedTotalBytes = unclassTotals.rx &+ unclassTotals.tx
+        let newUnclass = unclassTotals.rx &+ unclassTotals.tx
 
         // Combined all-scope physical totals (includes restored SQLite totals from earlier sessions today)
         let combinedAllScopes = scopeLedgers.values.reduce((rx: UInt64(0), tx: UInt64(0))) { acc, v in
             (acc.rx &+ v.rx, acc.tx &+ v.tx)
         }
-        physicalRxBytes = combinedAllScopes.rx
-        physicalTxBytes = combinedAllScopes.tx
-        physicalRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
-        physicalTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
+        let newRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
+        let newTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
 
-        // Shift 60s dual-line trend buffer
-        var nextPoints = liveTrendPoints
-        if nextPoints.count >= 30 {
-            nextPoints.removeFirst()
-        }
-        nextPoints.append(LiveTrendPoint(id: 0, rxBytesPerSec: physicalRxRate, txBytesPerSec: physicalTxRate))
-        liveTrendPoints = nextPoints.enumerated().map { idx, pt in
-            LiveTrendPoint(id: idx, rxBytesPerSec: pt.rxBytesPerSec, txBytesPerSec: pt.txBytesPerSec)
-        }
-        peakRateBytesPerSec = liveTrendPoints.reduce(0.0) { max($0, max($1.rxBytesPerSec, $1.txBytesPerSec)) }
-
-        throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: physicalRxRate))
+        throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: newRxRate))
         if throughputHistory.count > 30 {
             throughputHistory.removeFirst(throughputHistory.count - 30)
         }
@@ -445,12 +496,72 @@ public final class NetGuardViewModel {
         // Evaluate quota against ONLY the active scope's isolated ledger (never mixed with secondary NICs)
         let reconciled = QuotaReconciler.reconcile(
             profile: quotaProfile,
-            localRxBytes: activeScopeRxBytes,
-            localTxBytes: activeScopeTxBytes,
+            localRxBytes: activeTotals.rx,
+            localTxBytes: activeTotals.tx,
             localFreshness: localFreshness,
             provider: effectiveProvider
         )
-        reconciledQuota = reconciled
+
+        // Compute compact menu bar title and only notify SwiftUI when the string actually changes
+        let nextMenuBarTitle: String = {
+            if let dlRem = reconciled.download.conservativeRemainingBytes {
+                let prefix = reconciled.download.isLowerBoundEstimate ? "~" : ""
+                return String(format: "%@%.2fG", prefix, Double(dlRem) / 1_000_000_000.0)
+            }
+            return Self.formatBytes(activeTotals.rx &+ activeTotals.tx)
+        }()
+        if menuBarTitle != nextMenuBarTitle {
+            menuBarTitle = nextMenuBarTitle
+        }
+
+        // Always keep PolicyEvaluator & SafeMode snapshot flag fresh even while UI is hidden
+        if hasPendingRecoverySnapshot != hasPendingSnapshot {
+            hasPendingRecoverySnapshot = hasPendingSnapshot
+        }
+        let policyRules = buildActivePolicyRules()
+        let activeOptInWorkflows = protectedWorkflows.filter { wf in
+            wf.isActive(at: now) && activeProtectedWorkflowNames.contains(wf.name)
+        }
+        let newPolicyDecision = PolicyEvaluator.evaluate(
+            rules: policyRules,
+            quotaStatus: reconciled,
+            activeWorkflows: activeOptInWorkflows,
+            at: now,
+            dryRunOnly: dryRunOnly
+        )
+        if latestPolicyDecision?.actionKind != newPolicyDecision.actionKind ||
+            latestPolicyDecision?.reason != newPolicyDecision.reason {
+            latestPolicyDecision = newPolicyDecision
+        }
+
+        // When no UI surface (Popover/Dashboard) is visible, skip expensive Observable chart/diagnostics churn!
+        guard activeVisibleSurfaces > 0 else {
+            return
+        }
+
+        interfaceSummaries = summaries
+        if activeScopeRxBytes != activeTotals.rx { activeScopeRxBytes = activeTotals.rx }
+        if activeScopeTxBytes != activeTotals.tx { activeScopeTxBytes = activeTotals.tx }
+        if unclassifiedTotalBytes != newUnclass { unclassifiedTotalBytes = newUnclass }
+        if physicalRxBytes != combinedAllScopes.rx { physicalRxBytes = combinedAllScopes.rx }
+        if physicalTxBytes != combinedAllScopes.tx { physicalTxBytes = combinedAllScopes.tx }
+        physicalRxRate = newRxRate
+        physicalTxRate = newTxRate
+
+        // Shift 60s dual-line trend buffer only when UI is open
+        var nextPoints = liveTrendPoints
+        if nextPoints.count >= 30 {
+            nextPoints.removeFirst()
+        }
+        nextPoints.append(LiveTrendPoint(id: 0, rxBytesPerSec: newRxRate, txBytesPerSec: newTxRate))
+        liveTrendPoints = nextPoints.enumerated().map { idx, pt in
+            LiveTrendPoint(id: idx, rxBytesPerSec: pt.rxBytesPerSec, txBytesPerSec: pt.txBytesPerSec)
+        }
+        peakRateBytesPerSec = liveTrendPoints.reduce(0.0) { max($0, max($1.rxBytesPerSec, $1.txBytesPerSec)) }
+
+        if reconciledQuota != reconciled {
+            reconciledQuota = reconciled
+        }
 
         if let remDl = reconciled.download.conservativeRemainingBytes {
             let rawForecast = TrafficPredictor.forecastTimeToQuota(remainingBytes: remDl, samples: throughputHistory)
@@ -469,23 +580,8 @@ public final class NetGuardViewModel {
             forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "配額未設定或未知")
         }
         anomaly = TrafficPredictor.detectSpikeAnomaly(
-            currentBytesPerSecond: physicalRxRate,
+            currentBytesPerSecond: newRxRate,
             baselineSamples: Array(throughputHistory.dropLast())
-        )
-
-        hasPendingRecoverySnapshot = hasPendingSnapshot
-
-        // R5.0: Evaluate PolicyEngine deterministically on every refresh tick (A4: require matched running workflow, never isEmpty)
-        let policyRules = buildActivePolicyRules()
-        let activeOptInWorkflows = protectedWorkflows.filter { wf in
-            wf.isActive(at: now) && activeProtectedWorkflowNames.contains(wf.name)
-        }
-        latestPolicyDecision = PolicyEvaluator.evaluate(
-            rules: policyRules,
-            quotaStatus: reconciled,
-            activeWorkflows: activeOptInWorkflows,
-            at: now,
-            dryRunOnly: dryRunOnly
         )
 
         let hasVPN = summaries.contains(where: { $0.kind == .vpnTunnel && ($0.rxBytes > 0 || $0.txBytes > 0) })
@@ -526,10 +622,9 @@ public final class NetGuardViewModel {
             hasLoadedTodayFromSQLite = true
         }
         await checkCrashRecoveryOnStartup()
-        await probeNetworkQualityAndIdentity()
+        await probeNetworkQualityAndIdentity(includePing: activeVisibleSurfaces > 0)
         await reloadSQLiteHistory()
-        await sampleAppTraffic()
-        await refreshCampusProviders()
+        await refreshCampusProviders(manual: false)
         await evaluatePowerAndWorkflows()
     }
 
@@ -674,6 +769,7 @@ public final class NetGuardViewModel {
             eventLog.removeAll()
             scopeLedgers.removeAll()
             lastObservedTrackerTotals.removeAll()
+            lastPersistedLedgers.removeAll()
             activeScopeRxBytes = 0
             activeScopeTxBytes = 0
             physicalRxBytes = 0
@@ -695,20 +791,24 @@ public final class NetGuardViewModel {
         }
     }
 
-    /// Queries both NCHU Top 1000 (wired into `providerObservation` for P0-2 & R1) and IP Blocklist (P0-3 & R2).
-    public func refreshCampusProviders() async {
+    /// Queries NCHU Top 1000 & IP Blocklist when on campus IP (140.120.*) or explicitly requested (saves idle TLS overhead off-campus).
+    public func refreshCampusProviders(manual: Bool = true) async {
         if localIPv4.hasPrefix("140.120.") {
             let result = await campusProvider.fetchTop1000(targetIP: localIPv4)
             providerObservation = result.observation
             providerObservationScope = selectedProfileChoice.ledgerKey
             providerObservationIP = localIPv4
+            await refreshCampusBlocklist()
+            refreshNow()
         } else {
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
+            if manual {
+                await refreshCampusBlocklist()
+                refreshNow()
+            }
         }
-        await refreshCampusBlocklist()
-        refreshNow()
     }
 
     private func ledgerKey(forInterface iface: String) -> String {
@@ -799,8 +899,8 @@ public final class NetGuardViewModel {
         }
     }
 
-    /// Probes default interface, IPv4, gateway, DNS, and Ping/Jitter/Loss using timeout-bounded subprocesses (C2).
-    public func probeNetworkQualityAndIdentity() async {
+    /// Probes default interface, IPv4, gateway, DNS, and (when UI is visible) Ping/Jitter/Loss using timeout-bounded subprocesses (C2).
+    public func probeNetworkQualityAndIdentity(includePing: Bool = true) async {
         func runBounded(_ path: String, _ args: [String], timeout: TimeInterval = 5.0) async -> String {
             (try? await BoundedSubprocess.run(path, arguments: args, timeoutSeconds: timeout).stdout) ?? ""
         }
@@ -866,15 +966,19 @@ public final class NetGuardViewModel {
             return nil
         }()
 
-        // 4. Bounded Ping probe (try 1.1.1.1 first, fallback to dynamically discovered gateway)
+        // 4. Bounded Ping probe (only when UI is visible or explicitly requested to keep idle CPU near 0%)
         func probePing(target: String) async -> PingMetrics {
             let pingOut = await runBounded("/sbin/ping", ["-c", "3", "-i", "0.2", "-W", "1000", target], timeout: 5.0)
             return PingOutputParser.parse(pingOut)
         }
 
-        var pingRes = await probePing(target: "1.1.1.1")
-        if pingRes.averageLatencyMs == nil && gw != "—" {
-            pingRes = await probePing(target: gw)
+        var pingRes = PingMetrics(averageLatencyMs: pingLatencyMs, jitterMs: pingJitterMs, packetLossPercent: packetLossPercent)
+        if includePing {
+            pingRes = await probePing(target: "1.1.1.1")
+            if pingRes.averageLatencyMs == nil && gw != "—" {
+                pingRes = await probePing(target: gw)
+            }
+            lastPingAt = Date()
         }
 
         let info = (iface: iface, ip: ip, gw: gw, dns: dnsList, ping: pingRes.averageLatencyMs, jitter: pingRes.jitterMs, loss: pingRes.packetLossPercent)
@@ -977,7 +1081,7 @@ public final class NetGuardViewModel {
 
         let start = CFAbsoluteTimeGetCurrent()
         do {
-            let (data, response) = try await speedTestSession.data(for: req)
+            let (data, response) = try await getSpeedTestSession().data(for: req)
             let elapsed = max(CFAbsoluteTimeGetCurrent() - start, 0.001)
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty {
                 let mbps = (Double(data.count) * 8.0) / (elapsed * 1_000_000.0)
@@ -1544,12 +1648,14 @@ public final class NetGuardViewModel {
         guard hasLoadedTodayFromSQLite, !isDeletingAllData, let store else { return }
         let gen = storageGeneration
         let snapshotLedgers = scopeLedgers
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let todayKey = formatter.string(from: Date())
+        let todayKey = Self.dayKeyFormatter.string(from: Date())
+        var wroteAny = false
         do {
             for (scopeKey, totals) in snapshotLedgers where (totals.rx > 0 || totals.tx > 0) {
                 guard !isDeletingAllData && gen == storageGeneration else { return }
+                if let prev = lastPersistedLedgers[scopeKey], prev.rx == totals.rx && prev.tx == totals.tx {
+                    continue
+                }
                 let row = DailyTrafficRow(
                     dateKey: todayKey,
                     scope: scopeKey,
@@ -1557,6 +1663,8 @@ public final class NetGuardViewModel {
                     txBytes: totals.tx
                 )
                 try await store.upsertDailyMonotonic(row)
+                lastPersistedLedgers[scopeKey] = totals
+                wroteAny = true
             }
         } catch {
             guard gen == storageGeneration else { return }
@@ -1566,7 +1674,7 @@ public final class NetGuardViewModel {
                 "Failed to persist today's SQLite traffic: \(error.localizedDescription)"
             )
         }
-        guard !isDeletingAllData && gen == storageGeneration else { return }
+        guard wroteAny && !isDeletingAllData && gen == storageGeneration && activeVisibleSurfaces > 0 else { return }
         await reloadSQLiteHistory()
     }
 
@@ -1608,14 +1716,6 @@ public final class NetGuardViewModel {
                 "Failed to load SQLite history: \(error.localizedDescription)"
             )
         }
-    }
-
-    public var menuBarTitle: String {
-        if let dlRem = reconciledQuota?.download.conservativeRemainingBytes {
-            let prefix = (reconciledQuota?.download.isLowerBoundEstimate == true) ? "~" : ""
-            return String(format: "%@%.2fG", prefix, Double(dlRem) / 1_000_000_000.0)
-        }
-        return Self.formatBytes(activeScopeRxBytes &+ activeScopeTxBytes)
     }
 
     public static func formatBytes(_ bytes: UInt64) -> String {
