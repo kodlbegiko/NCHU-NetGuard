@@ -1,40 +1,147 @@
 import AppKit
 import SwiftUI
 
-final class NetGuardAppDelegate: NSObject, NSApplicationDelegate {
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        // Keep cold launch lightweight as a pure menu bar agent without auto-restoring the Dashboard window.
-        DispatchQueue.main.async {
-            for window in NSApp.windows where window.title == "NCHU-NetGuard" {
-                window.close()
-            }
+/// Native AppKit entry point that drives `NSStatusItem` directly without SwiftUI `MenuBarExtra`
+/// hosting/AutoLayout overhead, and instantiates Popover & Dashboard SwiftUI hierarchies lazily
+/// on demand (releasing them when closed to minimize steady-state CPU and physical memory).
+@main
+@MainActor
+enum NetGuardAppMain {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = NetGuardAppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
         }
     }
 }
 
-@main
-struct NetGuardApp: App {
-    @NSApplicationDelegateAdaptor(NetGuardAppDelegate.self) private var appDelegate
-    @State private var viewModel = NetGuardViewModel()
+@MainActor
+final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
+    private var viewModel: NetGuardViewModel?
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var dashboardWindow: NSWindow?
+    private var lastAppliedLength: CGFloat = -1
 
-    var body: some Scene {
-        MenuBarExtra {
-            MenuBarContentView(viewModel: viewModel)
-        } label: {
-            if viewModel.menuBarStyle == .compactQuota {
-                Label(viewModel.menuBarTitle, systemImage: "network.badge.shield.half.filled")
-            } else if let img = viewModel.menuBarImage {
-                Image(nsImage: img)
-                    .accessibilityLabel("NetGuard \(viewModel.menuBarTitle)")
+    private lazy var compactSymbolImage: NSImage? = {
+        let img = NSImage(systemSymbolName: "network.badge.shield.half.filled", accessibilityDescription: "NCHU-NetGuard")
+        img?.isTemplate = true
+        return img
+    }()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let vm = NetGuardViewModel()
+        self.viewModel = vm
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.statusItem = item
+        MenuBarSparklineRenderer.appearanceProvider = { [weak item] in
+            item?.button?.effectiveAppearance
+        }
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "NCHU-NetGuard"
+        }
+
+        vm.onMenuBarVisualUpdate = { [weak self] style, title, image in
+            self?.applyMenuBarVisual(style: style, title: title, image: image)
+        }
+        vm.emitCurrentMenuBarVisual()
+    }
+
+    private func applyMenuBarVisual(style: MenuBarDisplayStyle, title: String, image: NSImage?) {
+        guard let item = statusItem, let button = item.button else { return }
+        switch style {
+        case .compactQuota:
+            if lastAppliedLength != NSStatusItem.variableLength {
+                item.length = NSStatusItem.variableLength
+                lastAppliedLength = NSStatusItem.variableLength
+            }
+            button.image = compactSymbolImage
+            button.imagePosition = .imageLeading
+            button.title = " " + title
+        case .sparklineSpeed, .sparklineSpeedAndQuota:
+            if let img = image {
+                let targetWidth = img.size.width + 6.0
+                if lastAppliedLength != targetWidth {
+                    item.length = targetWidth
+                    lastAppliedLength = targetWidth
+                }
+                if !button.title.isEmpty { button.title = "" }
+                if button.imagePosition != .imageOnly { button.imagePosition = .imageOnly }
+                button.image = img
             } else {
-                Label(viewModel.menuBarTitle, systemImage: "network.badge.shield.half.filled")
+                button.image = compactSymbolImage
+                button.imagePosition = .imageLeading
+                button.title = " " + title
             }
         }
-        .menuBarExtraStyle(.window)
+    }
 
-        Window("NCHU-NetGuard", id: "dashboard") {
-            MainDashboardView(viewModel: viewModel)
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let button = statusItem?.button, let vm = viewModel else { return }
+        if let pop = popover, pop.isShown {
+            pop.performClose(sender)
+            return
         }
-        .defaultSize(width: 860, height: 600)
+        let pop = popover ?? {
+            let p = NSPopover()
+            p.behavior = .transient
+            p.animates = true
+            p.delegate = self
+            self.popover = p
+            return p
+        }()
+        let contentView = MenuBarContentView(viewModel: vm) { [weak self] tab in
+            self?.openDashboard(tab: tab)
+        }
+        pop.contentViewController = NSHostingController(rootView: contentView)
+        pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        // Release SwiftUI Popover + Charts backing memory when closed
+        popover?.contentViewController = nil
+    }
+
+    private func openDashboard(tab: String) {
+        guard let vm = viewModel else { return }
+        vm.requestedDashboardTab = tab
+        popover?.performClose(nil)
+
+        if let win = dashboardWindow {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let host = NSHostingController(rootView: MainDashboardView(viewModel: vm))
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 600),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "NCHU-NetGuard"
+        win.contentViewController = host
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        self.dashboardWindow = win
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === dashboardWindow else { return }
+        // Release full 6-tab Dashboard SwiftUI hierarchy when window closes
+        win.contentViewController = nil
+        dashboardWindow = nil
     }
 }

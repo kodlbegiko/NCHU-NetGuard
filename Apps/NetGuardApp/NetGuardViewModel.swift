@@ -4,6 +4,7 @@ import CoreGraphics
 import DataStore
 import Diagnostics
 import Foundation
+import IOKit
 import NCHUCampusProvider
 import NetGuardCore
 import Network
@@ -116,12 +117,16 @@ public final class NetGuardViewModel {
     @ObservationIgnored nonisolated(unsafe) private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String = ""
     @ObservationIgnored private var lastPingAt: Date?
-    @ObservationIgnored private var lastPersistAt: Date = .distantPast
-    @ObservationIgnored private var lastProviderRefreshAt: Date = .distantPast
-    @ObservationIgnored private var lastProbeAt: Date = .distantPast
-    @ObservationIgnored private var lastPowerCheckAt: Date = .distantPast
+    @ObservationIgnored private var lastPersistAt: Date = Date()
+    @ObservationIgnored private var lastProviderRefreshAt: Date = Date()
+    @ObservationIgnored private var lastProbeAt: Date = Date()
+    @ObservationIgnored private var lastPowerCheckAt: Date = Date()
     @ObservationIgnored nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var sparklineBuffer: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
+    @ObservationIgnored private var lastSparklineSignature: MenuBarSparklineRenderer.RenderSignature?
+    @ObservationIgnored private let samplerQueue = DispatchQueue(label: "tw.edu.nchu.netguard.sampler", qos: .utility)
+    @ObservationIgnored private let snapshotFilePath: String = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".nchu_network_snapshot.json").path
     private static let dayKeyFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
@@ -137,21 +142,28 @@ public final class NetGuardViewModel {
         return s
     }
 
-    /// Stored menu bar title & sparkline image updated ONLY when needed so SwiftUI skips idle redraws.
-    public private(set) var menuBarTitle: String = "0 B"
-    public private(set) var menuBarImage: NSImage?
+    /// Stored menu bar title & sparkline image pushed directly to AppKit NSStatusItem (zero SwiftUI MenuBarExtra churn).
+    @ObservationIgnored public private(set) var menuBarTitle: String = "0 B"
+    @ObservationIgnored public private(set) var menuBarImage: NSImage?
+    @ObservationIgnored public var onMenuBarVisualUpdate: ((MenuBarDisplayStyle, String, NSImage?) -> Void)?
+
+    public func emitCurrentMenuBarVisual() {
+        let latest = sparklineBuffer.last
+        updateMenuBarImage(
+            rxRate: latest?.rxBytesPerSec ?? physicalRxRate,
+            txRate: latest?.txBytesPerSec ?? physicalTxRate,
+            quotaTitle: menuBarTitle,
+            forceNotify: true
+        )
+    }
 
     public var menuBarStyle: MenuBarDisplayStyle = MenuBarDisplayStyle(
         rawValue: UserDefaults.standard.string(forKey: "netguard_menubar_style") ?? ""
     ) ?? .sparklineSpeed {
         didSet {
             UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "netguard_menubar_style")
-            let latest = sparklineBuffer.last
-            updateMenuBarImage(
-                rxRate: latest?.rxBytesPerSec ?? physicalRxRate,
-                txRate: latest?.txBytesPerSec ?? physicalTxRate,
-                quotaTitle: menuBarTitle
-            )
+            lastSparklineSignature = nil
+            emitCurrentMenuBarVisual()
         }
     }
 
@@ -160,9 +172,14 @@ public final class NetGuardViewModel {
         activeVisibleSurfaces += 1
         refreshNow()
         if wasHidden {
-            let stalePing = lastPingAt.map { Date().timeIntervalSince($0) > 45.0 } ?? true
+            let now = Date()
+            let stalePing = lastPingAt.map { now.timeIntervalSince($0) > 45.0 } ?? true
             if stalePing {
                 Task { await probeNetworkQualityAndIdentity(includePing: true) }
+            }
+            if now.timeIntervalSince(lastPowerCheckAt) >= 60.0 {
+                lastPowerCheckAt = now
+                Task { await evaluatePowerAndWorkflows() }
             }
         }
     }
@@ -205,14 +222,14 @@ public final class NetGuardViewModel {
         language == .en ? en : zh
     }
 
-    private var hasManualProfileOverride: Bool = false
-    private var hasLoadedTodayFromSQLite: Bool = false
-    private var isLoadingTodayFromSQLite: Bool = false
-    private var isDeletingAllData: Bool = false
-    private var storageGeneration: UInt64 = 0
-    private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
-    private var scopeLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
-    private let maxEventLogSize: Int = 200
+    @ObservationIgnored private var hasManualProfileOverride: Bool = false
+    @ObservationIgnored private var hasLoadedTodayFromSQLite: Bool = false
+    @ObservationIgnored private var isLoadingTodayFromSQLite: Bool = false
+    @ObservationIgnored private var isDeletingAllData: Bool = false
+    @ObservationIgnored private var storageGeneration: UInt64 = 0
+    @ObservationIgnored private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
+    @ObservationIgnored private var scopeLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
+    @ObservationIgnored private let maxEventLogSize: Int = 200
 
     /// Active network profile: starts `.unclassified` until network probe identifies the link (or user overrides).
     public var selectedProfileChoice: NetworkProfileChoice = .unclassified {
@@ -230,7 +247,7 @@ public final class NetGuardViewModel {
             refreshNow()
         }
     }
-    private var isApplyingAutoClassification: Bool = false
+    @ObservationIgnored private var isApplyingAutoClassification: Bool = false
     public var quotaProfile: QuotaProfile = NetworkProfileChoice.unclassified.quotaProfile
     public var requestedDashboardTab: String = "Overview"
 
@@ -257,9 +274,9 @@ public final class NetGuardViewModel {
     public var appTrafficSummary: AppTrafficSummary?
     public var blockStatus: NCHUBlockStatus?
     public var providerObservation: ProviderUsageObservation?
-    private var providerObservationScope: String?
-    private var providerObservationIP: String?
-    private let providerCacheTTLSeconds: TimeInterval = 300.0
+    @ObservationIgnored private var providerObservationScope: String?
+    @ObservationIgnored private var providerObservationIP: String?
+    @ObservationIgnored private let providerCacheTTLSeconds: TimeInterval = 300.0
     public var diagnosticsReport: RedactedDiagnosticsReport?
     public var statusBannerMessage: String?
     public var statusBannerIsError: Bool = false
@@ -271,8 +288,8 @@ public final class NetGuardViewModel {
     public var defaultGateway: String = "—"
     public var dnsServers: [String] = []
     public var classificationConfidence: ClassificationConfidence = .unknown
-    private var discoveredWifiDevice: String?
-    private var interfaceScopeMap: [String: QuotaScope] = [:]
+    @ObservationIgnored private var discoveredWifiDevice: String?
+    @ObservationIgnored private var interfaceScopeMap: [String: QuotaScope] = [:]
     public var pingLatencyMs: Double?
     public var pingJitterMs: Double?
     public var packetLossPercent: Double?
@@ -401,12 +418,13 @@ public final class NetGuardViewModel {
         timerTask?.cancel()
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
-                let needsFastTick = await MainActor.run {
-                    guard let self else { return false }
-                    return self.activeVisibleSurfaces > 0 || self.menuBarStyle != .compactQuota
+                let sleepSec: Int = await MainActor.run {
+                    guard let self else { return 5 }
+                    if self.activeVisibleSurfaces > 0 { return 2 }
+                    return self.menuBarStyle == .compactQuota ? 5 : 3
                 }
-                let sleepSec = needsFastTick ? 2 : 5
-                try? await Task.sleep(for: .seconds(sleepSec))
+                // Timer coalescing (400ms tolerance) enables Apple Silicon low-power idle batching
+                try? await Task.sleep(for: .seconds(sleepSec), tolerance: .milliseconds(400))
                 guard !Task.isCancelled else { break }
                 await self?.refreshAsync()
 
@@ -416,9 +434,11 @@ public final class NetGuardViewModel {
                     guard let self else { return (false, false, false, false) }
                     let uiOpen = self.activeVisibleSurfaces > 0
                     let persistDue = now.timeIntervalSince(self.lastPersistAt) >= 60.0
-                    let providerDue = now.timeIntervalSince(self.lastProviderRefreshAt) >= 60.0
+                    let providerInterval: TimeInterval = uiOpen ? 60.0 : 180.0
+                    let providerDue = now.timeIntervalSince(self.lastProviderRefreshAt) >= providerInterval
+                    let powerActive = uiOpen || self.lidGuardEnabled || self.autoFailoverEnabled
                     let powerInterval: TimeInterval = (self.lidGuardEnabled || uiOpen) ? 60.0 : 120.0
-                    let powerDue = now.timeIntervalSince(self.lastPowerCheckAt) >= powerInterval
+                    let powerDue = powerActive && now.timeIntervalSince(self.lastPowerCheckAt) >= powerInterval
                     let probeDue = uiOpen && now.timeIntervalSince(self.lastProbeAt) >= 120.0
                     return (persistDue, providerDue, powerDue, probeDue)
                 }
@@ -450,18 +470,20 @@ public final class NetGuardViewModel {
         }
     }
 
-    /// Reads 64-bit `sysctl` counters and checks snapshot file off `@MainActor` (C3),
+    /// Reads 64-bit `sysctl` counters and checks snapshot file on a single reusable utility queue (zero Task.detached churn),
     /// using POSIX `lstat` so `EACCES`/`EPERM` is never misclassified as absent.
     public func refreshAsync() async {
         let now = Date()
-        let bg = await Task.detached(priority: .utility) { () -> (samples: [RawInterfaceSample], hasSnap: Bool) in
-            let samples = SystemInterfaceReader.readAll(now: now)
-            let snapPath = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".nchu_network_snapshot.json").path
-            var st = stat()
-            let hasSnap = (lstat(snapPath, &st) == 0) || (errno != ENOENT)
-            return (samples, hasSnap)
-        }.value
+        let snapPath = snapshotFilePath
+        let queue = samplerQueue
+        let bg: (samples: [RawInterfaceSample], hasSnap: Bool) = await withCheckedContinuation { cont in
+            queue.async {
+                let samples = SystemInterfaceReader.readAll(now: now)
+                var st = stat()
+                let hasSnap = (lstat(snapPath, &st) == 0) || (errno != ENOENT)
+                cont.resume(returning: (samples, hasSnap))
+            }
+        }
         processSamples(bg.samples, hasPendingSnapshot: bg.hasSnap, at: now)
     }
 
@@ -566,10 +588,15 @@ public final class NetGuardViewModel {
             }
             return Self.formatBytes(activeTotals.rx &+ activeTotals.tx)
         }()
-        if menuBarTitle != nextMenuBarTitle {
+        let titleChanged = (menuBarTitle != nextMenuBarTitle)
+        if titleChanged {
             menuBarTitle = nextMenuBarTitle
         }
-        if menuBarStyle != .compactQuota {
+        if menuBarStyle == .compactQuota {
+            if titleChanged {
+                onMenuBarVisualUpdate?(.compactQuota, nextMenuBarTitle, nil)
+            }
+        } else {
             updateMenuBarImage(rxRate: newRxRate, txRate: newTxRate, quotaTitle: nextMenuBarTitle)
         }
 
@@ -1446,6 +1473,17 @@ public final class NetGuardViewModel {
         refreshNow()
     }
 
+    /// Reads macOS lid state directly via IOKit (`IOPMrootDomain` -> `AppleClamshellState`) with zero subprocess overhead.
+    private static func readClamshellClosedViaIOKit() -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != IO_OBJECT_NULL else { return false }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+            return false
+        }
+        return (prop as? Bool) ?? false
+    }
+
     /// Evaluates active opt-in `ProtectedWorkflow` processes via `WorkflowDetector` and REAL macOS power/idle/audio signals via `PowerStateCoordinator` (A1/A2/A8).
     public func evaluatePowerAndWorkflows() async {
         let now = Date()
@@ -1473,9 +1511,9 @@ public final class NetGuardViewModel {
         }
         activeProtectedWorkflowNames = match.activeWorkflows.map(\.name)
 
-        // A1: Read real macOS clamshell, HID idle, and audio assertion signals off MainActor
-        let ioregOut = (try? await BoundedSubprocess.run("/usr/sbin/ioreg", arguments: ["-r", "-k", "AppleClamshellState", "-d", "4"], timeoutSeconds: 3.0).stdout) ?? ""
-        let clamshellClosed = ioregOut.contains("\"AppleClamshellState\" = Yes")
+        // A1: Read real macOS clamshell directly via IOKit (zero /usr/sbin/ioreg subprocess spawn),
+        // HID idle via CoreGraphics, and audio assertion signals off MainActor
+        let clamshellClosed = Self.readClamshellClosedViaIOKit()
 
         // N3: Check explicit power-assertion lines (PreventUserIdleSystemSleep / DisplaySleep) held by audio daemons
         let pmsetOut = (try? await BoundedSubprocess.run("/usr/bin/pmset", arguments: ["-g", "assertions"], timeoutSeconds: 3.0).stdout) ?? ""
@@ -1783,24 +1821,36 @@ public final class NetGuardViewModel {
         }
     }
 
-    private func updateMenuBarImage(rxRate: Double, txRate: Double, quotaTitle: String) {
+    private func updateMenuBarImage(rxRate: Double, txRate: Double, quotaTitle: String, forceNotify: Bool = false) {
         switch menuBarStyle {
         case .compactQuota:
-            menuBarImage = nil
+            if menuBarImage != nil { menuBarImage = nil }
+            lastSparklineSignature = nil
+            onMenuBarVisualUpdate?(.compactQuota, quotaTitle, nil)
         case .sparklineSpeed:
-            menuBarImage = MenuBarSparklineRenderer.render(
+            if let rendered = MenuBarSparklineRenderer.renderIfChanged(
                 points: sparklineBuffer,
                 txBytesPerSec: txRate,
                 rxBytesPerSec: rxRate,
-                quotaLabel: nil
-            )
+                quotaLabel: nil,
+                previousSignature: forceNotify ? nil : lastSparklineSignature
+            ) {
+                lastSparklineSignature = rendered.signature
+                menuBarImage = rendered.image
+                onMenuBarVisualUpdate?(.sparklineSpeed, quotaTitle, rendered.image)
+            }
         case .sparklineSpeedAndQuota:
-            menuBarImage = MenuBarSparklineRenderer.render(
+            if let rendered = MenuBarSparklineRenderer.renderIfChanged(
                 points: sparklineBuffer,
                 txBytesPerSec: txRate,
                 rxBytesPerSec: rxRate,
-                quotaLabel: quotaTitle
-            )
+                quotaLabel: quotaTitle,
+                previousSignature: forceNotify ? nil : lastSparklineSignature
+            ) {
+                lastSparklineSignature = rendered.signature
+                menuBarImage = rendered.image
+                onMenuBarVisualUpdate?(.sparklineSpeedAndQuota, quotaTitle, rendered.image)
+            }
         }
     }
 

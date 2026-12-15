@@ -5,7 +5,7 @@ import TrafficEngine
 
 struct MenuBarContentView: View {
     @Bindable var viewModel: NetGuardViewModel
-    @Environment(\.openWindow) private var openWindow
+    var onOpenDashboard: ((String) -> Void)?
     @State private var isNetworkCardExpanded: Bool = false
 
     private let downloadBlue = Color(red: 0.14, green: 0.62, blue: 1.0)
@@ -354,7 +354,6 @@ struct MenuBarContentView: View {
 
     private func openDashboard(tab: String) {
         viewModel.requestedDashboardTab = tab
-        openWindow(id: "dashboard")
-        NSApp.activate(ignoringOtherApps: true)
+        onOpenDashboard?(tab)
     }
 }

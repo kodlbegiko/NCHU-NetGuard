@@ -71,7 +71,10 @@ Measured via `ps -o %cpu=,rss=,time= -p <pid>` and macOS `footprint -p <pid>` (w
 |---|---|---|---|---|---|---|
 | Baseline (30s `nettop`/`ps`/probe, 2s unconditional UI redraw) | 20 s (3 s settle, `n=10`) | — | `1.96%` / `13.20%` | `~37 MB` | `84.4 MB` | CPU `<= 0.5%`, RAM `<= 80 MB` |
 | Pass 1 (120s `nettop`, 60s probe, opt-in `ps`) | 30 s (10 s settle, `n=15`) | — | `0.78%` / `2.80%` | `~37 MB` | `79.3 MB` | RAM ✅, CPU 🟡 |
-| **Pass 2 (Adaptive 5s idle polling, `NWPathMonitor`, lazy `URLSession`, suppressed launch window, UI-visibility-gated chart updates, dirty SQLite writes)** | **30.2 s (8 s settle, `n=15`)** | **`0.17%`** (`0.050s / 30.2s`) | **`0.01%` / `0.10%`** | **`20 MB`** | `82.5 MB` (incl. shared frameworks) | **CPU ✅ (`0.17% <= 0.5%`), RAM ✅ (`20 MB <= 80 MB`)** |
+| **Pass 2 (`compactQuota` via SwiftUI `MenuBarExtra`: adaptive 5s idle polling, `NWPathMonitor`, lazy `URLSession`, suppressed launch window, UI-gated charts)** | **30.2 s (8 s settle, `n=15`)** | **`0.17%`** (`0.050s / 30.2s`) | **`0.01%` / `0.10%`** | **`20 MB`** | `82.5 MB` (incl. shared frameworks) | **CPU ✅ (`0.17% <= 0.5%`), RAM ✅ (`20 MB <= 80 MB`)** |
+| Sparkline Pre-Opt (`sparklineSpeed` via SwiftUI `MenuBarExtra`, 2s tick, lazy `NSImage` + `NSBezierPath`) | 20.1 s (8 s settle, `n=20`) | `0.90%` (`0.180s / 20.1s`) | `0.60%` / `4.40%` | `20 MB` | `83.3 MB` | RAM ✅, CPU 🟡 (SwiftUI AutoLayout churn) |
+| **Pass 3 (`sparklineSpeed` via native AppKit `NSStatusItem` + CoreText reusable `CGContext` bitmap + fixed width + lazy Popover/Dashboard teardown + `IOKit` clamshell + reusable `sysctl` pool + 3s coalesced tick)** | **30.38 s (10 s settle, `n=30`)** | **`0.39%`** (`0.120s / 30.38s`) | **`0.22%` / `2.10%`** | **`15 MB`** | **`49.6 MB`** | **CPU ✅ (`0.39% <= 0.5%`), RAM ✅ (`15 MB <= 80 MB`)** |
+| **Pass 3 (`compactQuota` via native AppKit `NSStatusItem` + lazy UI teardown + 5s coalesced tick)** | **20.24 s (8 s settle, `n=20`)** | **`0.05%`** (`0.010s / 20.24s`) | **`0.00%` / `0.00%`** | **`17 MB`** | **`54.2 MB`** | **CPU ✅ (`0.05% <= 0.5%`), RAM ✅ (`17 MB <= 80 MB`)** |
 
 ---
 
