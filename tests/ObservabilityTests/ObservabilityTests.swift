@@ -202,6 +202,17 @@ final class ObservabilityTests: XCTestCase {
         let diffIP = await provider.fetchTop1000(targetIP: "140.120.1.20", now: t0.addingTimeInterval(15))
         XCTAssertEqual(diffIP.observation.freshness, .unknown)
         XCTAssertEqual(diffIP.observation.rxBytes, 0)
+
+        // Bug #14: Within 60s rate-limit window, fetchBlocklist must NOT return IP A's blocked status for IP B!
+        let blockedA = NCHUBlockStatus(isBlocked: true, reason: "P2P", observedAt: t0, freshness: .fresh)
+        await provider.recordBlocklistForTesting(blockedA, targetIP: "140.120.1.10", fetchedAt: t0)
+        let sameIPBlock = await provider.fetchBlocklist(targetIP: "140.120.1.10", now: t0.addingTimeInterval(10))
+        XCTAssertTrue(sameIPBlock.isBlocked)
+        XCTAssertEqual(sameIPBlock.freshness, .fresh)
+
+        let diffIPBlock = await provider.fetchBlocklist(targetIP: "140.120.1.20", now: t0.addingTimeInterval(15))
+        XCTAssertFalse(diffIPBlock.isBlocked)
+        XCTAssertEqual(diffIPBlock.freshness, .unknown)
     }
 
     func testAppTrafficAggregatorComputesUnattributedBucket() {

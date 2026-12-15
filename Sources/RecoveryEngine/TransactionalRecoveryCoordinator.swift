@@ -117,6 +117,7 @@ public actor TransactionalRecoveryCoordinator {
 
         do {
             try await applyRollback(from: pending)
+            try await verifyRollback(against: pending)
             try await snapshotStore.clearPending()
             isInSafeMode = false
             let evt = EventRecord(
@@ -254,28 +255,17 @@ public actor TransactionalRecoveryCoordinator {
         do {
             try await applyAction(request)
             try await verifyPostconditions(request)
-            try await snapshotStore.clearPending()
-
-            let evt = EventRecord(
-                id: UUID().uuidString,
-                timestamp: nowProvider(),
-                category: .network,
-                reason: "Action \(request.action.kind.rawValue) committed and verified",
-                outcome: .succeeded,
-                metadata: ["transactionID": request.transactionID]
-            )
-            eventLog.append(evt)
-            return TransactionResult(outcome: .succeeded, snapshot: snapshot, event: evt, enteredSafeMode: false)
         } catch {
             // 3. Automatic transactional rollback on failure or postcondition mismatch.
             do {
                 try await applyRollback(from: snapshot)
+                try await verifyRollback(against: snapshot)
                 try await snapshotStore.clearPending()
                 let evt = EventRecord(
                     id: UUID().uuidString,
                     timestamp: nowProvider(),
                     category: .recovery,
-                    reason: "Action \(request.action.kind.rawValue) failed (\(error)); rolled back cleanly",
+                    reason: "Action \(request.action.kind.rawValue) failed (\(error)); rolled back and verified cleanly",
                     outcome: .rolledBack,
                     metadata: ["transactionID": request.transactionID]
                 )
@@ -294,6 +284,33 @@ public actor TransactionalRecoveryCoordinator {
                 eventLog.append(evt)
                 return TransactionResult(outcome: .failed, snapshot: snapshot, event: evt, enteredSafeMode: true)
             }
+        }
+
+        // 4. Commit verified: clear pending snapshot separately so clear failure engages Safe Mode without rolling back a verified action (Bug #15)
+        do {
+            try await snapshotStore.clearPending()
+            let evt = EventRecord(
+                id: UUID().uuidString,
+                timestamp: nowProvider(),
+                category: .network,
+                reason: "Action \(request.action.kind.rawValue) committed and verified",
+                outcome: .succeeded,
+                metadata: ["transactionID": request.transactionID]
+            )
+            eventLog.append(evt)
+            return TransactionResult(outcome: .succeeded, snapshot: snapshot, event: evt, enteredSafeMode: false)
+        } catch let clearError {
+            isInSafeMode = true
+            let evt = EventRecord(
+                id: UUID().uuidString,
+                timestamp: nowProvider(),
+                category: .recovery,
+                reason: "Action \(request.action.kind.rawValue) succeeded, but clearing pending snapshot failed (\(clearError)); entered Safe Mode",
+                outcome: .failed,
+                metadata: ["transactionID": request.transactionID]
+            )
+            eventLog.append(evt)
+            return TransactionResult(outcome: .failed, snapshot: snapshot, event: evt, enteredSafeMode: true)
         }
     }
 
@@ -392,6 +409,8 @@ public actor TransactionalRecoveryCoordinator {
             try await adapter.reorderServices(snapshot.serviceOrder)
         }
         for (service, routes) in snapshot.additionalRoutesByService.sorted(by: { $0.key < $1.key }) {
+            let currentRoutes = try? await adapter.currentAdditionalRoutes(service: service)
+            if currentRoutes == routes { continue }
             if routes.isEmpty {
                 try await adapter.clearAdditionalRoutes(service: service)
             } else {
@@ -401,6 +420,23 @@ public actor TransactionalRecoveryCoordinator {
         // Restore previously disabled services so `enableService` rollback never leaves unrelated services enabled (R4)
         for disabledSvc in snapshot.disabledServices {
             try await adapter.disableService(disabledSvc)
+        }
+    }
+
+    private func verifyRollback(against snapshot: RecoverySnapshot) async throws {
+        if !snapshot.serviceOrder.isEmpty {
+            let actualOrder = try await adapter.currentServiceOrder()
+            guard actualOrder == snapshot.serviceOrder else {
+                throw NetGuardError.invalidStateTransition(from: "rollback_order_mismatch", to: snapshot.serviceOrder.joined(separator: ","))
+            }
+        }
+        if !snapshot.disabledServices.isEmpty {
+            let actualDisabled = Set(try await adapter.currentDisabledServices())
+            for svc in snapshot.disabledServices {
+                guard actualDisabled.contains(svc) else {
+                    throw NetGuardError.invalidStateTransition(from: "rollback_service_not_re_disabled", to: svc)
+                }
+            }
         }
     }
 }

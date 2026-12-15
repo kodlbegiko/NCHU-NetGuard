@@ -55,15 +55,16 @@ public enum BoundedSubprocess {
             func get() -> Data { lock.lock(); defer { lock.unlock() }; return value }
         }
 
+        let effectiveTimeout = max(0.05, timeoutSeconds)
         let timedOut = FlagBox()
         let watchdog = DispatchWorkItem {
-            timedOut.setTrue()
             if process.isRunning {
+                timedOut.setTrue()
                 process.terminate()
             }
         }
         DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + max(0.05, timeoutSeconds),
+            deadline: .now() + effectiveTimeout,
             execute: watchdog
         )
 
@@ -83,8 +84,18 @@ public enum BoundedSubprocess {
             group.leave()
         }
 
-        group.wait()
-        process.waitUntilExit()
+        // Wait with a bounded grace window past timeout so a child/grandchild holding FDs open cannot hang forever
+        let waitResult = group.wait(timeout: .now() + effectiveTimeout + 0.5)
+        if waitResult == .timedOut {
+            timedOut.setTrue()
+            if process.isRunning {
+                process.terminate()
+            }
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        } else {
+            process.waitUntilExit()
+        }
         watchdog.cancel()
 
         if timedOut.get() {

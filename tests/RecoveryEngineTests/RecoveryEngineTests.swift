@@ -343,4 +343,29 @@ final class RecoveryEngineTests: XCTestCase {
             }
         }
     }
+
+    func testClearPendingFailureAfterVerifiedCommitEngagesSafeModeWithoutRollingBack() async throws {
+        actor FailingClearStore: RecoverySnapshotStore {
+            var pending: RecoverySnapshot?
+            func save(_ snapshot: RecoverySnapshot) async throws { pending = snapshot }
+            func loadPending() async throws -> RecoverySnapshot? { pending }
+            func clearPending() async throws {
+                throw NetGuardError.snapshotCorrupted(path: "simulated-disk-error")
+            }
+        }
+
+        let adapter = MockNetworkMutationAdapter(services: ["USB LAN", "Wi-Fi"])
+        let store = FailingClearStore()
+        let coordinator = TransactionalRecoveryCoordinator(adapter: adapter, snapshotStore: store)
+
+        let action = NetworkAction(id: "a-commit-clear-fail", kind: .reorderServices, targetService: "Wi-Fi")
+        let res = await coordinator.execute(
+            MutationRequest(action: action, targetOrder: ["Wi-Fi", "USB LAN"], authorized: true, dryRun: false)
+        )
+        // Bug #15: Verified mutation stays committed (NOT rolled back), Safe Mode engages because pending snapshot remains
+        XCTAssertEqual(res.outcome, .failed)
+        XCTAssertTrue(res.enteredSafeMode)
+        let currentOrder = try await adapter.currentServiceOrder()
+        XCTAssertEqual(currentOrder, ["Wi-Fi", "USB LAN"])
+    }
 }

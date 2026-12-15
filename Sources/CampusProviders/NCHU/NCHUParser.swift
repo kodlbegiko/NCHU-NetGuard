@@ -22,6 +22,13 @@ public struct NCHUBlockStatus: Codable, Sendable, Equatable {
     public let reason: String?
     public let observedAt: Date
     public let freshness: DataFreshness
+
+    public init(isBlocked: Bool, reason: String?, observedAt: Date, freshness: DataFreshness) {
+        self.isBlocked = isBlocked
+        self.reason = reason
+        self.observedAt = observedAt
+        self.freshness = freshness
+    }
 }
 
 /// Pure, deterministic HTML parsers for NCHU campus endpoints (ROADMAP R4.5).
@@ -206,6 +213,7 @@ public actor NCHUCampusProvider {
     private var cachedTargetIP: String?
     private var cachedDateKey: String?
     private var cachedBlockStatus: NCHUBlockStatus?
+    private var cachedBlocklistIP: String?
 
     public init(minIntervalSeconds: TimeInterval = 60.0, cacheTTLSeconds: TimeInterval = 300.0) {
         self.minIntervalSeconds = minIntervalSeconds
@@ -308,9 +316,13 @@ public actor NCHUCampusProvider {
     }
 
     /// Rate-limited NCHU IP blocklist check using standard OS TLS validation (NG-001, P0-3).
+    /// Cache is keyed by `targetIP` so changing IP within the rate-limit window never leaks another IP's status (Bug #14).
     public func fetchBlocklist(targetIP: String? = nil, now: Date = Date()) async -> NCHUBlockStatus {
-        if let last = lastBlocklistFetchAt, now.timeIntervalSince(last) < minIntervalSeconds, let cached = cachedBlockStatus {
-            return cached
+        if let last = lastBlocklistFetchAt, now.timeIntervalSince(last) < minIntervalSeconds {
+            if let cached = cachedBlockStatus, cachedBlocklistIP == targetIP {
+                return cached
+            }
+            return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)
         }
         guard let url = URL(string: "https://ipblock.nchu.edu.tw/cblocklist_public.php") else {
             return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)
@@ -323,18 +335,27 @@ public actor NCHUCampusProvider {
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let st = NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)
                 cachedBlockStatus = st
+                cachedBlocklistIP = targetIP
                 return st
             }
             let big5Encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue)))
             let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: big5Encoding) ?? ""
             let st = NCHUHTMLParser.parseBlocklist(html: html, targetIP: targetIP, observedAt: now)
             cachedBlockStatus = st
+            cachedBlocklistIP = targetIP
             return st
         } catch {
             lastBlocklistFetchAt = now
             let st = NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)
             cachedBlockStatus = st
+            cachedBlocklistIP = targetIP
             return st
         }
+    }
+
+    public func recordBlocklistForTesting(_ status: NCHUBlockStatus, targetIP: String?, fetchedAt now: Date) {
+        lastBlocklistFetchAt = now
+        cachedBlockStatus = status
+        cachedBlocklistIP = targetIP
     }
 }
