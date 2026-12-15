@@ -80,7 +80,7 @@ let hasPendingRecovery = FileManager.default.fileExists(atPath: snapshotFileURL(
 
 if args.contains("--json") {
     let payload = CLISnapshotPayload(
-        schemaVersion: NetGuardSchema.currentVersion,
+        schemaVersion: NetGuardSchema.interfaceSnapshotCLIVersion,
         capturedAt: Date(),
         physicalRxBytes: physicalRx,
         physicalTxBytes: physicalTx,

@@ -96,4 +96,19 @@ final class AutomationTests: XCTestCase {
         let idleWithoutAudioProtected = PowerEnvironment(idleSeconds: 900, isAudioActive: false)
         XCTAssertEqual(PowerStateCoordinator.evaluate(environment: idleWithoutAudioProtected, hasProtectedWorkflowActive: true), .normal)
     }
+
+    func testPowerGuardAudioAssertionParser() {
+        let activeOut = """
+        Listed by owning process:
+           pid 241(coreaudiod): [0x00001234] 00:05:10 PreventUserIdleSystemSleep named: "com.apple.audio.context.preventuseridlesleep"
+        """
+        XCTAssertTrue(PowerStateCoordinator.isAudioAssertionActive(pmsetAssertionsOutput: activeOut))
+
+        let passiveOut = """
+        Listed by owning process:
+           pid 241(coreaudiod): [0x00001234] 00:05:10 BackgroundTask named: "com.apple.audio.idle"
+           pid 100(backupd): [0x00005678] 00:01:00 PreventUserIdleSystemSleep named: "Time Machine"
+        """
+        XCTAssertFalse(PowerStateCoordinator.isAudioAssertionActive(pmsetAssertionsOutput: passiveOut))
+    }
 }

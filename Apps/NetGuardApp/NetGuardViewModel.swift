@@ -210,6 +210,9 @@ public final class NetGuardViewModel {
     public var localIPv4: String = "—"
     public var defaultGateway: String = "—"
     public var dnsServers: [String] = []
+    public var classificationConfidence: ClassificationConfidence = .unknown
+    private var discoveredWifiDevice: String?
+    private var interfaceScopeMap: [String: QuotaScope] = [:]
     public var pingLatencyMs: Double?
     public var pingJitterMs: Double?
     public var packetLossPercent: Double?
@@ -316,11 +319,15 @@ public final class NetGuardViewModel {
                 tickCount += 1
                 if tickCount % 15 == 0 {
                     await self?.persistTodayToSQLite()
-                    await self?.sampleAppTraffic()
-                    await self?.probeNetworkQualityAndIdentity()
                     await self?.refreshCampusProviders()
+                }
+                if tickCount % 30 == 0 {
+                    await self?.probeNetworkQualityAndIdentity()
                     await self?.evaluatePowerAndWorkflows()
                     await self?.evaluateAutomatedFailoverIfNeeded()
+                }
+                if tickCount % 60 == 0 {
+                    await self?.sampleAppTraffic()
                 }
             }
         }
@@ -712,7 +719,11 @@ public final class NetGuardViewModel {
         if iface == primaryInterfaceName {
             return selectedProfileChoice.ledgerKey
         }
-        // Secondary physical interfaces stay isolated in "unclassified" so home Wi-Fi never pollutes campusWifi (R6)
+        // R5/Multi-NIC: If a secondary physical interface was independently classified (e.g., simultaneous campus Wi-Fi
+        // alongside wired dorm), credit its own isolated scope ledger; otherwise isolate in unclassified.
+        if let mapped = interfaceScopeMap[iface] {
+            return mapped.rawValue
+        }
         return NetworkProfileChoice.unclassified.ledgerKey
     }
 
@@ -807,7 +818,11 @@ public final class NetGuardViewModel {
             }
         }
 
-        // 2. Local IPv4
+        // 2. Discover Wi-Fi BSD device & local IPv4
+        if discoveredWifiDevice == nil {
+            discoveredWifiDevice = try? await networkAdapter.discoverWiFiDeviceName()
+        }
+        let wifiDev = discoveredWifiDevice ?? "en0"
         var ip = "—"
         if iface != "—" {
             let ipOut = await runBounded("/usr/sbin/ipconfig", ["getifaddr", iface], timeout: 3.0)
@@ -815,9 +830,10 @@ public final class NetGuardViewModel {
             if !ipOut.isEmpty { ip = ipOut }
         }
 
-        // 3. DNS servers from /etc/resolv.conf (read off MainActor per N1)
-        let dnsList: [String] = await Task.detached(priority: .utility) {
+        // 3. DNS servers & search domains from /etc/resolv.conf (read off MainActor per N1)
+        let resolvInfo: (servers: [String], domains: [String]) = await Task.detached(priority: .utility) {
             var servers: [String] = []
+            var domains: [String] = []
             if let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
                 for line in resolv.components(separatedBy: .newlines) {
                     let t = line.trimmingCharacters(in: .whitespaces)
@@ -826,47 +842,42 @@ public final class NetGuardViewModel {
                         if !addr.isEmpty && !servers.contains(addr) {
                             servers.append(addr)
                         }
-                    }
-                }
-            }
-            return servers
-        }.value
-
-        // 4. Bounded Ping probe (try 1.1.1.1 first, fallback to dynamically discovered gateway)
-        func probePing(target: String) async -> (avg: Double?, jitter: Double?, loss: Double?) {
-            let pingOut = await runBounded("/sbin/ping", ["-c", "3", "-i", "0.2", "-W", "1000", target], timeout: 5.0)
-            var avgMs: Double?
-            var jitterMs: Double?
-            var lossPct: Double?
-            for line in pingOut.components(separatedBy: .newlines) {
-                if line.contains("packet loss") {
-                    if let range = line.range(of: #"(\d+(?:\.\d+)?)% packet loss"#, options: .regularExpression) {
-                        let matched = String(line[range]).replacingOccurrences(of: "% packet loss", with: "")
-                        lossPct = Double(matched)
-                    }
-                } else if line.contains("round-trip") || line.contains("rtt") {
-                    let parts = line.components(separatedBy: "=")
-                    if parts.count >= 2 {
-                        let metrics = parts[1]
-                            .trimmingCharacters(in: .whitespaces)
-                            .components(separatedBy: " ").first?
-                            .components(separatedBy: "/") ?? []
-                        if metrics.count >= 4 {
-                            avgMs = Double(metrics[1])
-                            jitterMs = Double(metrics[3])
+                    } else if t.hasPrefix("search ") || t.hasPrefix("domain ") {
+                        let parts = t.split(separator: " ").dropFirst().map(String.init)
+                        for d in parts where !d.isEmpty && !domains.contains(d) {
+                            domains.append(d)
                         }
                     }
                 }
             }
-            return (avgMs, jitterMs, lossPct)
+            return (servers, domains)
+        }.value
+        let dnsList = resolvInfo.servers
+        let dnsDomains = resolvInfo.domains
+
+        // Optional Wi-Fi SSID (gracefully nil if macOS redacts or Wi-Fi is off)
+        let wifiSSID: String? = await {
+            let out = await runBounded("/usr/sbin/networksetup", ["-getairportnetwork", wifiDev], timeout: 2.5)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if out.hasPrefix("Current Wi-Fi Network:") {
+                let name = out.replacingOccurrences(of: "Current Wi-Fi Network:", with: "").trimmingCharacters(in: .whitespaces)
+                return name.isEmpty ? nil : name
+            }
+            return nil
+        }()
+
+        // 4. Bounded Ping probe (try 1.1.1.1 first, fallback to dynamically discovered gateway)
+        func probePing(target: String) async -> PingMetrics {
+            let pingOut = await runBounded("/sbin/ping", ["-c", "3", "-i", "0.2", "-W", "1000", target], timeout: 5.0)
+            return PingOutputParser.parse(pingOut)
         }
 
         var pingRes = await probePing(target: "1.1.1.1")
-        if pingRes.avg == nil && gw != "—" {
+        if pingRes.averageLatencyMs == nil && gw != "—" {
             pingRes = await probePing(target: gw)
         }
 
-        let info = (iface: iface, ip: ip, gw: gw, dns: dnsList, ping: pingRes.avg, jitter: pingRes.jitter, loss: pingRes.loss)
+        let info = (iface: iface, ip: ip, gw: gw, dns: dnsList, ping: pingRes.averageLatencyMs, jitter: pingRes.jitterMs, loss: pingRes.packetLossPercent)
 
         let ipChanged = (localIPv4 != info.ip && localIPv4 != "—")
         let gwChanged = (defaultGateway != info.gw && defaultGateway != "—")
@@ -896,17 +907,27 @@ public final class NetGuardViewModel {
         )
         linkQualityScore = qualityEvaluator.score(probeSample)
 
-        // Auto-classify network profile from real interface + IPv4 unless user manually overrode
+        // R5: Evidence-based primary interface classification (confirmed vs inferred)
+        let primaryClassification = NetworkClassifier.classify(
+            InterfaceIdentityInput(
+                interfaceName: info.iface,
+                isWifiInterface: info.iface == wifiDev,
+                ipv4: info.ip == "—" ? nil : info.ip,
+                gateway: info.gw == "—" ? nil : info.gw,
+                dnsServers: dnsList,
+                dnsSearchDomains: dnsDomains,
+                wifiSSID: info.iface == wifiDev ? wifiSSID : nil
+            )
+        )
+        classificationConfidence = primaryClassification.confidence
+
         if !hasManualProfileOverride {
             let inferred: NetworkProfileChoice
-            if info.ip.hasPrefix("140.120.") && info.iface != "en0" && info.iface != "—" {
-                inferred = .nchuDormWired
-            } else if info.iface == "en0" && (info.ip.hasPrefix("10.10.") || info.ip.hasPrefix("140.120.")) {
-                inferred = .nchuCampusWifi
-            } else if info.ip != "—" {
-                inferred = .externalUnmetered
-            } else {
-                inferred = .unclassified
+            switch primaryClassification.scope {
+            case .dormWired: inferred = .nchuDormWired
+            case .campusWifi: inferred = .nchuCampusWifi
+            case .externalUnmetered: inferred = .externalUnmetered
+            case .unclassified: inferred = .unclassified
             }
             if selectedProfileChoice != inferred {
                 isApplyingAutoClassification = true
@@ -914,6 +935,33 @@ public final class NetGuardViewModel {
                 isApplyingAutoClassification = false
             }
         }
+
+        // Independently classify active secondary physical NICs (e.g., simultaneous wired dorm + campus Wi-Fi)
+        var nextScopeMap: [String: QuotaScope] = [:]
+        let secondaryPhysicals = interfaceSummaries
+            .filter { $0.kind.isCountedInPhysicalTotal && $0.interfaceName != info.iface }
+            .map(\.interfaceName)
+        for secName in secondaryPhysicals {
+            let secIP = await runBounded("/usr/sbin/ipconfig", ["getifaddr", secName], timeout: 2.0)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !secIP.isEmpty else { continue }
+            let secIsWifi = (secName == wifiDev)
+            let secResult = NetworkClassifier.classify(
+                InterfaceIdentityInput(
+                    interfaceName: secName,
+                    isWifiInterface: secIsWifi,
+                    ipv4: secIP,
+                    gateway: nil,
+                    dnsServers: dnsList,
+                    dnsSearchDomains: dnsDomains,
+                    wifiSSID: secIsWifi ? wifiSSID : nil
+                )
+            )
+            if secResult.scope != .unclassified {
+                nextScopeMap[secName] = secResult.scope
+            }
+        }
+        interfaceScopeMap = nextScopeMap
         refreshNow()
     }
 
@@ -1149,40 +1197,7 @@ public final class NetGuardViewModel {
         isRunningAutomationStep = true
         defer { isRunningAutomationStep = false }
 
-        enum QuarantineOutcome: Sendable, Equatable {
-            case missing
-            case quarantined
-            case failed(String)
-        }
-
-        let outcome: QuarantineOutcome = await Task.detached(priority: .utility) {
-            let home = FileManager.default.homeDirectoryForCurrentUser
-            let snapURL = home.appendingPathComponent(".nchu_network_snapshot.json")
-            // Distinguish ENOENT (truly absent) from EACCES/EPERM (inaccessible directory) via lstat
-            var st = stat()
-            if lstat(snapURL.path, &st) != 0 {
-                let err = errno
-                if err == ENOENT {
-                    return .missing
-                }
-                let errStr = String(cString: strerror(err))
-                return .failed("cannot inspect snapshot (\(errStr), errno=\(err))")
-            }
-            let stamp = Int(Date().timeIntervalSince1970)
-            let quarantineURL = home.appendingPathComponent(".nchu_network_snapshot.corrupted-\(stamp).json")
-            do {
-                try FileManager.default.moveItem(at: snapURL, to: quarantineURL)
-                return .quarantined
-            } catch let moveError {
-                do {
-                    try FileManager.default.removeItem(at: snapURL)
-                    return .quarantined
-                } catch let removeError {
-                    return .failed("move failed (\(moveError.localizedDescription)); remove failed (\(removeError.localizedDescription))")
-                }
-            }
-        }.value
-
+        let outcome = await snapshotStore.quarantineCorruptedFile()
         switch outcome {
         case .failed(let detail):
             isInSafeMode = true
@@ -1202,7 +1217,7 @@ public final class NetGuardViewModel {
                 "Failed to quarantine or remove corrupted snapshot; Safe Mode retained: \(detail)"
             )
             refreshNow()
-        case .quarantined, .missing:
+        case .quarantined(let backupPath):
             _ = await recoveryCoordinator.exitSafeModeManually()
             isInSafeMode = await recoveryCoordinator.isInSafeMode
             hasPendingRecoverySnapshot = false
@@ -1211,12 +1226,30 @@ public final class NetGuardViewModel {
                     id: UUID().uuidString,
                     timestamp: Date(),
                     category: .recovery,
-                    reason: (outcome == .quarantined) ? "Quarantined corrupted recovery snapshot and cleared Safe Mode" : "Cleared Safe Mode (no snapshot file on disk)",
+                    reason: backupPath != nil
+                        ? "Quarantined corrupted recovery snapshot and cleared Safe Mode"
+                        : "Removed corrupted recovery snapshot and cleared Safe Mode",
                     outcome: .observed
                 )
             )
             statusBannerIsError = false
             statusBannerMessage = t("已隔離損毀快照並解除 Safe Mode。", "Quarantined corrupted snapshot and cleared Safe Mode.")
+            refreshNow()
+        case .missing:
+            _ = await recoveryCoordinator.exitSafeModeManually()
+            isInSafeMode = await recoveryCoordinator.isInSafeMode
+            hasPendingRecoverySnapshot = false
+            appendEvent(
+                EventRecord(
+                    id: UUID().uuidString,
+                    timestamp: Date(),
+                    category: .recovery,
+                    reason: "Cleared Safe Mode (no snapshot file on disk)",
+                    outcome: .observed
+                )
+            )
+            statusBannerIsError = false
+            statusBannerMessage = t("磁碟無待處理快照，已解除 Safe Mode。", "No snapshot file found on disk; Safe Mode cleared.")
             refreshNow()
         }
     }
@@ -1248,22 +1281,27 @@ public final class NetGuardViewModel {
     public func evaluatePowerAndWorkflows() async {
         let now = Date()
         let workflows = protectedWorkflows
-        // A8: Use full command-line args (`pid=,args=`) so node/python-hosted tools like codex match accurately
-        let psOut = (try? await BoundedSubprocess.run("/bin/ps", arguments: ["-axo", "pid=,args="], timeoutSeconds: 4.0).stdout) ?? ""
-        var processes: [ProcessDescriptor] = []
-        for line in psOut.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { continue }
-            let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-            if parts.count == 2, let pid = Int32(parts[0]) {
-                let cmdLine = String(parts[1])
-                let firstToken = cmdLine.split(separator: " ").first.map(String.init) ?? cmdLine
-                let name = URL(fileURLWithPath: firstToken).lastPathComponent
-                processes.append(ProcessDescriptor(pid: pid, name: name, commandLine: cmdLine))
+        let hasOptInWorkflow = workflows.contains(where: { $0.isActive(at: now) })
+        let match: WorkflowMatchResult
+        if hasOptInWorkflow {
+            // A8: Use full command-line args (`pid=,args=`) only when at least one workflow is opted-in
+            let psOut = (try? await BoundedSubprocess.run("/bin/ps", arguments: ["-axo", "pid=,args="], timeoutSeconds: 4.0).stdout) ?? ""
+            var processes: [ProcessDescriptor] = []
+            for line in psOut.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty else { continue }
+                let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+                if parts.count == 2, let pid = Int32(parts[0]) {
+                    let cmdLine = String(parts[1])
+                    let firstToken = cmdLine.split(separator: " ").first.map(String.init) ?? cmdLine
+                    let name = URL(fileURLWithPath: firstToken).lastPathComponent
+                    processes.append(ProcessDescriptor(pid: pid, name: name, commandLine: cmdLine))
+                }
             }
+            match = WorkflowDetector.match(processes: processes, workflows: workflows, at: now)
+        } else {
+            match = WorkflowDetector.match(processes: [], workflows: workflows, at: now)
         }
-
-        let match = WorkflowDetector.match(processes: processes, workflows: workflows, at: now)
         activeProtectedWorkflowNames = match.activeWorkflows.map(\.name)
 
         // A1: Read real macOS clamshell, HID idle, and audio assertion signals off MainActor
@@ -1272,12 +1310,7 @@ public final class NetGuardViewModel {
 
         // N3: Check explicit power-assertion lines (PreventUserIdleSystemSleep / DisplaySleep) held by audio daemons
         let pmsetOut = (try? await BoundedSubprocess.run("/usr/bin/pmset", arguments: ["-g", "assertions"], timeoutSeconds: 3.0).stdout) ?? ""
-        let audioActive = pmsetOut.components(separatedBy: .newlines).contains { line in
-            let l = line.lowercased()
-            let holdsSleepAssertion = l.contains("preventuseridle")
-            let isAudioProcess = l.contains("coreaudiod") || l.contains("audio")
-            return holdsSleepAssertion && isAudioProcess
-        }
+        let audioActive = PowerStateCoordinator.isAudioAssertionActive(pmsetAssertionsOutput: pmsetOut)
 
         let idleSeconds: Double = {
             if let anyEvent = CGEventType(rawValue: ~0) {
@@ -1433,49 +1466,21 @@ public final class NetGuardViewModel {
                 arguments: ["-c", "3", "-i", "0.2", "-W", "1000", "-b", wifiDev, "1.1.1.1"],
                 timeoutSeconds: 4.5
             )
-            let pingOut = pingRes?.stdout ?? ""
-            var fbAvgMs: Double?
-            var fbLossPct: Double?
-            for line in pingOut.components(separatedBy: .newlines) {
-                if line.contains("packet loss") {
-                    if let range = line.range(of: #"(\d+(?:\.\d+)?)% packet loss"#, options: .regularExpression) {
-                        let matched = String(line[range]).replacingOccurrences(of: "% packet loss", with: "")
-                        fbLossPct = Double(matched)
-                    }
-                } else if line.contains("round-trip") || line.contains("rtt") {
-                    let parts = line.components(separatedBy: "=")
-                    if parts.count >= 2 {
-                        let metrics = parts[1]
-                            .trimmingCharacters(in: .whitespaces)
-                            .components(separatedBy: " ").first?
-                            .components(separatedBy: "/") ?? []
-                        if metrics.count >= 2 {
-                            fbAvgMs = Double(metrics[1])
-                        }
-                    }
-                }
-            }
-            let fallbackSample = LinkProbeSample(
+            let metrics = PingOutputParser.parse(pingRes?.stdout ?? "")
+            let fbEval = PingOutputParser.evaluateFallbackHealth(
                 interfaceName: wifiDev,
-                reachable: (pingRes?.exitCode == 0) && fbAvgMs != nil,
-                latencyMs: fbAvgMs,
-                packetLossRatio: (fbLossPct ?? 100.0) / 100.0,
-                probeBytesUsed: 192,
+                exitCode: pingRes?.exitCode ?? -1,
+                metrics: metrics,
+                evaluator: qualityEvaluator,
                 sampledAt: now
             )
-            let fallbackQuality = qualityEvaluator.score(fallbackSample)
-            let fallbackHealthy = fallbackSample.reachable
-                && fallbackQuality.reachability == .reachable
-                && fallbackQuality.score >= 50
-                && (fbLossPct ?? 100.0) <= 25.0
-                && (fbAvgMs ?? 9999.0) <= 250.0
-            guard fallbackHealthy else {
+            guard fbEval.healthy else {
                 let reasonStr = String(
                     format: "Skipped failover: fallback Wi-Fi (%@) quality insufficient (score=%d, latency=%@, loss=%.0f%%)",
                     wifiDev,
-                    fallbackQuality.score,
-                    fbAvgMs.map { String(format: "%.1fms", $0) } ?? "n/a",
-                    fbLossPct ?? 100.0
+                    fbEval.score.score,
+                    metrics.averageLatencyMs.map { String(format: "%.1fms", $0) } ?? "n/a",
+                    metrics.packetLossPercent ?? 100.0
                 )
                 let evt = EventRecord(
                     id: UUID().uuidString,

@@ -97,4 +97,86 @@ final class NetworkEngineTests: XCTestCase {
         let orderAfterMandatory = try await adapter.currentServiceOrder()
         XCTAssertEqual(orderAfterMandatory, ["Wi-Fi", "USB LAN"])
     }
+
+    func testNetworkClassifierDistinguishesConfirmedInferredAndNonCampus10x() {
+        // Confirmed NCHU dorm wired (140.120 + NCHU DNS)
+        let dormConfirmed = NetworkClassifier.classify(
+            InterfaceIdentityInput(
+                interfaceName: "en5",
+                isWifiInterface: false,
+                ipv4: "140.120.1.50",
+                gateway: "140.120.1.254",
+                dnsServers: ["140.120.1.2"],
+                dnsSearchDomains: ["nchu.edu.tw"]
+            )
+        )
+        XCTAssertEqual(dormConfirmed.scope, .dormWired)
+        XCTAssertEqual(dormConfirmed.confidence, .confirmed)
+
+        // Confirmed campus Wi-Fi via SSID
+        let wifiSSID = NetworkClassifier.classify(
+            InterfaceIdentityInput(
+                interfaceName: "en0",
+                isWifiInterface: true,
+                ipv4: "10.10.5.22",
+                dnsServers: ["1.1.1.1"],
+                wifiSSID: "NCHU-WiFi"
+            )
+        )
+        XCTAssertEqual(wifiSSID.scope, .campusWifi)
+        XCTAssertEqual(wifiSSID.confidence, .confirmed)
+
+        // Café / corporate 10.10.x Wi-Fi with non-NCHU DNS and no campus SSID must NOT be misclassified as campusWifi
+        let cafeWifi = NetworkClassifier.classify(
+            InterfaceIdentityInput(
+                interfaceName: "en0",
+                isWifiInterface: true,
+                ipv4: "10.10.0.42",
+                dnsServers: ["10.10.0.1"],
+                wifiSSID: "CoffeeShop-5G"
+            )
+        )
+        XCTAssertEqual(cafeWifi.scope, .externalUnmetered)
+        XCTAssertEqual(cafeWifi.confidence, .confirmed)
+
+        // No IPv4 -> unclassified
+        let noIP = NetworkClassifier.classify(
+            InterfaceIdentityInput(interfaceName: "en5", isWifiInterface: false, ipv4: nil)
+        )
+        XCTAssertEqual(noIP.scope, .unclassified)
+        XCTAssertEqual(noIP.confidence, .unknown)
+    }
+
+    func testPingOutputParserAndFallbackQualityGate() {
+        let healthyOut = """
+        3 packets transmitted, 3 packets received, 0.0% packet loss
+        round-trip min/avg/max/stddev = 8.1/10.5/13.2/1.9 ms
+        """
+        let healthyMetrics = PingOutputParser.parse(healthyOut)
+        XCTAssertEqual(healthyMetrics.averageLatencyMs ?? 0, 10.5, accuracy: 0.01)
+        XCTAssertEqual(healthyMetrics.jitterMs ?? 0, 1.9, accuracy: 0.01)
+        XCTAssertEqual(healthyMetrics.packetLossPercent ?? -1, 0.0, accuracy: 0.01)
+        XCTAssertTrue(PingOutputParser.evaluateFallbackHealth(interfaceName: "en0", exitCode: 0, metrics: healthyMetrics).healthy)
+
+        // 1 of 3 packets dropped (33.3% > 25%) -> blocked
+        let lossOut = """
+        3 packets transmitted, 2 packets received, 33.3% packet loss
+        round-trip min/avg/max/stddev = 9.0/12.0/15.0/2.0 ms
+        """
+        XCTAssertFalse(PingOutputParser.evaluateFallbackHealth(interfaceName: "en0", exitCode: 0, metrics: PingOutputParser.parse(lossOut)).healthy)
+
+        // High latency (320 ms > 250 ms) -> blocked
+        let slowOut = """
+        3 packets transmitted, 3 packets received, 0.0% packet loss
+        round-trip min/avg/max/stddev = 300.0/320.0/350.0/10.0 ms
+        """
+        XCTAssertFalse(PingOutputParser.evaluateFallbackHealth(interfaceName: "en0", exitCode: 0, metrics: PingOutputParser.parse(slowOut)).healthy)
+
+        // Missing RTT stats -> blocked
+        let missingOut = "3 packets transmitted, 3 packets received, 0.0% packet loss\n"
+        XCTAssertFalse(PingOutputParser.evaluateFallbackHealth(interfaceName: "en0", exitCode: 0, metrics: PingOutputParser.parse(missingOut)).healthy)
+
+        // Non-zero exit code -> blocked
+        XCTAssertFalse(PingOutputParser.evaluateFallbackHealth(interfaceName: "en0", exitCode: 2, metrics: healthyMetrics).healthy)
+    }
 }

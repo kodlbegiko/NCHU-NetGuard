@@ -61,4 +61,15 @@ public enum PowerStateCoordinator {
 
         return .normal
     }
+
+    /// Parses `pmset -g assertions` output and returns `true` only when an audio daemon holds an active
+    /// `PreventUserIdleSystemSleep` or `PreventUserIdleDisplaySleep` assertion (N3).
+    public static func isAudioAssertionActive(pmsetAssertionsOutput: String) -> Bool {
+        pmsetAssertionsOutput.components(separatedBy: .newlines).contains { line in
+            let l = line.lowercased()
+            let holdsSleepAssertion = l.contains("preventuseridle")
+            let isAudioProcess = l.contains("coreaudiod") || l.contains("audio")
+            return holdsSleepAssertion && isAudioProcess
+        }
+    }
 }

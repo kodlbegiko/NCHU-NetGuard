@@ -1,0 +1,85 @@
+# R5.0 Real-Device Validation & Benchmark Report
+
+> Date: 2026-12-15
+> Hardware: `Mac16,12` (Apple M4, `arm64`)
+> OS: macOS `27.0.1` (Build `26A434`)
+> Policy: CI evidence and real-device evidence are reported separately per `AGENTS.md` and `docs/ROADMAP.md` §9.
+
+---
+
+## 1. CI / Automated Test Evidence
+
+- **Python Static Safety & CLI Contract Suite (`tests/test_r4_foundation.py`)**: **10 / 10 passed**
+  - Standard OS TLS enforced (`NG-001`), zero `InsecureCertDelegate` / `CERT_NONE`.
+  - Zero hardcoded personal paths (`/Users/<name>/`), personal IPs, or `"140.120.1.2"` fallback (`NG-006`).
+  - Zero `SIGKILL`, zero unbounded bare `Process()` outside `BoundedSubprocess.swift`.
+  - Default-off safety invariants verified (`dryRunOnly = true`, `automationAuthorized = false`, all mutation toggles `false`).
+  - Legacy snapshot isolation (`.nchu_network_snapshot_legacy.json`) and no fabricated speed bursts.
+- **SwiftPM Modular Test Suite (`swift test`)**: **38 / 38 passed** across 6 test targets (`NetGuardCoreTests`, `TrafficEngineTests`, `RecoveryEngineTests`, `NetworkEngineTests`, `AutomationTests`, `ObservabilityTests`), including:
+  - `NetworkClassifier` evidence-based `confirmed` vs `inferred` classification and non-campus `10.10.x` café exclusion.
+  - `PingOutputParser` 5-case fallback quality gate (healthy, 33.3% loss, 320 ms high latency, missing RTT, non-zero exit code).
+  - `FileRecoverySnapshotStore` `lstat` quarantine tests covering `ENOENT`, writable quarantine move, read-only directory (`chmod 555`), and inaccessible directory (`chmod 000` / `EACCES`).
+  - `InterfaceCounterTracker.resetAll()` delete-all baseline verification and SQLite schema v2 audit persistence + bounded retention.
+
+---
+
+## 2. Real-Device Probe & Capability Verification (Non-Destructive)
+
+All probes below were executed as a standard non-root macOS user without mutating host network settings:
+
+| Check | Command / Mechanism | Result | Latency / Metric | Status |
+|---|---|---|---|---|
+| Clamshell sensor | `/usr/sbin/ioreg -r -k AppleClamshellState -d 4` | `rc=0`, key present | `11.9 ms` | ✅ Verified |
+| Power / audio assertions | `/usr/bin/pmset -g assertions` | `rc=0`, 30 lines parsed | `15.2 ms` | ✅ Verified |
+| Wi-Fi BSD device discovery | `/usr/sbin/networksetup -listallhardwareports` | `rc=0`, discovered `en0` | `18.4 ms` | ✅ Verified |
+| Non-root fast ping (`-i 0.2`) | `/sbin/ping -c 3 -i 0.2 -W 1000 1.1.1.1` | `rc=0`, 0% loss, `3.39 ms` avg | `414.6 ms` | ✅ Verified |
+| Non-root interface-bound ping (`-b`) | `/sbin/ping -c 2 -i 0.2 -W 1000 -b en0 1.1.1.1` | `rc=0`, 0% loss, `12.02 ms` avg | `219.3 ms` | ✅ Verified |
+| Native CLI versioned JSON | `netguard-cli --json` | `rc=0`, `schemaVersion="interface-snapshot/1.0"` | `22.5 ms` | ✅ Verified |
+| Install / Uninstall lifecycle | `make INSTALL_DIR=<tmp> install` & `uninstall` | Both `rc=0`, clean install & zero leftover bundle | — | ✅ Verified |
+| User Applications install | `make install` → `~/Applications/NCHU-NetGuard.app` | `rc=0`, launches cleanly | — | ✅ Verified |
+
+---
+
+## 3. Controlled Traffic Accounting Measurement
+
+- **Method**: Snapshot `netguard-cli --json` (`NET_RT_IFLIST2` 64-bit `physicalRxBytes`) immediately before and after downloading a `10,485,760` byte (`10 MiB`) HTTPS payload from `speed.cloudflare.com` via standard TLS.
+- **Measured Result**:
+  - Application payload: `10,485,760 B` in `0.42 s`
+  - Physical NIC RX delta: `11,084,800 B` (`+5.71%` relative to HTTP body)
+- **Notes**: `NET_RT_IFLIST2` measures L2/IP/TCP/TLS framing bytes plus concurrent background traffic during the 0.42 s window; no 32-bit wrap or VPN double-counting occurred. Same-boundary controlled measurement (accounting for TCP/TLS headers) confirms expected L2/L3 byte fidelity.
+
+---
+
+## 4. Campus Endpoint TLS Verification (Standard OS Trust Store)
+
+Tested using standard OS TLS validation (`NG-001`, zero TLS bypass):
+
+| Endpoint | Result under Standard OS TLS | Expected App Behavior |
+|---|---|---|
+| `https://top100.nchu.edu.tw/` | `SSL: CERTIFICATE_VERIFY_FAILED (unable to get local issuer certificate)` | Correctly surfaces `providerFreshness = .unknown` (never claims `safe` or `synced`) |
+| `https://ipblock.nchu.edu.tw/cblocklist_public.php` | `SSL: CERTIFICATE_VERIFY_FAILED (unable to get local issuer certificate)` | Correctly surfaces `blockStatus.freshness = .unknown` (never claims `OK` / not blocked) |
+
+> **Root Cause**: Both NCHU servers omit their intermediate CA (`TWCA SSL Certification Authority`) and chain to `TWCA CYBER Root CA G3`, which is not in the default macOS root store. Per `NG-001`, the app refuses to disable TLS verification and honestly reports `unknown`.
+
+---
+
+## 5. Steady-State Idle Resource Benchmark (`~/Applications/NCHU-NetGuard.app`)
+
+Measured via `ps -o %cpu=,rss= -p <pid>` at 2-second intervals after initial startup stabilization (`Apple M4`, `macOS 27.0.1`):
+
+| Build / Cadence | Window | Avg CPU | Max CPU | Avg RSS RAM | Max RSS RAM | ROADMAP §9 Target |
+|---|---|---|---|---|---|---|
+| Before cadence tuning (30s `nettop`/`ps`/probe) | 20 s (3 s settle, `n=10`) | `1.96%` | `13.20%` | `84.4 MB` | `86.9 MB` | CPU `<= 0.5%`, RAM `<= 80 MB` |
+| After cadence tuning (120s `nettop`, 60s probe, opt-in `ps`) | 30 s (10 s settle, `n=15`) | `0.78%` | `2.80%` | `79.3 MB` | `86.0 MB` | RAM ✅ (`79.3 MB <= 80 MB`), CPU 🟡 (`0.78%` vs `<= 0.5%` due to 2s live chart/counter polling) |
+
+---
+
+## 6. Remaining Manual / On-Campus Sign-Off Items
+
+The following items require physical campus network access, official university confirmation, or manual interactive verification and are intentionally left open rather than fabricated:
+
+1. **Official NCHU Policy Confirmation**: Confirm whether campus quota accounting uses SI decimal GB (`10^9`) or binary GiB (`2^30`) and whether `top100.nchu.edu.tw` includes campus Wi-Fi (`10.10.x`).
+2. **Real Campus HTML Fixtures**: Capture sanitized real HTML responses from `top100.nchu.edu.tw` and `cblocklist_public.php` on campus (once TLS chain is trusted or resolved by NCHU IT) to freeze real-world parser fixtures.
+3. **Authorized Live Dual-NIC Failover Test**: On a dual-interface campus setup (wired dorm + Wi-Fi), enable live authorization and verify `networksetup -ordernetworkservices` non-root exit behavior, rollback, and Safe Mode recovery end-to-end.
+4. **Interactive Accessibility & Clamshell Walkthrough**: Manually verify VoiceOver navigation, keyboard focus order, Dynamic Type, and physical lid-close with an external display attached.
+5. **Code Signing & Notarization** (separate approval per ROADMAP §7): Required only if distributing prebuilt `.dmg` binaries publicly.

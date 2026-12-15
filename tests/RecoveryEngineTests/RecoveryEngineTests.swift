@@ -286,4 +286,61 @@ final class RecoveryEngineTests: XCTestCase {
             }
         }
     }
+
+    func testQuarantineCorruptedFileDistinguishesMissingSuccessReadOnlyAndInaccessibleDir() async throws {
+        let fm = FileManager.default
+        let baseDir = fm.temporaryDirectory.appendingPathComponent("netguard-quarantine-\(UUID().uuidString)")
+        try fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: baseDir.path)
+            try? fm.removeItem(at: baseDir)
+        }
+
+        let snapURL = baseDir.appendingPathComponent(".nchu_network_snapshot.json")
+        let store = FileRecoverySnapshotStore(fileURL: snapURL)
+
+        // 1. Truly missing (ENOENT) -> .missing
+        let missingRes = await store.quarantineCorruptedFile(timestamp: 100)
+        XCTAssertEqual(missingRes, .missing)
+
+        // 2. Writable dir with corrupted file -> .quarantined (moved aside)
+        try "{corrupt".write(to: snapURL, atomically: true, encoding: .utf8)
+        let okRes = await store.quarantineCorruptedFile(timestamp: 101)
+        if case .quarantined(let backupPath) = okRes {
+            XCTAssertNotNil(backupPath)
+            XCTAssertFalse(fm.fileExists(atPath: snapURL.path))
+        } else {
+            XCTFail("Expected .quarantined, got \(okRes)")
+        }
+
+        // 3. Read-only directory (0o555) -> move & remove both fail -> .failed (file preserved)
+        try "{corrupt2".write(to: snapURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: baseDir.path)
+        let roRes = await store.quarantineCorruptedFile(timestamp: 102)
+        if case .failed = roRes {
+            // Expected
+        } else {
+            XCTFail("Expected .failed in read-only directory, got \(roRes)")
+        }
+
+        // 4. Inaccessible directory (0o000 -> EACCES) -> .failed (NOT .missing!) and loadPending throws
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: baseDir.path)
+        let eaccesRes = await store.quarantineCorruptedFile(timestamp: 103)
+        if case .failed(let detail) = eaccesRes {
+            XCTAssertTrue(detail.contains("cannot inspect snapshot"), "Unexpected detail: \(detail)")
+        } else {
+            XCTFail("Expected .failed on EACCES directory, got \(eaccesRes)")
+        }
+
+        do {
+            _ = try await store.loadPending()
+            XCTFail("Expected loadPending() to throw on EACCES directory")
+        } catch let err as NetGuardError {
+            if case .snapshotCorrupted = err {
+                // Expected
+            } else {
+                XCTFail("Unexpected NetGuardError: \(err)")
+            }
+        }
+    }
 }

@@ -254,6 +254,15 @@ struct MainDashboardView: View {
                                 return downloadBlue
                             }()
                             StatusPill(text: modePillText, tint: modePillTint)
+                            let confLabel: String = {
+                                switch viewModel.classificationConfidence {
+                                case .confirmed: return viewModel.t("分類已確認", "Confirmed")
+                                case .inferred: return viewModel.t("分類推論", "Inferred")
+                                case .unknown: return viewModel.t("未確認", "Unverified")
+                                }
+                            }()
+                            let confTint: Color = viewModel.classificationConfidence == .confirmed ? safeEmerald : (viewModel.classificationConfidence == .inferred ? totalIndigo : warnAmber)
+                            StatusPill(text: confLabel, tint: confTint)
                             if viewModel.hasPendingRecoverySnapshot && !viewModel.isInSafeMode {
                                 StatusPill(text: viewModel.t("待復原快照", "Pending Snapshot"), tint: dangerRed)
                             }

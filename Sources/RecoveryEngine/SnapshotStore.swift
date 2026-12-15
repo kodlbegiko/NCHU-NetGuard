@@ -7,6 +7,12 @@ public protocol RecoverySnapshotStore: Sendable {
     func clearPending() async throws
 }
 
+public enum SnapshotQuarantineResult: Sendable, Equatable {
+    case missing
+    case quarantined(backupPath: String?)
+    case failed(String)
+}
+
 /// Atomic file-backed snapshot store for crash recovery across process restarts.
 public actor FileRecoverySnapshotStore: RecoverySnapshotStore {
     private let fileURL: URL
@@ -28,7 +34,14 @@ public actor FileRecoverySnapshotStore: RecoverySnapshotStore {
     }
 
     public func loadPending() async throws -> RecoverySnapshot? {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        // Use POSIX lstat to distinguish ENOENT (truly absent) from EACCES/EPERM (inaccessible directory)
+        var st = stat()
+        if lstat(fileURL.path, &st) != 0 {
+            let err = errno
+            if err == ENOENT { return nil }
+            let errStr = String(cString: strerror(err))
+            throw NetGuardError.snapshotCorrupted(path: "\(fileURL.path): \(errStr) (errno=\(err))")
+        }
         let data = try Data(contentsOf: fileURL)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -40,8 +53,40 @@ public actor FileRecoverySnapshotStore: RecoverySnapshotStore {
     }
 
     public func clearPending() async throws {
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            try FileManager.default.removeItem(at: fileURL)
+        var st = stat()
+        if lstat(fileURL.path, &st) != 0 {
+            let err = errno
+            if err == ENOENT { return }
+            let errStr = String(cString: strerror(err))
+            throw NetGuardError.snapshotCorrupted(path: "\(fileURL.path): \(errStr) (errno=\(err))")
+        }
+        try FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// Safely quarantines (moves aside) or removes a corrupted snapshot file.
+    /// Uses `lstat` so permission-denied (`EACCES`/`EPERM`) returns `.failed` instead of `.missing`.
+    public func quarantineCorruptedFile(timestamp: Int = Int(Date().timeIntervalSince1970)) async -> SnapshotQuarantineResult {
+        var st = stat()
+        if lstat(fileURL.path, &st) != 0 {
+            let err = errno
+            if err == ENOENT {
+                return .missing
+            }
+            let errStr = String(cString: strerror(err))
+            return .failed("cannot inspect snapshot (\(errStr), errno=\(err))")
+        }
+        let backupURL = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("\(fileURL.deletingPathExtension().lastPathComponent).corrupted-\(timestamp).json")
+        do {
+            try FileManager.default.moveItem(at: fileURL, to: backupURL)
+            return .quarantined(backupPath: backupURL.path)
+        } catch let moveError {
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+                return .quarantined(backupPath: nil)
+            } catch let removeError {
+                return .failed("move failed (\(moveError.localizedDescription)); remove failed (\(removeError.localizedDescription))")
+            }
         }
     }
 }
