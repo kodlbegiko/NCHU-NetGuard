@@ -23,6 +23,7 @@ struct MenuBarContentView: View {
         }
         .padding(14)
         .frame(width: 368)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear { viewModel.beginUISurface() }
         .onDisappear { viewModel.endUISurface() }
     }

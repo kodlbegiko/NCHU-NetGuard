@@ -100,7 +100,11 @@ final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         let contentView = MenuBarContentView(viewModel: vm) { [weak self] tab in
             self?.openDashboard(tab: tab)
         }
-        pop.contentViewController = NSHostingController(rootView: contentView)
+        let host = NSHostingController(rootView: contentView)
+        host.sizingOptions = .preferredContentSize
+        let fitted = host.sizeThatFits(in: NSSize(width: 368, height: 860))
+        pop.contentSize = NSSize(width: 368, height: max(520, fitted.height))
+        pop.contentViewController = host
         pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
     }
