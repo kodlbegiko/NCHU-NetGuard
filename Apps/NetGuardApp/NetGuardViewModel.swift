@@ -116,6 +116,7 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String = ""
     @ObservationIgnored private var lastPingAt: Date?
+    @ObservationIgnored private var sparklineBuffer: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
     private static let dayKeyFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
@@ -131,8 +132,18 @@ public final class NetGuardViewModel {
         return s
     }
 
-    /// Stored menu bar title updated ONLY when the formatted string changes so SwiftUI skips idle redraws.
+    /// Stored menu bar title & sparkline image updated ONLY when needed so SwiftUI skips idle redraws.
     public private(set) var menuBarTitle: String = "0 B"
+    public private(set) var menuBarImage: NSImage?
+
+    public var menuBarStyle: MenuBarDisplayStyle = MenuBarDisplayStyle(
+        rawValue: UserDefaults.standard.string(forKey: "netguard_menubar_style") ?? ""
+    ) ?? .sparklineSpeed {
+        didSet {
+            UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "netguard_menubar_style")
+            updateMenuBarImage(rxRate: physicalRxRate, txRate: physicalTxRate, quotaTitle: menuBarTitle)
+        }
+    }
 
     public func beginUISurface() {
         let wasHidden = (activeVisibleSurfaces == 0)
@@ -370,8 +381,11 @@ public final class NetGuardViewModel {
         timerTask = Task { [weak self] in
             var elapsedSeconds = 0
             while !Task.isCancelled {
-                let uiOpen = await MainActor.run { (self?.activeVisibleSurfaces ?? 0) > 0 }
-                let sleepSec = uiOpen ? 2 : 5
+                let needsFastTick = await MainActor.run {
+                    guard let self else { return false }
+                    return self.activeVisibleSurfaces > 0 || self.menuBarStyle != .compactQuota
+                }
+                let sleepSec = needsFastTick ? 2 : 5
                 try? await Task.sleep(for: .seconds(sleepSec))
                 guard !Task.isCancelled else { break }
                 elapsedSeconds += sleepSec
@@ -502,6 +516,12 @@ public final class NetGuardViewModel {
             provider: effectiveProvider
         )
 
+        // Keep lightweight background ring buffer updated for the Menu Bar sparkline without triggering UI chart churn
+        if sparklineBuffer.count >= 30 {
+            sparklineBuffer.removeFirst()
+        }
+        sparklineBuffer.append(LiveTrendPoint(id: 0, rxBytesPerSec: newRxRate, txBytesPerSec: newTxRate))
+
         // Compute compact menu bar title and only notify SwiftUI when the string actually changes
         let nextMenuBarTitle: String = {
             if let dlRem = reconciled.download.conservativeRemainingBytes {
@@ -512,6 +532,9 @@ public final class NetGuardViewModel {
         }()
         if menuBarTitle != nextMenuBarTitle {
             menuBarTitle = nextMenuBarTitle
+        }
+        if menuBarStyle != .compactQuota {
+            updateMenuBarImage(rxRate: newRxRate, txRate: newTxRate, quotaTitle: nextMenuBarTitle)
         }
 
         // Always keep PolicyEvaluator & SafeMode snapshot flag fresh even while UI is hidden
@@ -548,13 +571,8 @@ public final class NetGuardViewModel {
         physicalRxRate = newRxRate
         physicalTxRate = newTxRate
 
-        // Shift 60s dual-line trend buffer only when UI is open
-        var nextPoints = liveTrendPoints
-        if nextPoints.count >= 30 {
-            nextPoints.removeFirst()
-        }
-        nextPoints.append(LiveTrendPoint(id: 0, rxBytesPerSec: newRxRate, txBytesPerSec: newTxRate))
-        liveTrendPoints = nextPoints.enumerated().map { idx, pt in
+        // Sync 60s dual-line trend buffer to Observable UI only when UI is open
+        liveTrendPoints = sparklineBuffer.enumerated().map { idx, pt in
             LiveTrendPoint(id: idx, rxBytesPerSec: pt.rxBytesPerSec, txBytesPerSec: pt.txBytesPerSec)
         }
         peakRateBytesPerSec = liveTrendPoints.reduce(0.0) { max($0, max($1.rxBytesPerSec, $1.txBytesPerSec)) }
@@ -1714,6 +1732,27 @@ public final class NetGuardViewModel {
             statusBannerMessage = t(
                 "讀取 SQLite 歷史趨勢失敗：\(error.localizedDescription)",
                 "Failed to load SQLite history: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private func updateMenuBarImage(rxRate: Double, txRate: Double, quotaTitle: String) {
+        switch menuBarStyle {
+        case .compactQuota:
+            menuBarImage = nil
+        case .sparklineSpeed:
+            menuBarImage = MenuBarSparklineRenderer.render(
+                points: sparklineBuffer,
+                txBytesPerSec: txRate,
+                rxBytesPerSec: rxRate,
+                quotaLabel: nil
+            )
+        case .sparklineSpeedAndQuota:
+            menuBarImage = MenuBarSparklineRenderer.render(
+                points: sparklineBuffer,
+                txBytesPerSec: txRate,
+                rxBytesPerSec: rxRate,
+                quotaLabel: quotaTitle
             )
         }
     }

@@ -867,6 +867,27 @@ struct MainDashboardView: View {
             }
 
             GlassCard {
+                HStack(spacing: 12) {
+                    IconBubble(systemName: "menubar.rectangle", tint: downloadBlue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(viewModel.t("選單列顯示樣式", "Menu Bar Display Style"))
+                            .font(.subheadline.weight(.semibold))
+                        Text(viewModel.t("可切換即時雙色波形＋雙行網速，或精簡配額模式（最省電）。", "Switch between live dual-color sparkline + speed or compact lowest-power quota mode."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: $viewModel.menuBarStyle) {
+                        ForEach(MenuBarDisplayStyle.allCases) { style in
+                            Text(style.title(for: viewModel.language)).tag(style)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(width: 220)
+                }
+            }
+
+            GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         IconBubble(systemName: "shield.checkered", tint: viewModel.dryRunOnly ? downloadBlue : safeEmerald)
