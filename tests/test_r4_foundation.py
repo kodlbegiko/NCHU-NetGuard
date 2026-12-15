@@ -168,6 +168,9 @@ class TestCLITLSAndContract(unittest.TestCase):
         self.assertNotIn("NSScreen.screens.count > 1", vm_src)
         menubar_src = (REPO_ROOT / "Apps" / "NetGuardApp" / "MenuBarContentView.swift").read_text(encoding="utf-8")
         self.assertIn("viewModel.executionModeLabel", menubar_src)
+        # Audit regression guards: secondary NIC uses tracker.summaries(), snapshot check uses lstat
+        self.assertIn("tracker.summaries().values", vm_src)
+        self.assertIn("lstat(snapPath", vm_src)
 
 
 if __name__ == "__main__":

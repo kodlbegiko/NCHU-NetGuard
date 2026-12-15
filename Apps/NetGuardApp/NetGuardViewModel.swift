@@ -105,7 +105,7 @@ public final class NetGuardViewModel {
     private let snapshotStore: FileRecoverySnapshotStore
     private let recoveryCoordinator: TransactionalRecoveryCoordinator
     @ObservationIgnored private var store: SQLiteTrafficStore?
-    @ObservationIgnored private var timerTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var timerTask: Task<Void, Never>?
     @ObservationIgnored private var throughputHistory: [ThroughputSample] = []
     @ObservationIgnored private var lastAutoFailoverAttemptAt: Date?
     @ObservationIgnored private var isSystemAsleep: Bool = false
@@ -113,9 +113,14 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var lastPowerAdvisoryAt: Date?
     @ObservationIgnored private var activeVisibleSurfaces: Int = 0
     @ObservationIgnored private var lastPersistedLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
-    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored nonisolated(unsafe) private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String = ""
     @ObservationIgnored private var lastPingAt: Date?
+    @ObservationIgnored private var lastPersistAt: Date = .distantPast
+    @ObservationIgnored private var lastProviderRefreshAt: Date = .distantPast
+    @ObservationIgnored private var lastProbeAt: Date = .distantPast
+    @ObservationIgnored private var lastPowerCheckAt: Date = .distantPast
+    @ObservationIgnored nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var sparklineBuffer: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
     private static let dayKeyFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -141,7 +146,12 @@ public final class NetGuardViewModel {
     ) ?? .sparklineSpeed {
         didSet {
             UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "netguard_menubar_style")
-            updateMenuBarImage(rxRate: physicalRxRate, txRate: physicalTxRate, quotaTitle: menuBarTitle)
+            let latest = sparklineBuffer.last
+            updateMenuBarImage(
+                rxRate: latest?.rxBytesPerSec ?? physicalRxRate,
+                txRate: latest?.txBytesPerSec ?? physicalTxRate,
+                quotaTitle: menuBarTitle
+            )
         }
     }
 
@@ -310,21 +320,23 @@ public final class NetGuardViewModel {
 
         // Observe real macOS sleep/wake and screen sleep/wake notifications for PowerStateCoordinator (A1)
         let wsCenter = NSWorkspace.shared.notificationCenter
-        wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.isSystemAsleep = true }
-        }
-        wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isSystemAsleep = false
-                self?.isDisplayAsleep = false
+        workspaceObservers = [
+            wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.isSystemAsleep = true }
+            },
+            wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isSystemAsleep = false
+                    self?.isDisplayAsleep = false
+                }
+            },
+            wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.isDisplayAsleep = true }
+            },
+            wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.isDisplayAsleep = false }
             }
-        }
-        wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.isDisplayAsleep = true }
-        }
-        wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.isDisplayAsleep = false }
-        }
+        ]
 
         // Restore persisted protected workflow opt-ins (P2)
         if let savedIDs = UserDefaults.standard.stringArray(forKey: "netguard_optin_workflow_ids") {
@@ -359,6 +371,15 @@ public final class NetGuardViewModel {
         startPolling()
     }
 
+    deinit {
+        timerTask?.cancel()
+        pathMonitor?.cancel()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for token in workspaceObservers {
+            wsCenter.removeObserver(token)
+        }
+    }
+
     private func startNetworkPathMonitor() {
         let monitor = NWPathMonitor()
         let queue = DispatchQueue(label: "tw.edu.nchu.netguard.pathmonitor", qos: .utility)
@@ -379,7 +400,6 @@ public final class NetGuardViewModel {
     public func startPolling() {
         timerTask?.cancel()
         timerTask = Task { [weak self] in
-            var elapsedSeconds = 0
             while !Task.isCancelled {
                 let needsFastTick = await MainActor.run {
                     guard let self else { return false }
@@ -388,26 +408,37 @@ public final class NetGuardViewModel {
                 let sleepSec = needsFastTick ? 2 : 5
                 try? await Task.sleep(for: .seconds(sleepSec))
                 guard !Task.isCancelled else { break }
-                elapsedSeconds += sleepSec
                 await self?.refreshAsync()
-                if elapsedSeconds % 60 < sleepSec {
+
+                // Deterministic wall-clock interval scheduling (immune to dynamic 2s/5s step transitions)
+                let now = Date()
+                let due = await MainActor.run { () -> (persist: Bool, provider: Bool, power: Bool, probe: Bool) in
+                    guard let self else { return (false, false, false, false) }
+                    let uiOpen = self.activeVisibleSurfaces > 0
+                    let persistDue = now.timeIntervalSince(self.lastPersistAt) >= 60.0
+                    let providerDue = now.timeIntervalSince(self.lastProviderRefreshAt) >= 60.0
+                    let powerInterval: TimeInterval = (self.lidGuardEnabled || uiOpen) ? 60.0 : 120.0
+                    let powerDue = now.timeIntervalSince(self.lastPowerCheckAt) >= powerInterval
+                    let probeDue = uiOpen && now.timeIntervalSince(self.lastProbeAt) >= 120.0
+                    return (persistDue, providerDue, powerDue, probeDue)
+                }
+
+                if due.persist {
+                    await MainActor.run { self?.lastPersistAt = now }
                     await self?.persistTodayToSQLite()
+                }
+                if due.provider {
+                    await MainActor.run { self?.lastProviderRefreshAt = now }
                     await self?.refreshCampusProviders(manual: false)
-                    let needsPowerCheck = await MainActor.run { (self?.lidGuardEnabled ?? false) || (self?.activeVisibleSurfaces ?? 0) > 0 }
-                    if needsPowerCheck {
-                        await self?.evaluatePowerAndWorkflows()
-                    }
+                }
+                if due.power {
+                    await MainActor.run { self?.lastPowerCheckAt = now }
+                    await self?.evaluatePowerAndWorkflows()
                     await self?.evaluateAutomatedFailoverIfNeeded()
                 }
-                if elapsedSeconds % 120 < sleepSec {
-                    let uiVisible = await MainActor.run { (self?.activeVisibleSurfaces ?? 0) > 0 }
-                    if uiVisible {
-                        await self?.probeNetworkQualityAndIdentity(includePing: true)
-                    }
-                    let needsBgPower = await MainActor.run { !(self?.lidGuardEnabled ?? false) && (self?.activeVisibleSurfaces ?? 0) == 0 }
-                    if needsBgPower {
-                        await self?.evaluatePowerAndWorkflows()
-                    }
+                if due.probe {
+                    await MainActor.run { self?.lastProbeAt = now }
+                    await self?.probeNetworkQualityAndIdentity(includePing: true)
                 }
             }
         }
@@ -420,14 +451,15 @@ public final class NetGuardViewModel {
     }
 
     /// Reads 64-bit `sysctl` counters and checks snapshot file off `@MainActor` (C3),
-    /// then updates UI state on `@MainActor`.
+    /// using POSIX `lstat` so `EACCES`/`EPERM` is never misclassified as absent.
     public func refreshAsync() async {
         let now = Date()
         let bg = await Task.detached(priority: .utility) { () -> (samples: [RawInterfaceSample], hasSnap: Bool) in
             let samples = SystemInterfaceReader.readAll(now: now)
             let snapPath = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".nchu_network_snapshot.json").path
-            let hasSnap = FileManager.default.fileExists(atPath: snapPath)
+            var st = stat()
+            let hasSnap = (lstat(snapPath, &st) == 0) || (errno != ENOENT)
             return (samples, hasSnap)
         }.value
         processSamples(bg.samples, hasPendingSnapshot: bg.hasSnap, at: now)
@@ -1007,27 +1039,36 @@ public final class NetGuardViewModel {
         localIPv4 = info.ip
         defaultGateway = info.gw
         dnsServers = info.dns
-        pingLatencyMs = info.ping
-        pingJitterMs = info.jitter
-        packetLossPercent = info.loss
 
         if ipChanged || gwChanged {
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
-            // Reset sticky manual override on network change so moving dorm -> café re-evaluates cleanly (N6)
+            // Reset sticky manual override & stale ping metrics on network change
             hasManualProfileOverride = false
+            if !includePing {
+                pingLatencyMs = nil
+                pingJitterMs = nil
+                packetLossPercent = nil
+                linkQualityScore = nil
+                lastPingAt = nil
+            }
         }
 
-        let probeSample = LinkProbeSample(
-            interfaceName: info.iface,
-            reachable: info.ping != nil,
-            latencyMs: info.ping,
-            packetLossRatio: (info.loss ?? 100.0) / 100.0,
-            probeBytesUsed: 192,
-            sampledAt: Date()
-        )
-        linkQualityScore = qualityEvaluator.score(probeSample)
+        if includePing {
+            pingLatencyMs = info.ping
+            pingJitterMs = info.jitter
+            packetLossPercent = info.loss
+            let probeSample = LinkProbeSample(
+                interfaceName: info.iface,
+                reachable: info.ping != nil,
+                latencyMs: info.ping,
+                packetLossRatio: (info.loss ?? 100.0) / 100.0,
+                probeBytesUsed: 192,
+                sampledAt: Date()
+            )
+            linkQualityScore = qualityEvaluator.score(probeSample)
+        }
 
         // R5: Evidence-based primary interface classification (confirmed vs inferred)
         let primaryClassification = NetworkClassifier.classify(
@@ -1058,9 +1099,10 @@ public final class NetGuardViewModel {
             }
         }
 
-        // Independently classify active secondary physical NICs (e.g., simultaneous wired dorm + campus Wi-Fi)
+        // Independently classify active secondary physical NICs using tracker.summaries() (always populated even when UI is hidden!)
+        // and pass empty DNS lists so primary interface's /etc/resolv.conf never leaks onto a secondary interface.
         var nextScopeMap: [String: QuotaScope] = [:]
-        let secondaryPhysicals = interfaceSummaries
+        let secondaryPhysicals = tracker.summaries().values
             .filter { $0.kind.isCountedInPhysicalTotal && $0.interfaceName != info.iface }
             .map(\.interfaceName)
         for secName in secondaryPhysicals {
@@ -1074,8 +1116,8 @@ public final class NetGuardViewModel {
                     isWifiInterface: secIsWifi,
                     ipv4: secIP,
                     gateway: nil,
-                    dnsServers: dnsList,
-                    dnsSearchDomains: dnsDomains,
+                    dnsServers: [],
+                    dnsSearchDomains: [],
                     wifiSSID: secIsWifi ? wifiSSID : nil
                 )
             )
@@ -1290,11 +1332,12 @@ public final class NetGuardViewModel {
         do {
             let result = try await recoveryCoordinator.recoverFromPendingSnapshot()
             isInSafeMode = await recoveryCoordinator.isInSafeMode
-            // A7: Check real snapshot file presence on disk rather than assuming it equals isInSafeMode
+            // A7: Check real snapshot presence on disk via POSIX lstat (EACCES retains pending flag)
             let snapExists = await Task.detached(priority: .utility) {
                 let snapPath = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent(".nchu_network_snapshot.json").path
-                return FileManager.default.fileExists(atPath: snapPath)
+                var st = stat()
+                return (lstat(snapPath, &st) == 0) || (errno != ENOENT)
             }.value
             hasPendingRecoverySnapshot = snapExists
             appendEvent(result.event)

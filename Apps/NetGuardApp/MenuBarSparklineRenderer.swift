@@ -43,11 +43,20 @@ public enum MenuBarSparklineRenderer {
         let upText = "↑ \(formatCompactBitsPerSec(txBytesPerSec))"
         let dnText = "↓ \(formatCompactBitsPerSec(rxBytesPerSec))"
 
+        let measureAttrs: [NSAttributedString.Key: Any] = [.font: speedFont]
+        let upWidth = (upText as NSString).size(withAttributes: measureAttrs).width
+        let dnWidth = (dnText as NSString).size(withAttributes: measureAttrs).width
+        let speedColumnWidth = max(56.0, ceil(max(upWidth, dnWidth)) + 2.0)
+
+        let quotaColumnWidth: CGFloat = {
+            guard let q = quotaLabel, !q.isEmpty else { return 0.0 }
+            let qW = (q as NSString).size(withAttributes: [.font: quotaFont]).width
+            return ceil(qW) + 12.0
+        }()
+
         let graphWidth = CGFloat(barCount) * (barWidth + barGap) - barGap
-        let speedColumnWidth: CGFloat = 58.0
         let gapAfterGraph: CGFloat = 5.0
-        let quotaWidth: CGFloat = quotaLabel != nil ? 46.0 : 0.0
-        let totalWidth = graphWidth + gapAfterGraph + speedColumnWidth + quotaWidth
+        let totalWidth = graphWidth + gapAfterGraph + speedColumnWidth + quotaColumnWidth
         let height: CGFloat = 22.0
 
         // Compute dynamic scale with a gentle floor (8 KB/s = 64 kbps) so idle noise stays subtle

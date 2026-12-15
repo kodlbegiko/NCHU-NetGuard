@@ -76,7 +76,11 @@ for e in entries where e.countedInPhysicalTotal {
     physicalTx &+= e.txBytes
 }
 
-let hasPendingRecovery = FileManager.default.fileExists(atPath: snapshotFileURL().path)
+let hasPendingRecovery: Bool = {
+    var st = stat()
+    if lstat(snapshotFileURL().path, &st) == 0 { return true }
+    return errno != ENOENT
+}()
 
 if args.contains("--json") {
     let payload = CLISnapshotPayload(
