@@ -179,4 +179,46 @@ final class NetworkEngineTests: XCTestCase {
         // Non-zero exit code -> blocked
         XCTAssertFalse(PingOutputParser.evaluateFallbackHealth(interfaceName: "en0", exitCode: 2, metrics: healthyMetrics).healthy)
     }
+
+    func testRoamingSSIDRequiresNCHUNetworkEvidence() {
+        // eduroam at another university (10.x + non-NCHU DNS) must NOT be confirmed as NCHU campus Wi-Fi
+        let otherUniversityEduroam = NetworkClassifier.classify(
+            InterfaceIdentityInput(
+                interfaceName: "en0",
+                isWifiInterface: true,
+                ipv4: "10.1.2.3",
+                dnsServers: ["140.112.254.4"],
+                wifiSSID: "eduroam"
+            )
+        )
+        XCTAssertEqual(otherUniversityEduroam.scope, .unclassified)
+        XCTAssertEqual(otherUniversityEduroam.confidence, .unknown)
+
+        // TANetRoaming without NCHU DNS/gateway/subnet -> unclassified
+        let uncorroboratedTANet = NetworkClassifier.classify(
+            InterfaceIdentityInput(
+                interfaceName: "en0",
+                isWifiInterface: true,
+                ipv4: "10.10.5.6",
+                dnsServers: ["8.8.8.8"],
+                wifiSSID: "TANetRoaming"
+            )
+        )
+        XCTAssertEqual(uncorroboratedTANet.scope, .unclassified)
+        XCTAssertEqual(uncorroboratedTANet.confidence, .unknown)
+
+        // eduroam corroborated by NCHU DNS / search domain -> confirmed campusWifi
+        let nchuEduroam = NetworkClassifier.classify(
+            InterfaceIdentityInput(
+                interfaceName: "en0",
+                isWifiInterface: true,
+                ipv4: "10.10.5.6",
+                dnsServers: ["140.120.1.2"],
+                dnsSearchDomains: ["nchu.edu.tw"],
+                wifiSSID: "eduroam"
+            )
+        )
+        XCTAssertEqual(nchuEduroam.scope, .campusWifi)
+        XCTAssertEqual(nchuEduroam.confidence, .confirmed)
+    }
 }

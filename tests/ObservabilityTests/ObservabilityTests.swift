@@ -136,6 +136,17 @@ final class ObservabilityTests: XCTestCase {
 
         let emptyResp = NCHUHTMLParser.parseBlocklist(html: "   ", targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
         XCTAssertEqual(emptyResp.freshness, .unknown)
+
+        // Fail-closed: arbitrary HTTP 200 error page or captive portal table without NCHU blocklist markers must be `.unknown`
+        let genericErrorPage = "<html><body><h1>502 Bad Gateway</h1></body></html>"
+        let genericErrRes = NCHUHTMLParser.parseBlocklist(html: genericErrorPage, targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertFalse(genericErrRes.isBlocked)
+        XCTAssertEqual(genericErrRes.freshness, .unknown)
+
+        let captivePortalTable = "<html><body><table><tr><td>Welcome to Hotel Wi-Fi Login</td></tr></table></body></html>"
+        let portalRes = NCHUHTMLParser.parseBlocklist(html: captivePortalTable, targetIP: "140.120.1.1", observedAt: Date(timeIntervalSince1970: 1_796_716_800))
+        XCTAssertFalse(portalRes.isBlocked)
+        XCTAssertEqual(portalRes.freshness, .unknown)
     }
 
     func testSQLiteAuditEventPersistenceRoundTrip() async throws {

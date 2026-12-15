@@ -237,4 +237,83 @@ final class TrafficEngineTests: XCTestCase {
         ])
         XCTAssertEqual(tracker.summaries()["en0"]?.freshness, .stale, "Stale flag must persist for the rest of the calendar day after a sampling gap")
     }
+
+    func testProviderNotListedNeverTurnsUnknownOrStaleLocalIntoNormal() {
+        let now = Date(timeIntervalSince1970: 1_796_716_800)
+        let gb = QuotaProfile.bytesPerDecimalGB
+        let notListed = ProviderUsageObservation(
+            rxBytes: 0,
+            txBytes: 0,
+            observedAt: now,
+            freshness: .fresh,
+            listingState: .notListed
+        )
+
+        // 1. Unknown local + notListed provider MUST stay `.unknown` (never fabricate 0 GB / green normal)
+        let unknownLocal = QuotaReconciler.reconcile(
+            profile: .nchuDormWiredBaseline,
+            localRxBytes: 0,
+            localTxBytes: 0,
+            localFreshness: .unknown,
+            provider: notListed
+        )
+        XCTAssertEqual(unknownLocal.overallAlertLevel, .unknown)
+        XCTAssertEqual(unknownLocal.providerListingState, .notListed)
+        XCTAssertNil(unknownLocal.download.usageRatio)
+        XCTAssertNil(unknownLocal.download.providerUsedBytes)
+
+        // 2. Stale local (0 bytes after gap) + notListed provider MUST stay `.unknown` + lower bound
+        let staleLocal = QuotaReconciler.reconcile(
+            profile: .nchuDormWiredBaseline,
+            localRxBytes: 0,
+            localTxBytes: 0,
+            localFreshness: .stale,
+            provider: notListed
+        )
+        XCTAssertEqual(staleLocal.overallAlertLevel, .unknown)
+        XCTAssertTrue(staleLocal.download.isLowerBoundEstimate)
+        XCTAssertNil(staleLocal.download.providerUsedBytes)
+
+        // 3. Fresh local + notListed provider uses local bytes cleanly without claiming provider = 0 GB exact
+        let freshLocal = QuotaReconciler.reconcile(
+            profile: .nchuDormWiredBaseline,
+            localRxBytes: 3 * gb,
+            localTxBytes: 1 * gb,
+            localFreshness: .fresh,
+            provider: notListed
+        )
+        XCTAssertEqual(freshLocal.overallAlertLevel, .normal)
+        XCTAssertEqual(freshLocal.download.localUsedBytes, 3 * gb)
+        XCTAssertNil(freshLocal.download.providerUsedBytes)
+        XCTAssertEqual(freshLocal.providerListingState, .notListed)
+    }
+
+    func testEmptySamplePreservesDailyTotalsZerosRateAndFlagsStaleAndUnavailable() {
+        let tracker = InterfaceCounterTracker(calendar: makeUTCCalendar())
+        let t0 = Date(timeIntervalSince1970: 1_796_716_800)
+
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 1_000_000, rawTxBytes: 500_000, capturedAt: t0, monotonicSeconds: 10.0)
+        ])
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 3_000_000, rawTxBytes: 1_000_000, capturedAt: t0.addingTimeInterval(2), monotonicSeconds: 12.0)
+        ])
+        XCTAssertFalse(tracker.lastSampleReadFailed)
+        XCTAssertEqual(tracker.summaries()["en5"]?.rxBytesPerSec ?? 0, 1_000_000.0, accuracy: 0.1)
+
+        // Empty sysctl read must preserve accumulated totals, clear stuck speed, and mark stale + read failed
+        tracker.ingest([])
+        XCTAssertTrue(tracker.lastSampleReadFailed)
+        XCTAssertEqual(tracker.summaries()["en5"]?.rxBytes, 2_000_000)
+        XCTAssertEqual(tracker.summaries()["en5"]?.txBytes, 500_000)
+        XCTAssertEqual(tracker.summaries()["en5"]?.rxBytesPerSec, 0)
+        XCTAssertEqual(tracker.summaries()["en5"]?.txBytesPerSec, 0)
+        XCTAssertEqual(tracker.summaries()["en5"]?.freshness, .stale)
+
+        // Next valid sample clears lastSampleReadFailed
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 3_200_000, rawTxBytes: 1_100_000, capturedAt: t0.addingTimeInterval(4), monotonicSeconds: 14.0)
+        ])
+        XCTAssertFalse(tracker.lastSampleReadFailed)
+    }
 }
