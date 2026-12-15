@@ -49,8 +49,11 @@ public struct NetworkClassificationResult: Sendable, Equatable {
 
 /// Deterministic, evidence-based network scope classifier distinguishing `confirmed` vs `inferred` (R5).
 /// Also supports independent per-NIC classification for simultaneous wired + Wi-Fi setups.
+/// Cross-university roaming SSIDs (`eduroam`, `TANetRoaming`) are NEVER marked `confirmed` NCHU
+/// without corroborating NCHU DNS/gateway/subnet evidence.
 public enum NetworkClassifier {
-    private static let nchuSSIDKeywords = ["nchu", "eduroam", "tanetroaming"]
+    private static let nchuExclusiveSSIDKeywords = ["nchu"]
+    private static let roamingSSIDKeywords = ["eduroam", "tanetroaming"]
 
     public static func classify(_ input: InterfaceIdentityInput) -> NetworkClassificationResult {
         guard let ip = input.ipv4?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -64,13 +67,17 @@ public enum NetworkClassifier {
         let hasCampusNetworkEvidence = hasNCHUGateway || hasNCHUDNS || hasNCHUDomain
 
         let normalizedSSID = input.wifiSSID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let hasNCHUSSID: Bool = {
+        let hasNCHUExclusiveSSID: Bool = {
             guard let ssid = normalizedSSID, !ssid.isEmpty, ssid != "<redacted>" else { return false }
-            return nchuSSIDKeywords.contains(where: { ssid.contains($0) })
+            return nchuExclusiveSSIDKeywords.contains(where: { ssid.contains($0) })
+        }()
+        let hasRoamingSSID: Bool = {
+            guard let ssid = normalizedSSID, !ssid.isEmpty, ssid != "<redacted>" else { return false }
+            return roamingSSIDKeywords.contains(where: { ssid.contains($0) })
         }()
         let hasExplicitNonNCHUSSID: Bool = {
             guard let ssid = normalizedSSID, !ssid.isEmpty, ssid != "<redacted>" else { return false }
-            return !hasNCHUSSID
+            return !hasNCHUExclusiveSSID && !hasRoamingSSID
         }()
 
         // 1. NCHU wired campus subnet (140.120.x.x on non-Wi-Fi interface)
@@ -91,11 +98,27 @@ public enum NetworkClassifier {
 
         // 2. Wi-Fi interface classification
         if input.isWifiInterface {
-            if hasNCHUSSID && (ip.hasPrefix("10.") || ip.hasPrefix("140.120.")) {
+            if hasNCHUExclusiveSSID && (ip.hasPrefix("10.") || ip.hasPrefix("140.120.")) {
                 return NetworkClassificationResult(
                     scope: .campusWifi,
                     confidence: .confirmed,
-                    reason: "Campus Wi-Fi SSID matched with campus IP range"
+                    reason: "NCHU-exclusive Wi-Fi SSID matched with campus IP range"
+                )
+            }
+            if hasRoamingSSID {
+                // Cross-university roaming (eduroam / TANetRoaming): require NCHU DNS/gateway or 140.120.x.x
+                // before crediting traffic to NCHU campus Wi-Fi quota.
+                if ip.hasPrefix("140.120.") || hasCampusNetworkEvidence {
+                    return NetworkClassificationResult(
+                        scope: .campusWifi,
+                        confidence: .confirmed,
+                        reason: "Roaming Wi-Fi SSID corroborated by NCHU DNS/gateway/subnet"
+                    )
+                }
+                return NetworkClassificationResult(
+                    scope: .unclassified,
+                    confidence: .unknown,
+                    reason: "Roaming Wi-Fi SSID (eduroam/TANetRoaming) without NCHU network evidence; confirm manually"
                 )
             }
             if ip.hasPrefix("140.120.") {

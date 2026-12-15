@@ -105,13 +105,30 @@ public enum NCHUHTMLParser {
         parseTop1000WithStatus(html: html, targetIP: targetIP).matchedEntry
     }
 
-    /// Parses NCHU blocklist HTML with row-level IP correlation (R2).
-    /// Requires non-empty `targetIP`; if the page lists IPs, the exact `targetIP` and `<font color=red>`
-    /// MUST appear in the same `<tr>` row (or same line when no table rows exist) so a header showing
-    /// "Your IP" plus another host's block row cannot trigger a false positive.
+    /// Validates that HTML looks like an NCHU blocklist response rather than an arbitrary error/portal page (fail-closed).
+    private static func isRecognizedBlocklistPage(_ html: String) -> Bool {
+        let lower = html.lowercased()
+        let markers = [
+            "鎖卡", "封鎖", "超流", "違規", "黑名單", "計資", "中興",
+            "cblocklist", "ipblock", "blocklist", "nchu"
+        ]
+        if markers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // Fallback: recognize campus IPv4 subnet entries (140.120.x.x) in a blocklist response
+        if html.range(of: #"(?<![0-9.])140\.120\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Parses NCHU blocklist HTML with row-level IP correlation (R2) and fail-closed page verification.
+    /// Requires non-empty `targetIP` and recognized NCHU blocklist markers/schema; arbitrary HTML (e.g.
+    /// 502 error page or captive portal) returns `.unknown` instead of green "not blocked".
     public static func parseBlocklist(html: String, targetIP: String?, observedAt: Date) -> NCHUBlockStatus {
         guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let targetIP, !targetIP.isEmpty else {
+              let targetIP, !targetIP.isEmpty,
+              isRecognizedBlocklistPage(html) else {
             return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: observedAt, freshness: .unknown)
         }
 
@@ -258,7 +275,7 @@ public actor NCHUCampusProvider {
     /// never return stale cross-IP or yesterday's data (N3).
     public func fetchTop1000(targetIP: String, now: Date = Date()) async -> (entry: NCHUTop100Entry?, observation: ProviderUsageObservation) {
         guard targetIP.hasPrefix("140.120.") else {
-            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
+            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable))
         }
 
         let formatter = DateFormatter()
@@ -269,13 +286,22 @@ public actor NCHUCampusProvider {
             if let cached = cachedObservation,
                cachedTargetIP == targetIP,
                cachedDateKey == dateStr {
-                return (nil, ProviderUsageObservation(rxBytes: cached.rxBytes, txBytes: cached.txBytes, observedAt: cached.observedAt, freshness: freshness(at: now)))
+                return (
+                    nil,
+                    ProviderUsageObservation(
+                        rxBytes: cached.rxBytes,
+                        txBytes: cached.txBytes,
+                        observedAt: cached.observedAt,
+                        freshness: freshness(at: now),
+                        listingState: cached.listingState
+                    )
+                )
             }
-            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
+            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable))
         }
 
         guard let url = URL(string: "https://top100.nchu.edu.tw/nchubody2.php?date=\(dateStr)") else {
-            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown))
+            return (nil, ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable))
         }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5.0)
@@ -284,7 +310,7 @@ public actor NCHUCampusProvider {
         do {
             let (data, response) = try await getSession().data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
+                let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable)
                 recordObservation(unknown, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
                 return (nil, unknown)
             }
@@ -292,24 +318,25 @@ public actor NCHUCampusProvider {
             let html = String(data: data, encoding: big5Encoding) ?? String(data: data, encoding: .utf8) ?? ""
             let parsed = NCHUHTMLParser.parseTop1000WithStatus(html: html, targetIP: targetIP)
 
-            // P0-5: 0 parsed rows means layout changed or malformed HTML -> MUST be `.unknown`, never `.fresh`!
+            // P0-5: 0 parsed rows means layout changed or malformed HTML -> MUST be `.unknown` / `.unavailable`, never `.fresh`!
             guard parsed.parsedRowCount > 0 else {
-                let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
+                let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable)
                 recordObservation(unknown, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
                 return (nil, unknown)
             }
 
             if let entry = parsed.matchedEntry {
-                let obs = ProviderUsageObservation(rxBytes: entry.rxBytes, txBytes: entry.txBytes, observedAt: now, freshness: .fresh)
+                let obs = ProviderUsageObservation(rxBytes: entry.rxBytes, txBytes: entry.txBytes, observedAt: now, freshness: .fresh, listingState: .exact)
                 recordObservation(obs, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
                 return (entry, obs)
             } else {
-                let obs = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: now, freshness: .fresh)
+                // Not on Top 1000 != 0 GB used; mark `.notListed` so QuotaReconciler never turns unknown/stale local into green normal
+                let obs = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: now, freshness: .fresh, listingState: .notListed)
                 recordObservation(obs, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
                 return (nil, obs)
             }
         } catch {
-            let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
+            let unknown = ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable)
             recordObservation(unknown, targetIP: targetIP, dateKey: dateStr, fetchedAt: now)
             return (nil, unknown)
         }

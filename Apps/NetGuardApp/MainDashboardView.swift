@@ -455,17 +455,36 @@ struct MainDashboardView: View {
 
                         if let quota = viewModel.reconciledQuota {
                             let localStale = (quota.localFreshness == .stale)
+                            let isExactSynced = (quota.providerFreshness == .fresh && quota.providerListingState == .exact)
+                            let isNotListed = (quota.providerFreshness == .fresh && quota.providerListingState == .notListed)
                             let pillText: String = localStale
                                 ? "LOCAL STALE"
-                                : (quota.providerFreshness == .fresh ? "SYNCED" : quota.providerFreshness.rawValue.uppercased())
+                                : (isExactSynced ? "SYNCED" : (isNotListed ? "NOT LISTED" : quota.providerFreshness.rawValue.uppercased()))
                             let pillTint: Color = localStale
                                 ? warnAmber
-                                : (quota.providerFreshness == .fresh ? safeEmerald : warnAmber)
+                                : (isExactSynced ? safeEmerald : warnAmber)
+                            let campusDesc: String = {
+                                if isExactSynced { return viewModel.t("校方有實測值", "Campus exact") }
+                                if isNotListed { return viewModel.t("校方未上榜（非 0 GB）", "Not listed (not 0 GB)") }
+                                return "\(viewModel.t("校方", "Campus")) \(quota.providerFreshness.rawValue)"
+                            }()
                             metricRow(
                                 label: viewModel.t("本機 / 校方資料", "Local / Campus Data"),
-                                value: "\(viewModel.t("本機", "Local")) \(quota.localFreshness.rawValue)\(localStale ? viewModel.t(" (估計下限)", " (lower bound)") : "") • \(viewModel.t("校方", "Campus")) \(quota.providerFreshness.rawValue)",
+                                value: "\(viewModel.t("本機", "Local")) \(quota.localFreshness.rawValue)\(localStale ? viewModel.t(" (估計下限)", " (lower bound)") : "") • \(campusDesc)",
                                 pillText: pillText,
                                 pillTint: pillTint
+                            )
+                        }
+
+                        if viewModel.selectedProfileChoice == .nchuDormWired {
+                            metricRow(
+                                label: viewModel.t("配額門檻與換日說明", "Policy & Rollover Basis"),
+                                value: viewModel.t(
+                                    "7/4 GB 保守提醒（2023 計資公告；二村公約第 26 條為 8/5 GB 並於 05:00 恢復限速）。本機帳本依午夜 00:00 換日，05:00 恢復限速不等於確認歸零。",
+                                    "Conservative 7/4 GB reminder (2023 CC notice; Dorm 2 Art. 26 lists 8/5 GB, throttle lifted 05:00). Local ledger resets at 00:00; 05:00 lift ≠ confirmed counter reset."
+                                ),
+                                pillText: "POLICY",
+                                pillTint: downloadBlue
                             )
                         }
 

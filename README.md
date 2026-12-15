@@ -1,42 +1,32 @@
 # NCHU-NetGuard (興大宿網守護者)
 
 [![macOS](https://img.shields.io/badge/Platform-macOS%2014.0%2B-black?style=flat&logo=apple)](https://www.apple.com/macos/)
-[![Swift](https://img.shields.io/badge/Language-Swift%205.9%2B-orange?style=flat&logo=swift)](https://swift.org)
+[![Swift](https://img.shields.io/badge/Language-Swift%206.0%2B-orange?style=flat&logo=swift)](https://swift.org)
 [![License: CC0-1.0](https://img.shields.io/badge/License-CC0--1.0-blue.svg)](LICENSE)
 
-專為**中興大學（NCHU）宿舍網路**（特別是二村等每日限額 11GB 配額環境）設計的 macOS 原生常駐狀態列管理與網路防護工具。
+專為**中興大學（NCHU）宿舍網路與校園 Wi-Fi 環境**設計的 macOS 原生常駐狀態列流量監測與網路防護工具。
 
-提供**精準流量監控**、**雙網卡智慧雙軌分流（Split Tunneling）**、**計中黑名單/超流自動預警**、**P2P 違規進程攔截**，以及**闔蓋/閒置智慧流量防護（Lid & Idle Guard）**。
+> 本工具為獨立開源專案，非中興大學官方產品。所有網路操作須符合校方及網路服務提供者規範，且所有具修改性的自動化功能預設關閉（Observe-Only / Dry-Run 優先）。
 
 ---
 
-## 開發藍圖 (Roadmap)
+## ✨ 目前實作能力 (Current Capabilities)
 
-[R4.0–R6.0 完整升級藍圖](docs/ROADMAP.md)：安全修復、多網卡流量引擎、原生介面、網路復原、智慧自動化、契約管理與測試驗收。這些是規劃目標，尚未代表實作完成。現階段優先執行 R4.0 Foundation。
+### 1. 📊 64-bit 多網卡精準計量與誠實配額對帳
+- **獨立帳本與 VPN 去重**：透過 macOS `sysctl` 64-bit 計數器分網卡獨立追蹤（自動排除 `utun`／`lo0` 等虛擬介面重複計費），歷史紀錄以 SQLite 單調遞增保存。
+- **保守預設門檻與來源揭露**：
+  - 宿網有線預設採 **7 GB 下載 / 4 GB 上傳**作為保守提醒門檻（依據 2023 年興大計資中心全校宿網公告；現行《興大二村公約》115/6/25 修訂第 26 條記載為流入 8 GB / 流出 5 GB、超量限速於 `05:00` 恢復）。
+  - 本機帳本固定依電腦**本地午夜 `00:00`** 換日；校方 `05:00` 恢復限速不等於已確認流量計數歸零，介面與契約已將兩者拆分顯示。
+- **誠實新鮮度與未上榜判定**：Top 1000 與鎖卡名單全程維持嚴格系統 TLS 驗證（`NG-001`），絕不繞過憑證；「未上榜 (`notListed`)」不會偽裝成 `0 GB` 或把本機 `unknown`/`stale` 洗綠成正常狀態。
 
-> 本工具為獨立開源專案，非中興大學官方產品。所有網路操作須符合校方及網路服務提供者規範。
+### 2. 📈 原生低耗能選單列監測
+- 原生 AppKit `NSStatusItem`＋CoreText 預渲染位圖，支援**即時雙色鏡像波形＋雙行網速**、**波形＋網速＋配額**與**精簡配額模式**三種樣式。
+- Popover 與 6 分頁 Dashboard 採點擊懶載入、關閉即釋放記憶體，背景常駐低 CPU／低記憶體開銷。
 
-## ✨ 核心特色 (Key Features)
-
-### 1. 📊 精準流量統計與配額預警
-- 依據興大計中規範：每日總限額 **11 GB**（下載 7 GB / 上傳 4 GB）。
-- 原生守護進程自動統計當日傳輸，每日 00:00 自動重設歸零。
-- 當日剩餘流量百分比動態顯示於選單列（Menu Bar）與互動式 Webview Popover。
-
-### 2. ⚡ 雙網卡智慧雙軌分流 (Split Tunneling)
-- **校內高速流量**：中興大學校內網段（`140.120.*`）自動綁定千兆有線網路（Ethernet）。
-- **校外對外流量**：依使用者授權及適用網路規範選擇 Wi-Fi / 個人熱點；實際分流及連線持續性仍須驗證。
-
-### 3. 🛡️ 違規防禦與計中黑名單預警 (NCHU Security)
-- **P2P 主動防禦**：背景掃描常見 P2P / BT 下載工具（如 qBittorrent、Transmission、Thunder 等），主動提示與防護，防止被計中鎖卡斷網。
-- **計中超流名單同步**：自動查詢興大計中 Top 100 / 鎖卡名單，提早警示。
-
-### 4. 🌙 闔蓋與閒置保護 (Lid & Idle Guard)
-- **Lid Guard**：偵測 Mac 螢幕闔蓋時，自動暫停背景串流播放與凍結高耗能傳輸，防止睡眠期間偷跑流量。
-- **Idle Guard**：系統閒置達設定時間自動降級守護。
-
-### 5. 🤖 開發者與 AI 生態保護
-- 內建判定機制保護背景重要開發與 AI 代理工作流，避免切換網路時中斷連線。
+### 3. 🛡️ 交易式自動備援與建議型防護（預設關閉）
+- **自動 Wi-Fi 備援（95%）**：預設停用且鎖定 Dry-Run 預演模式；需明確開啟授權與關閉 Dry-Run 才會透過 `TransactionalRecoveryCoordinator` 執行具快照、後置條件驗證與自動回滾／Safe Mode 的服務排序切換，並支援 opt-in 保護進行中的開發／AI 工作流（Codex / Antigravity / VS Code / Git / SSH）。
+- **離座／闔蓋守護（Lid & Idle Guard）**：透過 `IOKit`（`AppleClamshellState`）、`CGDisplayIsBuiltin`（辨識闔蓋外接螢幕桌面模式）、`CGEventSource` 與 `pmset` 音訊斷言偵測無人值守狀態，**目前僅提供通知／稽核建議，絕不強制暫停或終止任何程序**。
+- **雙軌分流（Split Routing）與 P2P 自動終止**：新版原生面板中目前維持**停用／尚未接線**狀態（`NG-005` / `NG-009` 考量，避免寫死 CDN 網段或未授權終止程序）。
 
 ---
 
@@ -44,18 +34,28 @@
 
 ```text
 NCHU-NetGuard/
-├── src/
-│   ├── main.swift              # macOS 原生狀態列 App 核心原始碼
-│   ├── Info.plist              # macOS 應用程式設定
-│   └── Resources/
-│       └── popover.html        # 狀態列互動式面板 UI (Webview)
-├── scripts/
-│   ├── traffic_monitor.py      # CLI 終端機流量查詢工具
-│   └── check_traffic.sh        # 便捷啟動腳本
-├── Makefile                    # 一鍵編譯與打包腳本
-├── docs/ROADMAP.md             # R4.0–R6.0 升級藍圖
-├── LICENSE                     # CC0-1.0 授權條款
-└── README.md
+├── Package.swift               # SwiftPM 多模組封裝定義
+├── Sources/
+│   ├── NetGuardCore/           # 核心資料契約、配額門檻與安全錯誤型別
+│   ├── TrafficEngine/          # 64-bit sysctl 讀取、去重計數器與配額對帳引擎
+│   ├── NetworkEngine/          # 證據型網路分類器、Ping 解析與備援品質閘門
+│   ├── CampusProviders/NCHU/   # 興大 Top 1000／鎖卡解析器與速率限制快取
+│   ├── DataStore/              # SQLite 歷史帳本、稽核日誌與舊版遷移
+│   ├── RecoveryEngine/         # 交易式快照、自動回滾與 Safe Mode 協調器
+│   ├── PolicyEngine/           # 規則優先序與受保護工作流延後評估
+│   ├── PowerGuard/             # 闔蓋、外接螢幕、閒置與音訊狀態評估
+│   ├── WorkflowGuard/          # opt-in 工作流程序比對
+│   ├── PredictionEngine/       # 耗盡預估與突波異常偵測
+│   ├── AppMonitor/             # nettop 程序流量聚合（自程序啟動累計）
+│   ├── Diagnostics/            # 去識別化診斷與隱私遮罩
+│   └── PlatformAdapters/       # macOS networksetup 與帶超時子進程封裝
+├── Apps/NetGuardApp/           # 原生 macOS 狀態列 App 與 6 分頁 SwiftUI 儀表板
+├── Sources/NetGuardCLI/        # Swift CLI（`netguard-cli --json`）
+├── scripts/traffic_monitor.py  # Python CLI 查詢工具
+├── tests/ & Tests/             # 靜態安全測試、CLI 契約測試與 SwiftPM XCTests
+├── src/                        # 已棄用的舊版單檔 App（僅供封存參考）
+├── docs/                       # ROADMAP、ARCHITECTURE、THREAT_MODEL 與實機驗證報告
+└── Makefile                    # 建置、安裝與測試腳本
 ```
 
 ---
@@ -67,23 +67,17 @@ NCHU-NetGuard/
 - Apple Silicon (M1/M2/M3/M4) 或 Intel Mac
 - Xcode Command Line Tools (`xcode-select --install`)
 
-### 一鍵編譯
-在專案根目錄下執行：
-
+### 建置與驗證
 ```bash
-make
-```
-
-編譯完成後，可依需求建置或安裝：
-```bash
-make build        # 預設編譯 R5.0 模組化原生 SwiftUI App -> build/NCHU-NetGuard.app
-make install      # 安裝原生 SwiftUI App 至 ~/Applications/NCHU-NetGuard.app
-make build-legacy # 編譯已棄用的舊版單檔 App -> build/NCHUTraffic.app（僅供封存參考）
+make build        # 預設編譯原生 App -> build/NCHU-NetGuard.app
+make install      # 安裝原生 App 至 ~/Applications/NCHU-NetGuard.app
 make test         # 執行靜態安全、CLI 契約與全部 SwiftPM 單元測試
+make build-legacy # 編譯已棄用的舊版單檔 App -> build/NCHUTraffic.app（僅供封存參考）
 ```
 
 ---
 
-## 📜 開源協議 (License)
+## 📜 開發藍圖與授權
 
-本儲存庫既有授權為 [CC0 1.0 Universal](LICENSE)（SPDX: CC0-1.0）。完整條文參見 [Creative Commons 官方法律文本](https://creativecommons.org/publicdomain/zero/1.0/legalcode.en)。歡迎中興大學校友與開發者提交 PR 或回報 Issue！
+- 開發規格與安全護欄見 [docs/ROADMAP.md](docs/ROADMAP.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) 與 [docs/R5_REAL_DEVICE_VALIDATION.md](docs/R5_REAL_DEVICE_VALIDATION.md)。
+- 本儲存庫採用 [CC0 1.0 Universal](LICENSE)（SPDX: `CC0-1.0`）。

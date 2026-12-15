@@ -9,19 +9,50 @@ public enum QuotaAlertLevel: String, Codable, Sendable, Equatable {
     case unknown
 }
 
+/// Distinguishes exact campus measurement from "table parsed cleanly but IP not listed" and "unavailable".
+/// Being absent from Top 1000 does NOT prove 0 GB usage or safe quota when local data is unknown/stale.
+public enum ProviderListingState: String, Codable, Sendable, Equatable {
+    case exact
+    case notListed
+    case unavailable
+}
+
 public struct ProviderUsageObservation: Codable, Sendable, Equatable {
     public let rxBytes: UInt64
     public let txBytes: UInt64
     public let observedAt: Date?
     public let freshness: DataFreshness
+    public let listingState: ProviderListingState
 
     public var totalBytes: UInt64 { rxBytes &+ txBytes }
 
-    public init(rxBytes: UInt64, txBytes: UInt64, observedAt: Date?, freshness: DataFreshness) {
+    public init(
+        rxBytes: UInt64,
+        txBytes: UInt64,
+        observedAt: Date?,
+        freshness: DataFreshness,
+        listingState: ProviderListingState? = nil
+    ) {
         self.rxBytes = rxBytes
         self.txBytes = txBytes
         self.observedAt = observedAt
         self.freshness = freshness
+        if let listingState {
+            self.listingState = listingState
+        } else {
+            self.listingState = (freshness == .fresh) ? .exact : .unavailable
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.rxBytes = try c.decode(UInt64.self, forKey: .rxBytes)
+        self.txBytes = try c.decode(UInt64.self, forKey: .txBytes)
+        self.observedAt = try c.decodeIfPresent(Date.self, forKey: .observedAt)
+        let f = try c.decode(DataFreshness.self, forKey: .freshness)
+        self.freshness = f
+        self.listingState = try c.decodeIfPresent(ProviderListingState.self, forKey: .listingState)
+            ?? (f == .fresh ? .exact : .unavailable)
     }
 }
 
@@ -32,7 +63,7 @@ public struct DimensionQuotaStatus: Codable, Sendable, Equatable {
     public let conservativeRemainingBytes: UInt64?
     public let usageRatio: Double?
     public let alertLevel: QuotaAlertLevel
-    /// True when local counters are `.stale` (e.g., sleep gap) and no fresh provider supersedes them (R4).
+    /// True when local counters are `.stale` (e.g., sleep gap) and no fresh exact provider supersedes them (R4).
     public let isLowerBoundEstimate: Bool
 
     public init(
@@ -66,7 +97,7 @@ public struct DimensionQuotaStatus: Codable, Sendable, Equatable {
 }
 
 /// Side-by-side reconciliation of local counter estimates and campus provider observations.
-/// Never assumes `max()` or summation is authoritative; preserves freshness and discrepancy.
+/// Never assumes `max()` or summation is authoritative; preserves freshness, listing state, and discrepancy.
 public struct ReconciledQuotaStatus: Codable, Sendable, Equatable {
     public let profileID: String
     public let download: DimensionQuotaStatus
@@ -74,7 +105,42 @@ public struct ReconciledQuotaStatus: Codable, Sendable, Equatable {
     public let total: DimensionQuotaStatus
     public let localFreshness: DataFreshness
     public let providerFreshness: DataFreshness
+    public let providerListingState: ProviderListingState
     public let overallAlertLevel: QuotaAlertLevel
+
+    public init(
+        profileID: String,
+        download: DimensionQuotaStatus,
+        upload: DimensionQuotaStatus,
+        total: DimensionQuotaStatus,
+        localFreshness: DataFreshness,
+        providerFreshness: DataFreshness,
+        providerListingState: ProviderListingState = .unavailable,
+        overallAlertLevel: QuotaAlertLevel
+    ) {
+        self.profileID = profileID
+        self.download = download
+        self.upload = upload
+        self.total = total
+        self.localFreshness = localFreshness
+        self.providerFreshness = providerFreshness
+        self.providerListingState = providerListingState
+        self.overallAlertLevel = overallAlertLevel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.profileID = try c.decode(String.self, forKey: .profileID)
+        self.download = try c.decode(DimensionQuotaStatus.self, forKey: .download)
+        self.upload = try c.decode(DimensionQuotaStatus.self, forKey: .upload)
+        self.total = try c.decode(DimensionQuotaStatus.self, forKey: .total)
+        self.localFreshness = try c.decode(DataFreshness.self, forKey: .localFreshness)
+        let pf = try c.decode(DataFreshness.self, forKey: .providerFreshness)
+        self.providerFreshness = pf
+        self.providerListingState = try c.decodeIfPresent(ProviderListingState.self, forKey: .providerListingState)
+            ?? (pf == .fresh ? .exact : .unavailable)
+        self.overallAlertLevel = try c.decode(QuotaAlertLevel.self, forKey: .overallAlertLevel)
+    }
 }
 
 public enum QuotaReconciler {
@@ -86,7 +152,11 @@ public enum QuotaReconciler {
         provider: ProviderUsageObservation?
     ) -> ReconciledQuotaStatus {
         let providerFreshness = provider?.freshness ?? .unknown
-        let trustedProvider: ProviderUsageObservation? = (provider?.freshness == .fresh) ? provider : nil
+        let providerListingState = provider?.listingState ?? .unavailable
+        // ONLY `.fresh` + `.exact` provider rows provide measured byte usage.
+        // `.notListed` means "below Top 1000 threshold", NEVER "0 bytes used / safe".
+        let trustedProvider: ProviderUsageObservation? =
+            (provider?.freshness == .fresh && provider?.listingState == .exact) ? provider : nil
 
         let dl = evaluateDimension(
             limit: profile.downloadLimitBytes,
@@ -115,6 +185,7 @@ public enum QuotaReconciler {
             total: total,
             localFreshness: localFreshness,
             providerFreshness: providerFreshness,
+            providerListingState: providerListingState,
             overallAlertLevel: overall
         )
     }

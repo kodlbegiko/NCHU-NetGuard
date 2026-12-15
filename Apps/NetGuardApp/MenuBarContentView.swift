@@ -80,9 +80,18 @@ struct MenuBarContentView: View {
         if viewModel.selectedProfileChoice == .unclassified {
             return viewModel.t("網路歸屬未確認，暫不判定剩餘配額。", "Network unclassified; quota not evaluated yet.")
         }
-        let providerLabel = viewModel.reconciledQuota?.providerFreshness == .fresh
-            ? viewModel.t("校方資料已同步", "Campus synced")
-            : viewModel.t("校方資料未知（僅本機估計）", "Campus unknown (local estimate)")
+        let providerLabel: String = {
+            guard let q = viewModel.reconciledQuota else {
+                return viewModel.t("校方資料未知（僅本機估計）", "Campus unknown (local estimate)")
+            }
+            if q.providerFreshness == .fresh && q.providerListingState == .exact {
+                return viewModel.t("校方資料已同步", "Campus synced")
+            }
+            if q.providerFreshness == .fresh && q.providerListingState == .notListed {
+                return viewModel.t("校方未上榜（非 0 GB，僅本機估計）", "Not on Top 1000 (local est.)")
+            }
+            return viewModel.t("校方資料未知（僅本機估計）", "Campus unknown (local estimate)")
+        }()
         let modeLabel = viewModel.executionModeLabel
         return "\(modeLabel) • \(providerLabel)"
     }
@@ -228,7 +237,7 @@ struct MenuBarContentView: View {
                     Label(viewModel.t("下載", "Download"), systemImage: "arrow.down")
                         .font(.caption)
                         .foregroundStyle(downloadBlue)
-                    Text(NetGuardViewModel.formatBitsPerSec(viewModel.physicalRxRate))
+                    Text(viewModel.isLiveRateUnavailable ? viewModel.t("暫無資料", "N/A") : NetGuardViewModel.formatBitsPerSec(viewModel.physicalRxRate))
                         .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -237,7 +246,7 @@ struct MenuBarContentView: View {
                     Label(viewModel.t("上傳", "Upload"), systemImage: "arrow.up")
                         .font(.caption)
                         .foregroundStyle(uploadMagenta)
-                    Text(NetGuardViewModel.formatBitsPerSec(viewModel.physicalTxRate))
+                    Text(viewModel.isLiveRateUnavailable ? viewModel.t("暫無資料", "N/A") : NetGuardViewModel.formatBitsPerSec(viewModel.physicalTxRate))
                         .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

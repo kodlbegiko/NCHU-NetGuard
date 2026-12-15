@@ -84,11 +84,20 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
     private var currentDateKey: String?
     private var states: [String: InterfaceState] = [:]
     private var _archivedDays: [DailyTrafficArchive] = []
+    private var _lastSampleReadFailed: Bool = false
 
     public var archivedDays: [DailyTrafficArchive] {
         lock.lock()
         defer { lock.unlock() }
         return _archivedDays
+    }
+
+    /// True when the most recent `ingest(_:)` batch was empty (e.g. `sysctl` read failed),
+    /// signaling UI that live throughput is unavailable rather than genuinely 0 bps.
+    public var lastSampleReadFailed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastSampleReadFailed
     }
 
     public init(
@@ -104,11 +113,22 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
     }
 
     /// Ingests a batch of interface counter samples. Returns an archive if a day rollover occurred.
+    /// If `samples` is empty (e.g. underlying `sysctl` read failed), preserves daily accumulators,
+    /// zeroes instantaneous rates, and marks tracked interfaces `.stale` so phantom speed never sticks.
     @discardableResult
     public func ingest(_ samples: [RawInterfaceSample]) -> DailyTrafficArchive? {
         lock.lock()
         defer { lock.unlock() }
-        guard let firstDate = samples.first?.capturedAt else { return nil }
+        guard let firstDate = samples.first?.capturedAt else {
+            _lastSampleReadFailed = true
+            for name in states.keys {
+                states[name]?.rxRate = 0
+                states[name]?.txRate = 0
+                states[name]?.freshness = .stale
+            }
+            return nil
+        }
+        _lastSampleReadFailed = false
         let archive = rolloverIfNeededLocked(at: firstDate)
 
         var seenNames = Set<String>()
@@ -134,6 +154,7 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         states.removeAll()
         currentDateKey = nil
         _archivedDays.removeAll()
+        _lastSampleReadFailed = false
     }
 
     /// Returns per-interface daily summaries keyed by interface name.

@@ -15,11 +15,12 @@
   - Zero `SIGKILL`, zero unbounded bare `Process()` outside `BoundedSubprocess.swift`.
   - Default-off safety invariants verified (`dryRunOnly = true`, `automationAuthorized = false`, all mutation toggles `false`).
   - Legacy snapshot isolation (`.nchu_network_snapshot_legacy.json`) and no fabricated speed bursts.
-- **SwiftPM Modular Test Suite (`swift test`)**: **38 / 38 passed** across 6 test targets (`NetGuardCoreTests`, `TrafficEngineTests`, `RecoveryEngineTests`, `NetworkEngineTests`, `AutomationTests`, `ObservabilityTests`), including:
-  - `NetworkClassifier` evidence-based `confirmed` vs `inferred` classification and non-campus `10.10.x` café exclusion.
-  - `PingOutputParser` 5-case fallback quality gate (healthy, 33.3% loss, 320 ms high latency, missing RTT, non-zero exit code).
-  - `FileRecoverySnapshotStore` `lstat` quarantine tests covering `ENOENT`, writable quarantine move, read-only directory (`chmod 555`), and inaccessible directory (`chmod 000` / `EACCES`).
-  - `InterfaceCounterTracker.resetAll()` delete-all baseline verification and SQLite schema v2 audit persistence + bounded retention.
+- **SwiftPM Modular Test Suite (`swift test`)**: **43 / 43 passed** across 6 test targets (`NetGuardCoreTests`, `TrafficEngineTests`, `RecoveryEngineTests`, `NetworkEngineTests`, `AutomationTests`, `ObservabilityTests`), including:
+  - `QuotaReconciler` `ProviderListingState` (`.exact` vs `.notListed` vs `.unavailable`): verifies Top 1000 absence never turns `.unknown`/`.stale` local state into green `.normal`.
+  - `NCHUHTMLParser.parseBlocklist` fail-closed verification: rejects arbitrary HTTP 200 error/portal HTML without NCHU blocklist markers as `.unknown`.
+  - `NetworkClassifier` evidence-based `confirmed` vs `inferred` classification, non-campus `10.10.x` café exclusion, and roaming SSID (`eduroam` / `TANetRoaming`) corroboration requirement.
+  - `InterfaceCounterTracker` empty-sample handling (preserves daily totals, zeroes live rate, flags `.stale` + `lastSampleReadFailed`), `resetAll()` delete-all baseline, and SQLite schema v2 audit persistence.
+  - `PingOutputParser` 5-case fallback quality gate and `FileRecoverySnapshotStore` `lstat` quarantine tests (`ENOENT`, writable move, `chmod 555`, `chmod 000` / `EACCES`).
 
 ---
 
@@ -75,6 +76,8 @@ Measured via `ps -o %cpu=,rss=,time= -p <pid>` and macOS `footprint -p <pid>` (w
 | Sparkline Pre-Opt (`sparklineSpeed` via SwiftUI `MenuBarExtra`, 2s tick, lazy `NSImage` + `NSBezierPath`) | 20.1 s (8 s settle, `n=20`) | `0.90%` (`0.180s / 20.1s`) | `0.60%` / `4.40%` | `20 MB` | `83.3 MB` | RAM ✅, CPU 🟡 (SwiftUI AutoLayout churn) |
 | **Pass 3 (`sparklineSpeed` via native AppKit `NSStatusItem` + CoreText reusable `CGContext` bitmap + fixed width + lazy Popover/Dashboard teardown + `IOKit` clamshell + reusable `sysctl` pool + 3s coalesced tick)** | **30.38 s (10 s settle, `n=30`)** | **`0.39%`** (`0.120s / 30.38s`) | **`0.22%` / `2.10%`** | **`15 MB`** | **`49.6 MB`** | **CPU ✅ (`0.39% <= 0.5%`), RAM ✅ (`15 MB <= 80 MB`)** |
 | **Pass 3 (`compactQuota` via native AppKit `NSStatusItem` + lazy UI teardown + 5s coalesced tick)** | **20.24 s (8 s settle, `n=20`)** | **`0.05%`** (`0.010s / 20.24s`) | **`0.00%` / `0.00%`** | **`17 MB`** | **`54.2 MB`** | **CPU ✅ (`0.05% <= 0.5%`), RAM ✅ (`17 MB <= 80 MB`)** |
+
+> **Benchmark Window Caveat**: The Pass 3 runs above measure 20–30 second settled windows, which are shorter than the 60–180 second periodic background task cadence (SQLite persistence, campus provider check, power evaluation). They verify steady-state sampling & menu bar rendering efficiency, but a 30-minute soak and 168-hour multi-day read-only run (covering sleep/wake, clamshell external display, hotspot switches, and midnight rollover) remain required to certify long-duration stability and memory flatness.
 
 ---
 

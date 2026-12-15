@@ -129,9 +129,14 @@ public struct QuotaProfile: Codable, Sendable, Equatable {
     public let downloadLimitBytes: UInt64?
     public let uploadLimitBytes: UInt64?
     public let totalLimitBytes: UInt64?
+    /// Local ledger rollover boundary (local midnight = 0). Distinct from campus throttle-lift window.
     public let resetHourLocal: Int
     public let policySourceURL: String?
     public let policyVerifiedAt: Date?
+    /// Human-readable source/scope disclosure (e.g. conservative default vs dorm-specific rule revision).
+    public let policyNote: String?
+    /// Campus throttle-lift schedule if documented separately from confirmed counter reset time.
+    public let throttleLiftHintLocal: String?
 
     public init(
         schemaVersion: String = NetGuardSchema.currentVersion,
@@ -143,7 +148,9 @@ public struct QuotaProfile: Codable, Sendable, Equatable {
         totalLimitBytes: UInt64?,
         resetHourLocal: Int = 0,
         policySourceURL: String? = nil,
-        policyVerifiedAt: Date? = nil
+        policyVerifiedAt: Date? = nil,
+        policyNote: String? = nil,
+        throttleLiftHintLocal: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -155,21 +162,44 @@ public struct QuotaProfile: Codable, Sendable, Equatable {
         self.resetHourLocal = resetHourLocal
         self.policySourceURL = policySourceURL
         self.policyVerifiedAt = policyVerifiedAt
+        self.policyNote = policyNote
+        self.throttleLiftHintLocal = throttleLiftHintLocal
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decode(String.self, forKey: .schemaVersion)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.scope = try c.decode(QuotaScope.self, forKey: .scope)
+        self.downloadLimitBytes = try c.decodeIfPresent(UInt64.self, forKey: .downloadLimitBytes)
+        self.uploadLimitBytes = try c.decodeIfPresent(UInt64.self, forKey: .uploadLimitBytes)
+        self.totalLimitBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalLimitBytes)
+        self.resetHourLocal = try c.decodeIfPresent(Int.self, forKey: .resetHourLocal) ?? 0
+        self.policySourceURL = try c.decodeIfPresent(String.self, forKey: .policySourceURL)
+        self.policyVerifiedAt = try c.decodeIfPresent(Date.self, forKey: .policyVerifiedAt)
+        self.policyNote = try c.decodeIfPresent(String.self, forKey: .policyNote)
+        self.throttleLiftHintLocal = try c.decodeIfPresent(String.self, forKey: .throttleLiftHintLocal)
     }
 
     /// Conservative SI decimal GB (10^9 bytes/GB) matching campus quota policy (NG-012).
     public static let bytesPerDecimalGB: UInt64 = 1_000_000_000
 
+    /// Conservative reminder baseline (7 GB DL / 4 GB UL per 2023 NCHU CC announcement).
+    /// Note: NCHU Dorm 2 Rules Art. 26 (rev. 115/06/25) specify 8 GB IN / 5 GB OUT with throttle lifted at 05:00;
+    /// local ledger rolls over at 00:00 local midnight, and 05:00 throttle lift is NOT confirmed as counter reset.
     public static let nchuDormWiredBaseline = QuotaProfile(
         id: "nchu-dorm-wired",
-        name: "NCHU Dorm Wired (11 GB total / 7 GB DL / 4 GB UL)",
+        name: "NCHU Dorm Wired (Conservative 7 GB DL / 4 GB UL reminder)",
         scope: .dormWired,
         downloadLimitBytes: 7 * bytesPerDecimalGB,
         uploadLimitBytes: 4 * bytesPerDecimalGB,
         totalLimitBytes: 11 * bytesPerDecimalGB,
         resetHourLocal: 0,
-        policySourceURL: "https://top100.nchu.edu.tw/",
-        policyVerifiedAt: nil
+        policySourceURL: "https://cc.nchu.edu.tw/p/406-1000-788,r36.php?Lang=zh-tw",
+        policyVerifiedAt: nil,
+        policyNote: "Conservative 7/4 GB reminder (2023 NCHU CC all-dorm notice). NCHU Dorm 2 Art. 26 (115/06/25) lists 8/5 GB; confirm your dorm's current rule.",
+        throttleLiftHintLocal: "05:00 throttle lift per Dorm 2 Art. 26 (local ledger rolls over at 00:00; campus counter reset hour unconfirmed)"
     )
 
     public static let nchuCampusWifiBaseline = QuotaProfile(
@@ -180,8 +210,10 @@ public struct QuotaProfile: Codable, Sendable, Equatable {
         uploadLimitBytes: 5 * bytesPerDecimalGB,
         totalLimitBytes: 15 * bytesPerDecimalGB,
         resetHourLocal: 0,
-        policySourceURL: "https://top100.nchu.edu.tw/",
-        policyVerifiedAt: nil
+        policySourceURL: "https://cc.nchu.edu.tw/network-c/wireless_roaming.html",
+        policyVerifiedAt: nil,
+        policyNote: "Local reminder baseline; eduroam/TANetRoaming are cross-campus SSIDs and require NCHU network corroboration.",
+        throttleLiftHintLocal: nil
     )
 }
 

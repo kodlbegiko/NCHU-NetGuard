@@ -121,6 +121,10 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var lastProviderRefreshAt: Date = Date()
     @ObservationIgnored private var lastProbeAt: Date = Date()
     @ObservationIgnored private var lastPowerCheckAt: Date = Date()
+    @ObservationIgnored private var isPersistingInFlight: Bool = false
+    @ObservationIgnored private var isProviderRefreshInFlight: Bool = false
+    @ObservationIgnored private var isPowerEvalInFlight: Bool = false
+    @ObservationIgnored private var isProbeInFlight: Bool = false
     @ObservationIgnored nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var sparklineBuffer: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
     @ObservationIgnored private var lastSparklineSignature: MenuBarSparklineRenderer.RenderSignature?
@@ -240,6 +244,7 @@ public final class NetGuardViewModel {
                 providerObservation = nil
                 providerObservationScope = nil
                 providerObservationIP = nil
+                providerObservationDateKey = nil
             }
             if !isApplyingAutoClassification {
                 hasManualProfileOverride = true
@@ -263,6 +268,8 @@ public final class NetGuardViewModel {
     public var unclassifiedTotalBytes: UInt64 = 0
     public var physicalRxRate: Double = 0
     public var physicalTxRate: Double = 0
+    /// True when the latest `sysctl` counter sample returned empty (live throughput unavailable, distinct from 0 bps).
+    public var isLiveRateUnavailable: Bool = false
 
     // 60-second rolling dual-line chart buffer (30 points @ 2s interval)
     public var liveTrendPoints: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
@@ -273,9 +280,12 @@ public final class NetGuardViewModel {
     public var anomaly: AnomalyReport?
     public var appTrafficSummary: AppTrafficSummary?
     public var blockStatus: NCHUBlockStatus?
+    @ObservationIgnored private var blockStatusIP: String?
+    @ObservationIgnored private var blockStatusDateKey: String?
     public var providerObservation: ProviderUsageObservation?
     @ObservationIgnored private var providerObservationScope: String?
     @ObservationIgnored private var providerObservationIP: String?
+    @ObservationIgnored private var providerObservationDateKey: String?
     @ObservationIgnored private let providerCacheTTLSeconds: TimeInterval = 300.0
     public var diagnosticsReport: RedactedDiagnosticsReport?
     public var statusBannerMessage: String?
@@ -428,37 +438,56 @@ public final class NetGuardViewModel {
                 guard !Task.isCancelled else { break }
                 await self?.refreshAsync()
 
-                // Deterministic wall-clock interval scheduling (immune to dynamic 2s/5s step transitions)
+                // Non-blocking background scheduling: slow SQLite/HTTPS/power/ping jobs NEVER stall live throughput sampling,
+                // and per-job in-flight guards prevent overlapping runs of the same job kind.
                 let now = Date()
-                let due = await MainActor.run { () -> (persist: Bool, provider: Bool, power: Bool, probe: Bool) in
-                    guard let self else { return (false, false, false, false) }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
                     let uiOpen = self.activeVisibleSurfaces > 0
-                    let persistDue = now.timeIntervalSince(self.lastPersistAt) >= 60.0
+
+                    if !self.isPersistingInFlight && now.timeIntervalSince(self.lastPersistAt) >= 60.0 {
+                        self.lastPersistAt = now
+                        self.isPersistingInFlight = true
+                        Task { [weak self] in
+                            guard let self else { return }
+                            defer { self.isPersistingInFlight = false }
+                            await self.persistTodayToSQLite()
+                        }
+                    }
+
                     let providerInterval: TimeInterval = uiOpen ? 60.0 : 180.0
-                    let providerDue = now.timeIntervalSince(self.lastProviderRefreshAt) >= providerInterval
+                    if !self.isProviderRefreshInFlight && now.timeIntervalSince(self.lastProviderRefreshAt) >= providerInterval {
+                        self.lastProviderRefreshAt = now
+                        self.isProviderRefreshInFlight = true
+                        Task { [weak self] in
+                            guard let self else { return }
+                            defer { self.isProviderRefreshInFlight = false }
+                            await self.refreshCampusProviders(manual: false)
+                        }
+                    }
+
                     let powerActive = uiOpen || self.lidGuardEnabled || self.autoFailoverEnabled
                     let powerInterval: TimeInterval = (self.lidGuardEnabled || uiOpen) ? 60.0 : 120.0
-                    let powerDue = powerActive && now.timeIntervalSince(self.lastPowerCheckAt) >= powerInterval
-                    let probeDue = uiOpen && now.timeIntervalSince(self.lastProbeAt) >= 120.0
-                    return (persistDue, providerDue, powerDue, probeDue)
-                }
+                    if powerActive && !self.isPowerEvalInFlight && now.timeIntervalSince(self.lastPowerCheckAt) >= powerInterval {
+                        self.lastPowerCheckAt = now
+                        self.isPowerEvalInFlight = true
+                        Task { [weak self] in
+                            guard let self else { return }
+                            defer { self.isPowerEvalInFlight = false }
+                            await self.evaluatePowerAndWorkflows()
+                            await self.evaluateAutomatedFailoverIfNeeded()
+                        }
+                    }
 
-                if due.persist {
-                    await MainActor.run { self?.lastPersistAt = now }
-                    await self?.persistTodayToSQLite()
-                }
-                if due.provider {
-                    await MainActor.run { self?.lastProviderRefreshAt = now }
-                    await self?.refreshCampusProviders(manual: false)
-                }
-                if due.power {
-                    await MainActor.run { self?.lastPowerCheckAt = now }
-                    await self?.evaluatePowerAndWorkflows()
-                    await self?.evaluateAutomatedFailoverIfNeeded()
-                }
-                if due.probe {
-                    await MainActor.run { self?.lastProbeAt = now }
-                    await self?.probeNetworkQualityAndIdentity(includePing: true)
+                    if uiOpen && !self.isProbeInFlight && now.timeIntervalSince(self.lastProbeAt) >= 120.0 {
+                        self.lastProbeAt = now
+                        self.isProbeInFlight = true
+                        Task { [weak self] in
+                            guard let self else { return }
+                            defer { self.isProbeInFlight = false }
+                            await self.probeNetworkQualityAndIdentity(includePing: true)
+                        }
+                    }
                 }
             }
         }
@@ -497,6 +526,10 @@ public final class NetGuardViewModel {
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
+            providerObservationDateKey = nil
+            blockStatus = nil
+            blockStatusIP = nil
+            blockStatusDateKey = nil
             Task {
                 await persistRolledOverLedgers(dateKey: archived.dateKey, ledgers: finishedLedgers)
             }
@@ -546,23 +579,41 @@ public final class NetGuardViewModel {
             throughputHistory.removeFirst(throughputHistory.count - 30)
         }
 
+        let sampleFailed = tracker.lastSampleReadFailed
+        if isLiveRateUnavailable != sampleFailed {
+            isLiveRateUnavailable = sampleFailed
+        }
+
         let localFreshness: DataFreshness = summaries.contains(where: { $0.kind.isCountedInPhysicalTotal && $0.freshness == .stale })
             ? .stale
             : (summaries.isEmpty ? .unknown : .fresh)
 
-        // Re-evaluate provider observation freshness against TTL + active scope/IP (R1)
+        // Re-evaluate provider observation freshness against TTL + active scope/IP/date (R1 + race guard)
+        let todayKey = Self.dayKeyFormatter.string(from: now)
+        if let bsIP = blockStatusIP, (bsIP != localIPv4 || blockStatusDateKey != todayKey) {
+            blockStatus = nil
+            blockStatusIP = nil
+            blockStatusDateKey = nil
+        }
         let effectiveProvider: ProviderUsageObservation? = {
             guard let obs = providerObservation,
                   providerObservationScope == activeKey,
-                  providerObservationIP == localIPv4 else {
+                  providerObservationIP == localIPv4,
+                  providerObservationDateKey == todayKey else {
                 return nil
             }
             guard let observedAt = obs.observedAt else {
-                return ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown)
+                return ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable)
             }
             let age = now.timeIntervalSince(observedAt)
             let effFreshness: DataFreshness = (obs.freshness == .fresh && age > providerCacheTTLSeconds) ? .stale : obs.freshness
-            return ProviderUsageObservation(rxBytes: obs.rxBytes, txBytes: obs.txBytes, observedAt: observedAt, freshness: effFreshness)
+            return ProviderUsageObservation(
+                rxBytes: obs.rxBytes,
+                txBytes: obs.txBytes,
+                observedAt: observedAt,
+                freshness: effFreshness,
+                listingState: obs.listingState
+            )
         }()
 
         // Evaluate quota against ONLY the active scope's isolated ledger (never mixed with secondary NICs)
@@ -873,18 +924,32 @@ public final class NetGuardViewModel {
     }
 
     /// Queries NCHU Top 1000 & IP Blocklist when on campus IP (140.120.*) or explicitly requested (saves idle TLS overhead off-campus).
+    /// Binds request-time `(ip, scope, dateKey)` BEFORE awaiting and discards stale responses if the network/day changed in-flight.
     public func refreshCampusProviders(manual: Bool = true) async {
-        if localIPv4.hasPrefix("140.120.") {
-            let result = await campusProvider.fetchTop1000(targetIP: localIPv4)
+        let reqIP = localIPv4
+        let reqScope = selectedProfileChoice.ledgerKey
+        let reqDateKey = Self.dayKeyFormatter.string(from: Date())
+
+        if reqIP.hasPrefix("140.120.") {
+            let result = await campusProvider.fetchTop1000(targetIP: reqIP)
+            let nowDateKey = Self.dayKeyFormatter.string(from: Date())
+            // Discard stale response if network IP, scope, or local day changed while request was in-flight
+            guard localIPv4 == reqIP,
+                  selectedProfileChoice.ledgerKey == reqScope,
+                  nowDateKey == reqDateKey else {
+                return
+            }
             providerObservation = result.observation
-            providerObservationScope = selectedProfileChoice.ledgerKey
-            providerObservationIP = localIPv4
+            providerObservationScope = reqScope
+            providerObservationIP = reqIP
+            providerObservationDateKey = reqDateKey
             await refreshCampusBlocklist()
             refreshNow()
         } else {
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
+            providerObservationDateKey = nil
             if manual {
                 await refreshCampusBlocklist()
                 refreshNow()
@@ -1075,6 +1140,10 @@ public final class NetGuardViewModel {
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
+            providerObservationDateKey = nil
+            blockStatus = nil
+            blockStatusIP = nil
+            blockStatusDateKey = nil
             // Reset sticky manual override & stale ping metrics on network change
             hasManualProfileOverride = false
             if !includePing {
@@ -1209,9 +1278,18 @@ public final class NetGuardViewModel {
     }
 
     public func refreshCampusBlocklist() async {
-        let ipArg = localIPv4 == "—" ? nil : localIPv4
+        let reqIP = localIPv4
+        let ipArg = reqIP == "—" ? nil : reqIP
+        let reqDateKey = Self.dayKeyFormatter.string(from: Date())
         let status = await campusProvider.fetchBlocklist(targetIP: ipArg)
+        let nowDateKey = Self.dayKeyFormatter.string(from: Date())
+        // Discard stale blocklist result if IP or day changed while request was in-flight
+        guard localIPv4 == reqIP, nowDateKey == reqDateKey else {
+            return
+        }
         blockStatus = status
+        blockStatusIP = reqIP
+        blockStatusDateKey = reqDateKey
         appendEvent(
             EventRecord(
                 id: UUID().uuidString,

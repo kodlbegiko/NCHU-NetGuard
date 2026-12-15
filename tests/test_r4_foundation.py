@@ -168,9 +168,12 @@ class TestCLITLSAndContract(unittest.TestCase):
         self.assertNotIn("NSScreen.screens.count > 1", vm_src)
         menubar_src = (REPO_ROOT / "Apps" / "NetGuardApp" / "MenuBarContentView.swift").read_text(encoding="utf-8")
         self.assertIn("viewModel.executionModeLabel", menubar_src)
-        # Audit regression guards: secondary NIC uses tracker.summaries(), snapshot check uses lstat
+        # Audit regression guards: secondary NIC uses tracker.summaries(), snapshot check uses lstat,
+        # provider requests capture request-time identity, and polling loop is non-blocking
         self.assertIn("tracker.summaries().values", vm_src)
         self.assertIn("lstat(snapPath", vm_src)
+        self.assertIn("guard localIPv4 == reqIP", vm_src)
+        self.assertIn("isProviderRefreshInFlight", vm_src)
 
 
 if __name__ == "__main__":
