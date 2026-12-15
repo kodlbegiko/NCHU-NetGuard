@@ -111,8 +111,17 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         guard let firstDate = samples.first?.capturedAt else { return nil }
         let archive = rolloverIfNeededLocked(at: firstDate)
 
+        var seenNames = Set<String>()
+        seenNames.reserveCapacity(samples.count)
         for sample in samples {
+            seenNames.insert(sample.interfaceName)
             ingestSingleLocked(sample)
+        }
+
+        // Zero live rates for any previously-seen interface that was unplugged/removed so phantom throughput never sticks
+        for name in states.keys where !seenNames.contains(name) {
+            states[name]?.rxRate = 0
+            states[name]?.txRate = 0
         }
         return archive
     }
@@ -222,13 +231,14 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
             _archivedDays.removeFirst(_archivedDays.count - maxArchivedDays)
         }
 
-        // Reset daily accumulators while keeping raw counter baselines intact.
+        // Reset daily accumulators and freshness while keeping raw counter baselines intact.
         for key in states.keys {
             states[key]?.dailyRx = 0
             states[key]?.dailyTx = 0
             states[key]?.gapCount = 0
             states[key]?.resetCount = 0
             states[key]?.wrapCount = 0
+            states[key]?.freshness = .fresh
         }
         currentDateKey = newKey
         return archive
@@ -290,7 +300,9 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
             prev.wrapCount += 1
         }
 
-        prev.freshness = (hasGap || rxOutcome.wasReset || txOutcome.wasReset) ? .stale : .fresh
+        // Keep daily freshness `.stale` for the remainder of the day whenever a sampling gap or counter reset occurred today
+        // (until midnight rollover or resetAll() clears gapCount/resetCount), preventing missed sleep traffic from silently turning `.fresh`.
+        prev.freshness = (prev.gapCount > 0 || prev.resetCount > 0) ? .stale : .fresh
         prev.lastRawRx = sample.rawRxBytes
         prev.lastRawTx = sample.rawTxBytes
         prev.lastMonotonic = sample.monotonicSeconds

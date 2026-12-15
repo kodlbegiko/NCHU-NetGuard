@@ -78,6 +78,23 @@ final class AutomationTests: XCTestCase {
         let match = WorkflowDetector.match(processes: procs, workflows: workflows, at: now)
         XCTAssertEqual(match.activeWorkflows.map(\.id), ["wf-active"])
         XCTAssertEqual(match.protectedPIDs, [101])
+
+        // Bug #11: Word-boundary matching must NOT false-match "code" in CodeSigning/decode or "git" in DigitalColorMeter
+        let noisyProcs = [
+            ProcessDescriptor(pid: 301, name: "CodeSigningHelper", commandLine: "/System/Library/CoreServices/CodeSigningHelper"),
+            ProcessDescriptor(pid: 302, name: "DigitalColorMeter", commandLine: "/System/Applications/Utilities/DigitalColorMeter.app"),
+            ProcessDescriptor(pid: 303, name: "ffmpeg", commandLine: "/opt/homebrew/bin/ffmpeg -decode video.mp4")
+        ]
+        let devWF = [ProtectedWorkflow(id: "wf-dev", name: "Dev", matchKeywords: ["code", "git", "ssh", "codex"], optIn: true)]
+        let noFalseMatch = WorkflowDetector.match(processes: noisyProcs, workflows: devWF, at: now)
+        XCTAssertTrue(noFalseMatch.activeWorkflows.isEmpty)
+        XCTAssertTrue(noFalseMatch.protectedPIDs.isEmpty)
+
+        let realCodeProcs = [
+            ProcessDescriptor(pid: 401, name: "Electron", commandLine: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron")
+        ]
+        let matchedVSCode = WorkflowDetector.match(processes: realCodeProcs, workflows: devWF, at: now)
+        XCTAssertEqual(matchedVSCode.activeWorkflows.map(\.id), ["wf-dev"])
     }
 
     func testPowerGuardDistinguishesClamshellWithExternalDisplay() {

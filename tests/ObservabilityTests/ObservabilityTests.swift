@@ -242,5 +242,9 @@ final class ObservabilityTests: XCTestCase {
 
         let redacted = DiagnosticsEngine.redactSensitiveText("User /Users/alice/app on 140.120.251.121 failed")
         XCTAssertEqual(redacted, "User /Users/<REDACTED>/app on <REDACTED_IP> failed")
+
+        // Bug #12: Redact IPv6 addresses while preserving ISO8601 HH:MM:SS timestamps intact
+        let ipv6AndTime = DiagnosticsEngine.redactSensitiveText("at 2026-12-15T16:07:19Z from 2001:288:5400::42 and fe80::1")
+        XCTAssertEqual(ipv6AndTime, "at 2026-12-15T16:07:19Z from <REDACTED_IPV6> and <REDACTED_IPV6>")
     }
 }

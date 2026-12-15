@@ -95,16 +95,22 @@ public enum DiagnosticsEngine {
         )
     }
 
-    /// Scrubs personal home directory paths (`/Users/<name>/`) and IPv4 addresses before sharing logs.
+    /// Scrubs personal home directory paths (`/Users/<name>/`), IPv4, and IPv6 addresses before sharing logs.
     public static func redactSensitiveText(_ input: String) -> String {
         var text = input.replacingOccurrences(
-            of: #"/Users/[A-Za-z0-9._-]+"#,
+            of: #"/Users/[^/\s"'\\]+"#,
             with: "/Users/<REDACTED>",
             options: .regularExpression
         )
         text = text.replacingOccurrences(
             of: #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#,
             with: "<REDACTED_IP>",
+            options: .regularExpression
+        )
+        // Redact IPv6 addresses (compressed `::` or >= 4 hex groups) without touching HH:MM:SS ISO8601 timestamps
+        text = text.replacingOccurrences(
+            of: #"(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?|::(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})(?![0-9A-Fa-f:])"#,
+            with: "<REDACTED_IPV6>",
             options: .regularExpression
         )
         return text

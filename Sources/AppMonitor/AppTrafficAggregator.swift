@@ -34,7 +34,7 @@ public enum AppTrafficAggregator {
         var map: [String: (rx: UInt64, tx: UInt64)] = [:]
 
         for line in nettopCSV.components(separatedBy: .newlines) {
-            let parts = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let parts = line.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             guard parts.count >= 3,
                   let rx = UInt64(parts[1]),
                   let tx = UInt64(parts[2]) else { continue }

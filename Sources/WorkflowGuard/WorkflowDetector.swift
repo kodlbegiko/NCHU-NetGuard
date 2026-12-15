@@ -33,8 +33,16 @@ public enum WorkflowDetector {
             let loweredKeywords = wf.matchKeywords.map { $0.lowercased() }.filter { !$0.isEmpty }
             var foundAny = false
             for proc in processes {
-                let haystack = "\(proc.name) \(proc.commandLine)".lowercased()
-                if loweredKeywords.contains(where: { haystack.contains($0) }) {
+                // Tokenize on non-alphanumeric separators so "code" matches "/bin/code" / "Visual Studio Code"
+                // and "git" matches "/usr/bin/git", without false-matching "decode"/"encode"/"digital"/"CodeSigning".
+                let rawHaystack = "\(proc.name) \(proc.commandLine)".lowercased()
+                let tokens = Set(rawHaystack.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+                if loweredKeywords.contains(where: { kw in
+                    if kw.rangeOfCharacter(from: CharacterSet.alphanumerics.inverted) != nil {
+                        return rawHaystack.contains(kw)
+                    }
+                    return tokens.contains(kw)
+                }) {
                     protectedPIDs.insert(proc.pid)
                     foundAny = true
                 }

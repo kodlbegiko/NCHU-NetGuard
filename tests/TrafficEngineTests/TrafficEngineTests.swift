@@ -203,4 +203,38 @@ final class TrafficEngineTests: XCTestCase {
         ])
         XCTAssertEqual(tracker.physicalTotals().totalBytes, 0, "Deleted traffic must never resurrect on next tick")
     }
+
+    func testUnpluggedInterfaceZerosRateAndStalePersistsForRestOfDay() {
+        let tracker = InterfaceCounterTracker(calendar: makeUTCCalendar(), gapThresholdSeconds: 30.0)
+        let t0 = Date(timeIntervalSince1970: 1_796_716_800)
+
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 1_000_000, rawTxBytes: 0, capturedAt: t0, monotonicSeconds: 10.0),
+            RawInterfaceSample(interfaceName: "en0", rawRxBytes: 500_000, rawTxBytes: 0, capturedAt: t0, monotonicSeconds: 10.0)
+        ])
+        // +2s: en5 downloading at 500 KB/s
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en5", rawRxBytes: 2_000_000, rawTxBytes: 0, capturedAt: t0.addingTimeInterval(2), monotonicSeconds: 12.0),
+            RawInterfaceSample(interfaceName: "en0", rawRxBytes: 500_000, rawTxBytes: 0, capturedAt: t0.addingTimeInterval(2), monotonicSeconds: 12.0)
+        ])
+        XCTAssertEqual(tracker.summaries()["en5"]?.rxBytesPerSec ?? 0, 500_000.0, accuracy: 0.1)
+
+        // Unplug en5: absent from next sample -> live rate MUST drop to 0 while dailyRx stays preserved
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en0", rawRxBytes: 600_000, rawTxBytes: 0, capturedAt: t0.addingTimeInterval(4), monotonicSeconds: 14.0)
+        ])
+        XCTAssertEqual(tracker.summaries()["en5"]?.rxBytesPerSec, 0)
+        XCTAssertEqual(tracker.summaries()["en5"]?.rxBytes, 1_000_000)
+
+        // Sleep gap (> 30s) on en0 marks it `.stale`; subsequent normal 2s tick MUST KEEP it `.stale` for the rest of today!
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en0", rawRxBytes: 700_000, rawTxBytes: 0, capturedAt: t0.addingTimeInterval(120), monotonicSeconds: 130.0)
+        ])
+        XCTAssertEqual(tracker.summaries()["en0"]?.freshness, .stale)
+
+        tracker.ingest([
+            RawInterfaceSample(interfaceName: "en0", rawRxBytes: 750_000, rawTxBytes: 0, capturedAt: t0.addingTimeInterval(122), monotonicSeconds: 132.0)
+        ])
+        XCTAssertEqual(tracker.summaries()["en0"]?.freshness, .stale, "Stale flag must persist for the rest of the calendar day after a sampling gap")
+    }
 }

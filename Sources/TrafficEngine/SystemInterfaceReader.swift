@@ -14,30 +14,34 @@ public enum SystemInterfaceReader {
             return []
         }
 
-        var buffer = [UInt8](repeating: 0, count: length)
-        guard sysctl(&mib, UInt32(mib.count), &buffer, &length, nil, 0) == 0 else {
+        // Allocate extra headroom (+25% + 4 KiB) to avoid ENOMEM race if an interface is hotplugged between calls
+        let allocSize = length + (length / 4) + 4096
+        var buffer = [UInt8](repeating: 0, count: allocSize)
+        var actualLength = allocSize
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &actualLength, nil, 0) == 0,
+              actualLength > 0, actualLength <= buffer.count else {
             return []
         }
 
         var samples: [RawInterfaceSample] = []
         buffer.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
             var offset = 0
-            while offset + MemoryLayout<if_msghdr>.size <= length {
-                let hdr = base.advanced(by: offset).assumingMemoryBound(to: if_msghdr.self).pointee
+            while offset + MemoryLayout<if_msghdr>.size <= actualLength {
+                // Use loadUnaligned for strict Swift 6 alignment safety
+                let hdr = rawBuf.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
                 let msgLen = Int(hdr.ifm_msglen)
-                guard msgLen > 0, offset + msgLen <= length else { break }
+                guard msgLen > 0, offset + msgLen <= actualLength else { break }
 
                 if Int32(hdr.ifm_type) == RTM_IFINFO2,
-                   offset + MemoryLayout<if_msghdr2>.size <= length {
-                    let hdr2 = base.advanced(by: offset).assumingMemoryBound(to: if_msghdr2.self).pointee
+                   offset + MemoryLayout<if_msghdr2>.size <= actualLength {
+                    let hdr2 = rawBuf.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
                     let sdlOffset = offset + MemoryLayout<if_msghdr2>.size
                     if sdlOffset + MemoryLayout<sockaddr_dl>.size <= offset + msgLen {
-                        let sdlPtr = base.advanced(by: sdlOffset).assumingMemoryBound(to: sockaddr_dl.self)
-                        let nameLen = Int(sdlPtr.pointee.sdl_nlen)
-                        if nameLen > 0 {
-                            let nameDataOffset = sdlOffset + MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data)!
-                            if nameDataOffset + nameLen <= offset + msgLen {
+                        let sdl = rawBuf.loadUnaligned(fromByteOffset: sdlOffset, as: sockaddr_dl.self)
+                        let nameLen = Int(sdl.sdl_nlen)
+                        if nameLen > 0, let dataRelOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) {
+                            let nameDataOffset = sdlOffset + dataRelOffset
+                            if nameDataOffset + nameLen <= offset + msgLen, let base = rawBuf.baseAddress {
                                 let nameBytes = UnsafeBufferPointer(
                                     start: base.advanced(by: nameDataOffset).assumingMemoryBound(to: UInt8.self),
                                     count: nameLen

@@ -514,8 +514,12 @@ public final class NetGuardViewModel {
         }
         let newRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
         let newTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
+        // Feed ONLY the active scope's download rate into quota depletion forecasting (prevents secondary NIC traffic from skewing active scope forecast)
+        let activeScopeRxRate = summaries
+            .filter { $0.kind.isCountedInPhysicalTotal && ledgerKey(forInterface: $0.interfaceName) == activeKey }
+            .reduce(0) { $0 + $1.rxBytesPerSec }
 
-        throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: newRxRate))
+        throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: activeScopeRxRate))
         if throughputHistory.count > 30 {
             throughputHistory.removeFirst(throughputHistory.count - 30)
         }
