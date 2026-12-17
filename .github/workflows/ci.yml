@@ -2,9 +2,12 @@ name: macOS CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, fix/daily-ledger-correctness ]
   pull_request:
     branches: [ main ]
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:

@@ -116,20 +116,20 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
     /// If `samples` is empty (e.g. underlying `sysctl` read failed), preserves daily accumulators,
     /// zeroes instantaneous rates, and marks tracked interfaces `.stale` so phantom speed never sticks.
     @discardableResult
-    public func ingest(_ samples: [RawInterfaceSample]) -> DailyTrafficArchive? {
+    public func ingest(_ samples: [RawInterfaceSample], at capturedAt: Date? = nil) -> DailyTrafficArchive? {
         lock.lock()
         defer { lock.unlock() }
-        guard let firstDate = samples.first?.capturedAt else {
+        let archive = (capturedAt ?? samples.first?.capturedAt).flatMap { rolloverIfNeededLocked(at: $0) }
+        guard !samples.isEmpty else {
             _lastSampleReadFailed = true
             for name in states.keys {
                 states[name]?.rxRate = 0
                 states[name]?.txRate = 0
                 states[name]?.freshness = .stale
             }
-            return nil
+            return archive
         }
         _lastSampleReadFailed = false
-        let archive = rolloverIfNeededLocked(at: firstDate)
 
         var seenNames = Set<String>()
         seenNames.reserveCapacity(samples.count)
@@ -223,7 +223,8 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
 
     // MARK: - Private
 
-    private func dateKey(for date: Date) -> String {
+    /// Shared calendar day key for the scope ledger and its persisted snapshots.
+    public func dateKey(for date: Date) -> String {
         let comps = calendar.dateComponents([.year, .month, .day], from: date)
         let y = comps.year ?? 1970
         let m = comps.month ?? 1

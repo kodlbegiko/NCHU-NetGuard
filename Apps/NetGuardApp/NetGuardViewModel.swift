@@ -113,7 +113,6 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var isDisplayAsleep: Bool = false
     @ObservationIgnored private var lastPowerAdvisoryAt: Date?
     @ObservationIgnored private var activeVisibleSurfaces: Int = 0
-    @ObservationIgnored private var lastPersistedLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
     @ObservationIgnored nonisolated(unsafe) private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String = ""
     @ObservationIgnored private var lastPingAt: Date?
@@ -131,11 +130,6 @@ public final class NetGuardViewModel {
     @ObservationIgnored private let samplerQueue = DispatchQueue(label: "tw.edu.nchu.netguard.sampler", qos: .utility)
     @ObservationIgnored private let snapshotFilePath: String = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".nchu_network_snapshot.json").path
-    private static let dayKeyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
 
     private func getSpeedTestSession() -> URLSession {
         if let s = _speedTestSession { return s }
@@ -227,12 +221,13 @@ public final class NetGuardViewModel {
     }
 
     @ObservationIgnored private var hasManualProfileOverride: Bool = false
-    @ObservationIgnored private var hasLoadedTodayFromSQLite: Bool = false
-    @ObservationIgnored private var isLoadingTodayFromSQLite: Bool = false
+    @ObservationIgnored private var canRestoreLedger: Bool = false
+    @ObservationIgnored private var isPreparingHistory: Bool = false
+    @ObservationIgnored private var isSamplingInFlight: Bool = false
     @ObservationIgnored private var isDeletingAllData: Bool = false
     @ObservationIgnored private var storageGeneration: UInt64 = 0
     @ObservationIgnored private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
-    @ObservationIgnored private var scopeLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
+    @ObservationIgnored private var scopedLedger = ScopedDailyLedger()
     @ObservationIgnored private let maxEventLogSize: Int = 200
 
     /// Active network profile: starts `.unclassified` until network probe identifies the link (or user overrides).
@@ -447,12 +442,7 @@ public final class NetGuardViewModel {
 
                     if !self.isPersistingInFlight && now.timeIntervalSince(self.lastPersistAt) >= 60.0 {
                         self.lastPersistAt = now
-                        self.isPersistingInFlight = true
-                        Task { [weak self] in
-                            guard let self else { return }
-                            defer { self.isPersistingInFlight = false }
-                            await self.persistTodayToSQLite()
-                        }
+                        Task { [weak self] in await self?.persistLedgersToSQLite() }
                     }
 
                     let providerInterval: TimeInterval = uiOpen ? 60.0 : 180.0
@@ -502,27 +492,32 @@ public final class NetGuardViewModel {
     /// Reads 64-bit `sysctl` counters and checks snapshot file on a single reusable utility queue (zero Task.detached churn),
     /// using POSIX `lstat` so `EACCES`/`EPERM` is never misclassified as absent.
     public func refreshAsync() async {
-        let now = Date()
+        guard !isSamplingInFlight, !isDeletingAllData else { return }
+        isSamplingInFlight = true
+        defer { isSamplingInFlight = false }
+        let generation = storageGeneration
         let snapPath = snapshotFilePath
         let queue = samplerQueue
-        let bg: (samples: [RawInterfaceSample], hasSnap: Bool) = await withCheckedContinuation { cont in
+        let bg: (samples: [RawInterfaceSample], hasSnap: Bool, date: Date) = await withCheckedContinuation { cont in
             queue.async {
+                let now = Date()
                 let samples = SystemInterfaceReader.readAll(now: now)
                 var st = stat()
                 let hasSnap = (lstat(snapPath, &st) == 0) || (errno != ENOENT)
-                cont.resume(returning: (samples, hasSnap))
+                cont.resume(returning: (samples, hasSnap, now))
             }
         }
-        processSamples(bg.samples, hasPendingSnapshot: bg.hasSnap, at: now)
+        guard generation == storageGeneration, !isDeletingAllData else { return }
+        processSamples(bg.samples, hasPendingSnapshot: bg.hasSnap, at: bg.date)
     }
 
     private func processSamples(_ samples: [RawInterfaceSample], hasPendingSnapshot: Bool, at now: Date) {
-        if let archived = tracker.ingest(samples) {
-            // Day rolled over: reset per-scope ledgers, provider observation, and baselines for the new day (R1)
-            let finishedLedgers = scopeLedgers
-            scopeLedgers.removeAll()
+        let todayKey = tracker.dateKey(for: now)
+        let dayChanged = scopedLedger.startDay(todayKey)
+        tracker.ingest(samples, at: now)
+        if dayChanged {
+            // A missing counter read does not defer the calendar day transition.
             lastObservedTrackerTotals.removeAll()
-            lastPersistedLedgers.removeAll()
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
@@ -530,8 +525,8 @@ public final class NetGuardViewModel {
             blockStatus = nil
             blockStatusIP = nil
             blockStatusDateKey = nil
-            Task {
-                await persistRolledOverLedgers(dateKey: archived.dateKey, ledgers: finishedLedgers)
+            if canRestoreLedger {
+                Task { [weak self] in await self?.persistLedgersToSQLite() }
             }
         }
 
@@ -550,17 +545,14 @@ public final class NetGuardViewModel {
             lastObservedTrackerTotals[item.interfaceName] = (item.rxBytes, item.txBytes)
 
             if dRx > 0 || dTx > 0 {
-                let targetKey = ledgerKey(forInterface: item.interfaceName)
-                var cur = scopeLedgers[targetKey] ?? (0, 0)
-                cur.rx &+= dRx
-                cur.tx &+= dTx
-                scopeLedgers[targetKey] = cur
+                scopedLedger.record(scope: ledgerKey(forInterface: item.interfaceName), bytes: .init(rx: dRx, tx: dTx))
             }
         }
 
         let activeKey = selectedProfileChoice.ledgerKey
-        let activeTotals = scopeLedgers[activeKey] ?? (0, 0)
-        let unclassTotals = scopeLedgers[QuotaScope.unclassified.rawValue] ?? (0, 0)
+        let scopeLedgers = scopedLedger.totals
+        let activeTotals = scopeLedgers[activeKey] ?? ScopedTrafficBytes()
+        let unclassTotals = scopeLedgers[QuotaScope.unclassified.rawValue] ?? ScopedTrafficBytes()
         let newUnclass = unclassTotals.rx &+ unclassTotals.tx
 
         // Combined all-scope physical totals (includes restored SQLite totals from earlier sessions today)
@@ -584,12 +576,11 @@ public final class NetGuardViewModel {
             isLiveRateUnavailable = sampleFailed
         }
 
-        let localFreshness: DataFreshness = summaries.contains(where: { $0.kind.isCountedInPhysicalTotal && $0.freshness == .stale })
-            ? .stale
-            : (summaries.isEmpty ? .unknown : .fresh)
+        let localFreshness: DataFreshness = summaries.isEmpty ? .unknown :
+            (store == nil || scopedLedger.needsRestore ||
+             summaries.contains(where: { $0.kind.isCountedInPhysicalTotal && $0.freshness == .stale })) ? .stale : .fresh
 
         // Re-evaluate provider observation freshness against TTL + active scope/IP/date (R1 + race guard)
-        let todayKey = Self.dayKeyFormatter.string(from: now)
         if let bsIP = blockStatusIP, (bsIP != localIPv4 || blockStatusDateKey != todayKey) {
             blockStatus = nil
             blockStatusIP = nil
@@ -746,12 +737,15 @@ public final class NetGuardViewModel {
     }
 
     public func loadHistoryAndRefreshProviders() async {
-        // R4.1: Migrate legacy v3.x ~/.nchu_traffic_state.json monotonically if present
-        await migrateLegacyStateIfPresent(force: false)
-        // CRITICAL: Load today's persisted SQLite totals BEFORE any write so restart never overwrites with (0, 0).
-        if !hasLoadedTodayFromSQLite {
-            await loadTodayLedgersFromSQLite()
-            hasLoadedTodayFromSQLite = true
+        if !canRestoreLedger && !isPreparingHistory {
+            isPreparingHistory = true
+            // Migration may add stored history, so complete it before taking the first base.
+            await migrateLegacyStateIfPresent(force: false)
+            canRestoreLedger = true
+            await refreshAsync()
+            await persistLedgersToSQLite()
+            await loadAuditHistoryFromSQLite()
+            isPreparingHistory = false
         }
         await checkCrashRecoveryOnStartup()
         await probeNetworkQualityAndIdentity(includePing: activeVisibleSurfaces > 0)
@@ -899,9 +893,8 @@ public final class NetGuardViewModel {
             tracker.resetAll()
             dailyHistoryRows.removeAll()
             eventLog.removeAll()
-            scopeLedgers.removeAll()
+            scopedLedger = ScopedDailyLedger()
             lastObservedTrackerTotals.removeAll()
-            lastPersistedLedgers.removeAll()
             activeScopeRxBytes = 0
             activeScopeTxBytes = 0
             physicalRxBytes = 0
@@ -913,7 +906,6 @@ public final class NetGuardViewModel {
             legacyMigrationStatus = nil
             statusBannerIsError = false
             statusBannerMessage = t("已清除所有本機 SQLite 流量與稽核紀錄。", "Deleted all local SQLite traffic history and audit logs.")
-            refreshNow()
         } catch {
             statusBannerIsError = true
             statusBannerMessage = t(
@@ -928,11 +920,11 @@ public final class NetGuardViewModel {
     public func refreshCampusProviders(manual: Bool = true) async {
         let reqIP = localIPv4
         let reqScope = selectedProfileChoice.ledgerKey
-        let reqDateKey = Self.dayKeyFormatter.string(from: Date())
+        let reqDateKey = tracker.dateKey(for: Date())
 
         if reqIP.hasPrefix("140.120.") {
             let result = await campusProvider.fetchTop1000(targetIP: reqIP)
-            let nowDateKey = Self.dayKeyFormatter.string(from: Date())
+            let nowDateKey = tracker.dateKey(for: Date())
             // Discard stale response if network IP, scope, or local day changed while request was in-flight
             guard localIPv4 == reqIP,
                   selectedProfileChoice.ledgerKey == reqScope,
@@ -973,34 +965,14 @@ public final class NetGuardViewModel {
         return NetworkProfileChoice.unclassified.ledgerKey
     }
 
-    private func loadTodayLedgersFromSQLite() async {
-        guard !hasLoadedTodayFromSQLite && !isLoadingTodayFromSQLite, let store else { return }
-        isLoadingTodayFromSQLite = true
-        defer { isLoadingTodayFromSQLite = false }
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let todayKey = formatter.string(from: Date())
-        do {
-            let rows = try await store.fetchRowsForDate(todayKey)
-            for row in rows {
-                var cur = scopeLedgers[row.scope] ?? (0, 0)
-                // Restore monotonic floor without double-adding if already ahead (C6)
-                if cur.rx < row.rxBytes { cur.rx = row.rxBytes }
-                if cur.tx < row.txBytes { cur.tx = row.txBytes }
-                scopeLedgers[row.scope] = cur
-            }
-        } catch {
-            statusBannerIsError = true
-            statusBannerMessage = t(
-                "讀取今日 SQLite 紀錄失敗：\(error.localizedDescription)",
-                "Failed to load today's SQLite records: \(error.localizedDescription)"
-            )
-        }
+    private func loadAuditHistoryFromSQLite() async {
+        guard let store else { return }
+        let generation = storageGeneration
 
         // A6: Isolate audit log loading so a single corrupt audit row never blocks today's traffic ledger restoration
         do {
             let recentEvents = try await store.fetchRecentAuditEvents(limit: 50)
+            guard generation == storageGeneration, !isDeletingAllData else { return }
             if !recentEvents.isEmpty {
                 let existingIDs = Set(eventLog.map(\.id))
                 let merged = recentEvents.filter { !existingIDs.contains($0.id) }
@@ -1017,7 +989,6 @@ public final class NetGuardViewModel {
                 "Failed to load audit events: \(error.localizedDescription)"
             )
         }
-        await refreshAsync()
     }
 
     private func appendEvent(_ event: EventRecord) {
@@ -1280,9 +1251,9 @@ public final class NetGuardViewModel {
     public func refreshCampusBlocklist() async {
         let reqIP = localIPv4
         let ipArg = reqIP == "—" ? nil : reqIP
-        let reqDateKey = Self.dayKeyFormatter.string(from: Date())
+        let reqDateKey = tracker.dateKey(for: Date())
         let status = await campusProvider.fetchBlocklist(targetIP: ipArg)
-        let nowDateKey = Self.dayKeyFormatter.string(from: Date())
+        let nowDateKey = tracker.dateKey(for: Date())
         // Discard stale blocklist result if IP or day changed while request was in-flight
         guard localIPv4 == reqIP, nowDateKey == reqDateKey else {
             return
@@ -1825,64 +1796,51 @@ public final class NetGuardViewModel {
         }
     }
 
-    private func persistTodayToSQLite() async {
-        guard hasLoadedTodayFromSQLite, !isDeletingAllData, let store else { return }
-        let gen = storageGeneration
-        let snapshotLedgers = scopeLedgers
-        let todayKey = Self.dayKeyFormatter.string(from: Date())
-        var wroteAny = false
-        do {
-            for (scopeKey, totals) in snapshotLedgers where (totals.rx > 0 || totals.tx > 0) {
-                guard !isDeletingAllData && gen == storageGeneration else { return }
-                if let prev = lastPersistedLedgers[scopeKey], prev.rx == totals.rx && prev.tx == totals.tx {
-                    continue
-                }
-                let row = DailyTrafficRow(
-                    dateKey: todayKey,
-                    scope: scopeKey,
-                    rxBytes: totals.rx,
-                    txBytes: totals.tx
-                )
-                try await store.upsertDailyMonotonic(row)
-                lastPersistedLedgers[scopeKey] = totals
-                wroteAny = true
-            }
-        } catch {
-            guard gen == storageGeneration else { return }
-            statusBannerIsError = true
-            statusBannerMessage = t(
-                "寫入 SQLite 今日流量失敗：\(error.localizedDescription)",
-                "Failed to persist today's SQLite traffic: \(error.localizedDescription)"
-            )
-        }
-        guard wroteAny && !isDeletingAllData && gen == storageGeneration && activeVisibleSurfaces > 0 else { return }
-        await reloadSQLiteHistory()
-    }
+    private func persistLedgersToSQLite() async {
+        guard canRestoreLedger, !isPersistingInFlight, !isDeletingAllData, let store else { return }
+        isPersistingInFlight = true
+        defer { isPersistingInFlight = false }
+        let generation = storageGeneration
 
-    private func persistRolledOverLedgers(dateKey: String, ledgers: [String: (rx: UInt64, tx: UInt64)]) async {
-        guard !isDeletingAllData, let store else { return }
-        let gen = storageGeneration
-        do {
-            for (scopeKey, totals) in ledgers where (totals.rx > 0 || totals.tx > 0) {
-                guard !isDeletingAllData && gen == storageGeneration else { return }
-                let row = DailyTrafficRow(
-                    dateKey: dateKey,
-                    scope: scopeKey,
-                    rxBytes: totals.rx,
-                    txBytes: totals.tx
+        for dateKey in scopedLedger.datesToRestore {
+            do {
+                let rows = try await store.fetchRowsForDate(dateKey)
+                guard generation == storageGeneration, !isDeletingAllData else { return }
+                let base = Dictionary(uniqueKeysWithValues: rows.map {
+                    ($0.scope, ScopedTrafficBytes(rx: $0.rxBytes, tx: $0.txBytes))
+                })
+                scopedLedger.restore(dateKey: dateKey, base: base)
+            } catch {
+                guard generation == storageGeneration else { return }
+                statusBannerIsError = true
+                statusBannerMessage = t(
+                    "讀取 SQLite 流量紀錄失敗（\(dateKey)）：\(error.localizedDescription)",
+                    "Failed to restore SQLite traffic for \(dateKey): \(error.localizedDescription)"
                 )
-                try await store.upsertDailyMonotonic(row)
             }
-        } catch {
-            guard gen == storageGeneration else { return }
-            statusBannerIsError = true
-            statusBannerMessage = t(
-                "寫入跨日流量結算失敗：\(error.localizedDescription)",
-                "Failed to persist rolled-over daily traffic: \(error.localizedDescription)"
-            )
         }
-        guard !isDeletingAllData && gen == storageGeneration else { return }
-        await reloadSQLiteHistory()
+
+        var wroteAny = false
+        for write in scopedLedger.pendingWrites {
+            do {
+                guard generation == storageGeneration, !isDeletingAllData else { return }
+                let rows = write.totals.map { scope, totals in
+                    DailyTrafficRow(dateKey: write.dateKey, scope: scope, rxBytes: totals.rx, txBytes: totals.tx)
+                }
+                try await store.upsertDailyMonotonicBatch(rows)
+                guard generation == storageGeneration, !isDeletingAllData else { return }
+                scopedLedger.acknowledge(write)
+                wroteAny = true
+            } catch {
+                guard generation == storageGeneration else { return }
+                statusBannerIsError = true
+                statusBannerMessage = t(
+                    "寫入 SQLite 流量失敗（\(write.dateKey)）：\(error.localizedDescription)",
+                    "Failed to persist SQLite traffic for \(write.dateKey): \(error.localizedDescription)"
+                )
+            }
+        }
+        if wroteAny && activeVisibleSurfaces > 0 { await reloadSQLiteHistory() }
     }
 
     private func reloadSQLiteHistory() async {

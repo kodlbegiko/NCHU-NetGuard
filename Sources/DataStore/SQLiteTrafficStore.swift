@@ -141,6 +141,20 @@ public actor SQLiteTrafficStore {
         }
     }
 
+    /// Saves all scopes for a dated ledger snapshot atomically.
+    public func upsertDailyMonotonicBatch(_ rows: [DailyTrafficRow]) throws {
+        guard !rows.isEmpty else { return }
+        try Self.exec(db: db, sql: "BEGIN IMMEDIATE;")
+        do {
+            let updatedAt = Date()
+            for row in rows { try upsertDailyMonotonic(row, updatedAt: updatedAt) }
+            try Self.exec(db: db, sql: "COMMIT;")
+        } catch {
+            try? Self.exec(db: db, sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
     public func fetchDaily(dateKey: String, scope: String) throws -> DailyTrafficRow? {
         let sql = "SELECT date_key, scope, rx_bytes, tx_bytes FROM traffic_daily WHERE date_key = ?1 AND scope = ?2 LIMIT 1;"
         var stmt: OpaquePointer?
@@ -171,14 +185,16 @@ public actor SQLiteTrafficStore {
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(stmt, 1, dateKey, -1, transient)
         var rows: [DailyTrafficRow] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let result = sqlite3_step(stmt)
+            if result == SQLITE_DONE { return rows }
+            guard result == SQLITE_ROW else { throw NetGuardError.snapshotCorrupted(path: dbPath) }
             let dk = String(cString: sqlite3_column_text(stmt, 0))
             let sc = String(cString: sqlite3_column_text(stmt, 1))
             let rx = UInt64(bitPattern: sqlite3_column_int64(stmt, 2))
             let tx = UInt64(bitPattern: sqlite3_column_int64(stmt, 3))
             rows.append(DailyTrafficRow(dateKey: dk, scope: sc, rxBytes: rx, txBytes: tx))
         }
-        return rows
     }
 
     public func upsertDaily(_ row: DailyTrafficRow, updatedAt: Date = Date()) throws {
