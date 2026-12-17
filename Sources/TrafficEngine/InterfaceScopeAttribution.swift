@@ -19,10 +19,15 @@ public struct InterfaceScopeAttribution: Sendable {
         return generation
     }
 
-    public mutating func invalidate() {
+    public mutating func invalidate(interface: String? = nil) {
         generation &+= 1
-        scopes.removeAll()
-        clearIntervalBaseline()
+        if let interface {
+            scopes.removeValue(forKey: interface)
+            previousSampleScopes.removeValue(forKey: interface)
+        } else {
+            scopes.removeAll()
+            clearIntervalBaseline()
+        }
     }
 
     @discardableResult

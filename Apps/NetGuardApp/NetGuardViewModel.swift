@@ -305,6 +305,12 @@ public final class NetGuardViewModel {
     public var classificationConfidence: ClassificationConfidence = .unknown
     @ObservationIgnored private var discoveredWifiDevice: String?
     @ObservationIgnored private var scopeAttribution = InterfaceScopeAttribution()
+    @ObservationIgnored private var wifiLinkEvidence = WiFiLinkEvidence()
+    @ObservationIgnored private var wifiLinkMonitor: WiFiLinkMonitor?
+    @ObservationIgnored private var lastWiFiVerificationUptime: TimeInterval = 0
+    @ObservationIgnored private var checkingWiFiIdentity = false
+    @ObservationIgnored private var pendingWiFiRefresh: Task<Void, Never>?
+    private static let wifiEvidenceLifetimeSeconds: TimeInterval = 25
     @ObservationIgnored private var policyScopeFreshness: DataFreshness = .unknown
     public var pingLatencyMs: Double?
     public var pingJitterMs: Double?
@@ -403,6 +409,11 @@ public final class NetGuardViewModel {
         }
         refreshNow()
         startNetworkPathMonitor()
+        let wifiMonitor = WiFiLinkMonitor { [weak self] interface in
+            Task { @MainActor [weak self] in self?.wifiAssociationChanged(interface) }
+        }
+        wifiLinkMonitor = wifiMonitor
+        wifiMonitor.start()
         Task { await loadHistoryAndRefreshProviders() }
         startPolling()
     }
@@ -455,6 +466,11 @@ public final class NetGuardViewModel {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     let uiOpen = self.activeVisibleSurfaces > 0
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    if !self.checkingWiFiIdentity && uptime - self.lastWiFiVerificationUptime >= 12 {
+                        self.lastWiFiVerificationUptime = uptime
+                        Task { [weak self] in await self?.checkWiFiIdentityOnly() }
+                    }
 
                     if !self.isPersistingInFlight && now.timeIntervalSince(self.lastPersistAt) >= 60.0 {
                         self.lastPersistAt = now
@@ -554,6 +570,10 @@ public final class NetGuardViewModel {
             return lhs.interfaceName < rhs.interfaceName
         }
 
+        if let wifi = discoveredWifiDevice, scopeAttribution.scope(for: wifi) != .unclassified,
+           !wifiLinkEvidence.isCurrent(at: ProcessInfo.processInfo.systemUptime, maxAge: Self.wifiEvidenceLifetimeSeconds) {
+            invalidateWiFiAssociation(wifi, refresh: false)
+        }
         let sampledInterfaces = Set(samples.map(\.interfaceName))
         let stableInterfaces = scopeAttribution.stableInterfaces(in: sampledInterfaces)
 
@@ -997,6 +1017,7 @@ public final class NetGuardViewModel {
     }
 
     private func invalidateDetectedScopes() {
+        wifiLinkEvidence.clear()
         scopeAttribution.invalidate()
         classificationConfidence = .unknown
         policyScopeFreshness = .unknown
@@ -1008,6 +1029,55 @@ public final class NetGuardViewModel {
         clearCampusObservations()
         applyDetectedLedger(.unclassified)
         refreshNow()
+    }
+
+    private func invalidateWiFiAssociation(_ interface: String, refresh: Bool = true) {
+        wifiLinkEvidence.clear()
+        scopeAttribution.invalidate(interface: interface)
+        if primaryInterfaceName == interface {
+            classificationConfidence = .unknown
+            policyScopeFreshness = .unknown
+            latestPolicyDecision = nil
+            applyDetectedLedger(.unclassified)
+            clearCampusObservations()
+        }
+        if primaryInterfaceName == interface || selectedProfileChoice == .nchuCampusWifi {
+            throughputHistory.removeAll()
+            reconciledQuota = nil
+            forecast = nil
+            anomaly = nil
+        }
+        if refresh { refreshNow() }
+    }
+
+    private func wifiAssociationChanged(_ changedInterface: String?) {
+        if let interface = changedInterface ?? discoveredWifiDevice {
+            invalidateWiFiAssociation(interface)
+        } else {
+            invalidateDetectedScopes()
+        }
+        // One association may emit separate link, SSID and BSSID events.
+        pendingWiFiRefresh?.cancel()
+        pendingWiFiRefresh = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            guard let self else { return }
+            await self.probeNetworkQualityAndIdentity(includePing: false)
+        }
+    }
+
+    private func checkWiFiIdentityOnly() async {
+        guard !checkingWiFiIdentity, let wifi = discoveredWifiDevice else { return }
+        checkingWiFiIdentity = true
+        defer { checkingWiFiIdentity = false }
+        let generation = scopeAttribution.generation
+        let identifier = await WiFiLinkMonitor.identifier(for: wifi)
+        guard generation == scopeAttribution.generation, discoveredWifiDevice == wifi else { return }
+        let wasClassified = scopeAttribution.scope(for: wifi) != .unclassified
+        if wasClassified && wifiLinkEvidence.renew(
+            matching: identifier, at: ProcessInfo.processInfo.systemUptime, maxAge: Self.wifiEvidenceLifetimeSeconds
+        ) { return }
+        if wasClassified { invalidateWiFiAssociation(wifi) }
+        if identifier != nil { await probeNetworkQualityAndIdentity(includePing: false) }
     }
 
     private func clearCampusObservations() {
@@ -1080,6 +1150,14 @@ public final class NetGuardViewModel {
             return result.stdout
         }
 
+        if discoveredWifiDevice == nil {
+            discoveredWifiDevice = try? await networkAdapter.discoverWiFiDeviceName()
+        }
+        let wifiDev = discoveredWifiDevice
+        let wifiBefore: String?
+        if let wifiDev { wifiBefore = await WiFiLinkMonitor.identifier(for: wifiDev) }
+        else { wifiBefore = nil }
+
         // 1. Default route -> interface & gateway
         let routeOut = await runBounded("/sbin/route", ["-n", "get", "default"], timeout: 4.0)
         var iface = "—"
@@ -1093,11 +1171,7 @@ public final class NetGuardViewModel {
             }
         }
 
-        // 2. Discover Wi-Fi BSD device & local IPv4
-        if discoveredWifiDevice == nil {
-            discoveredWifiDevice = try? await networkAdapter.discoverWiFiDeviceName()
-        }
-        let wifiDev = discoveredWifiDevice
+        // 2. Read the default interface's IPv4.
         var ip = "—"
         if iface != "—" {
             let ipOut = await runBounded("/usr/sbin/ipconfig", ["getifaddr", iface], timeout: 3.0)
@@ -1198,6 +1272,13 @@ public final class NetGuardViewModel {
             )
             if secResult.scope != .unclassified {
                 nextScopeMap[secName] = secResult.scope
+            }
+        }
+        if let wifiDev {
+            let wifiAfter = await WiFiLinkMonitor.identifier(for: wifiDev)
+            guard observation == scopeAttribution.generation else { return }
+            if !wifiLinkEvidence.bind(before: wifiBefore, after: wifiAfter, at: ProcessInfo.processInfo.systemUptime) {
+                nextScopeMap.removeValue(forKey: wifiDev)
             }
         }
         guard scopeAttribution.publish(nextScopeMap, for: observation) else { return }
