@@ -139,6 +139,14 @@ struct MenuBarContentView: View {
                 }
                 .buttonStyle(.borderless)
 
+                Button(viewModel.t("允許辨識目前 Wi-Fi", "Allow Wi-Fi identification")) {
+                    viewModel.requestWiFiIdentityAccess()
+                }
+                .buttonStyle(.borderless)
+                if let note = viewModel.wifiIdentityPermissionMessage {
+                    Text(note).font(.caption2).foregroundStyle(.secondary)
+                }
+
                 let activePhysical = viewModel.interfaceSummaries.filter { $0.kind.isCountedInPhysicalTotal && ($0.rxBytes > 0 || $0.txBytes > 0) }
                 if !activePhysical.isEmpty {
                     Text(viewModel.t("活躍實體網卡：", "Active Physical NICs: ") + activePhysical.map(\.interfaceName).joined(separator: ", "))

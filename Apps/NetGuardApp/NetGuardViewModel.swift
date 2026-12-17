@@ -317,6 +317,9 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var scopeAttribution = InterfaceScopeAttribution()
     @ObservationIgnored private var wifiLinkEvidence = WiFiLinkEvidence()
     @ObservationIgnored private var wifiLinkMonitor: WiFiLinkMonitor?
+    @ObservationIgnored private var wifiIdentityPermission: WiFiIdentityPermission?
+    @ObservationIgnored private var wifiPermissionAllowsEvidence = false
+    public private(set) var wifiIdentityPermissionMessage: String?
     @ObservationIgnored private var lastWiFiVerificationUptime: TimeInterval = 0
     @ObservationIgnored private var checkingWiFiIdentity = false
     @ObservationIgnored private var pendingWiFiRefresh: Task<Void, Never>?
@@ -1106,6 +1109,30 @@ public final class NetGuardViewModel {
         if refresh { refreshNow() }
     }
 
+    /// Only the user's explicit UI action creates the location authorization adapter.
+    public func requestWiFiIdentityAccess() {
+        if wifiIdentityPermission == nil {
+            wifiIdentityPermission = WiFiIdentityPermission { [weak self] status in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch status {
+                    case .pending:
+                        self.wifiIdentityPermissionMessage = self.t("請在 macOS 對話框選擇是否允許。", "Choose whether to allow access in the macOS dialog.")
+                    case .allowed:
+                        self.wifiPermissionAllowsEvidence = true
+                        self.wifiIdentityPermissionMessage = self.t("已允許辨識，正在重新確認連線。", "Wi-Fi identification allowed; checking the association again.")
+                        self.wifiAssociationChanged(self.discoveredWifiDevice)
+                    case .denied:
+                        self.wifiPermissionAllowsEvidence = false
+                        self.wifiIdentityPermissionMessage = self.t("未開啟辨識權限。可在系統設定的定位服務調整；資料不足時仍記為未分類。", "Wi-Fi identification is off. You can change Location Services in System Settings; traffic remains unclassified when evidence is unavailable.")
+                        self.wifiAssociationChanged(self.discoveredWifiDevice)
+                    }
+                }
+            }
+        }
+        wifiIdentityPermission?.request()
+    }
+
     private func wifiAssociationChanged(_ changedInterface: String?) {
         if let interface = changedInterface ?? discoveredWifiDevice {
             invalidateWiFiAssociation(interface)
@@ -1333,8 +1360,15 @@ public final class NetGuardViewModel {
         if let wifiDev {
             let wifiAfter = await WiFiLinkMonitor.identifier(for: wifiDev)
             guard observation == scopeAttribution.generation else { return }
-            if !wifiLinkEvidence.bind(before: wifiBefore, after: wifiAfter, at: ProcessInfo.processInfo.systemUptime) {
+            if wifiLinkEvidence.bind(before: wifiBefore, after: wifiAfter, at: ProcessInfo.processInfo.systemUptime) {
+                if wifiPermissionAllowsEvidence {
+                    wifiIdentityPermissionMessage = t("已取得目前 Wi-Fi 的本機辨識資料。", "Local Wi-Fi identity is available for this association.")
+                }
+            } else {
                 nextScopeMap.removeValue(forKey: wifiDev)
+                if wifiPermissionAllowsEvidence {
+                    wifiIdentityPermissionMessage = t("系統尚未提供基地台身分；目前 Wi-Fi 流量暫記未分類。", "Access-point identity is unavailable; Wi-Fi traffic is temporarily unclassified.")
+                }
             }
         }
         guard scopeAttribution.publish(nextScopeMap, for: observation) else { return }
