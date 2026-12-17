@@ -83,6 +83,10 @@ make build-legacy # 編譯已棄用的舊版單檔 App -> build/NCHUTraffic.app�
 
 已有舊版時，`make install` 會保留它並停止。可用 `make INSTALL_DIR="$HOME/Applications/NetGuard-Review" install` 留存候選。兩份 App 仍共用同一使用者的帳本與設定，不能把不同資料夾當成隔離，也不要同時執行。這不是自動升級或簽署。CI 只在暫存目錄測試。
 
+## ✅ 試用前準備
+
+[原生候選版驗收清單](docs/NATIVE_CANDIDATE_ACCEPTANCE.md)包含：可驗證且不覆寫的 SQLite 備份、原生 bundle 的離線自檢，以及私人網路切換、睡眠、測試通知與 30 分鐘長跑的實機步驟。日帳只代表已觀測區間，CI 沒有標成已完成的真機項目仍需實際確認。
+
 ## 📜 開發藍圖與授權
 
 - 開發規格與安全護欄見 [docs/ROADMAP.md](docs/ROADMAP.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) 與 [docs/R5_REAL_DEVICE_VALIDATION.md](docs/R5_REAL_DEVICE_VALIDATION.md)。

@@ -2059,7 +2059,7 @@ public final class NetGuardViewModel {
             try await QuotaAlertCenter.enqueue(
                 id: "quota.v1.preview",
                 title: t("NetGuard 測試通知", "NetGuard test notification"),
-                body: t("這是你要求的預覽，不代表已達用量門檻。", "Requested preview only; no quota threshold was reached.")
+                body: t("這是你要求的預覽，不代表已達用量門檻。", "Requested preview only; it does not indicate that a quota threshold was reached.")
             )
             quotaNoticeStatus = t(
                 "macOS 已接受測試通知。如果沒看到橫幅，請檢查通知樣式或專注模式。",
