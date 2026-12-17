@@ -28,7 +28,7 @@ private final class SQLiteHandle: @unchecked Sendable {
 /// SQLite-backed local traffic and audit store with schema migrations, range views (7/30/90/365d),
 /// CSV export, retention pruning, and full deletion (ROADMAP R4.5).
 public actor SQLiteTrafficStore {
-    public static let currentSchemaVersion: Int32 = 2
+    public static let currentSchemaVersion: Int32 = 3
     public static let defaultMaxAuditEvents: Int = 1000
 
     private let dbPath: String
@@ -85,6 +85,17 @@ public actor SQLiteTrafficStore {
             """)
         } else {
             try exec(db: db, sql: "CREATE INDEX IF NOT EXISTS idx_event_audit_timestamp ON event_audit(timestamp DESC);")
+        }
+        if version < 3 {
+            try exec(db: db, sql: """
+                CREATE TABLE IF NOT EXISTS quota_notification_watermark (
+                    lane_id TEXT PRIMARY KEY,
+                    date_key TEXT NOT NULL,
+                    accepted_percent INTEGER NOT NULL CHECK(accepted_percent IN (70,85,95))
+                );
+                CREATE INDEX IF NOT EXISTS idx_quota_notification_date ON quota_notification_watermark(date_key);
+                PRAGMA user_version = 3;
+            """)
         }
     }
 
@@ -280,21 +291,71 @@ public actor SQLiteTrafficStore {
     }
 
     public func pruneOlderThan(cutoffDateKey: String) throws {
-        let sql = "DELETE FROM traffic_daily WHERE date_key < ?1;"
+        for sql in ["DELETE FROM traffic_daily WHERE date_key < ?1;",
+                    "DELETE FROM quota_notification_watermark WHERE date_key < ?1;"] {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw NetGuardError.snapshotCorrupted(path: dbPath)
+            }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(stmt, 1, cutoffDateKey, -1, transient)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw NetGuardError.snapshotCorrupted(path: dbPath)
+            }
+        }
+    }
+
+    /// Highest macOS-enqueued tier for this day, ledger and direction (not proof of banner presentation).
+    public func acceptedQuotaNotificationLevel(for candidate: QuotaNotificationCandidate) throws -> Int {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql = "SELECT accepted_percent FROM quota_notification_watermark WHERE lane_id = ?1;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, candidate.laneID, -1, transient)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return Int(sqlite3_column_int(stmt, 0))
+        case SQLITE_DONE: return 0
+        default: throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+    }
+
+    public func recordQuotaNotificationAccepted(_ candidate: QuotaNotificationCandidate, level: Int? = nil) throws {
+        let percent = level ?? candidate.percent
+        guard QuotaNotificationPlanner.tiers.contains(percent) else { return }
+        let sql = """
+            INSERT INTO quota_notification_watermark (lane_id, date_key, accepted_percent)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(lane_id) DO UPDATE SET accepted_percent =
+                MAX(quota_notification_watermark.accepted_percent, excluded.accepted_percent);
+        """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw NetGuardError.snapshotCorrupted(path: dbPath)
         }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(stmt, 1, cutoffDateKey, -1, transient)
+        sqlite3_bind_text(stmt, 1, candidate.laneID, -1, transient)
+        sqlite3_bind_text(stmt, 2, candidate.dayKey, -1, transient)
+        sqlite3_bind_int(stmt, 3, Int32(percent))
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw NetGuardError.snapshotCorrupted(path: dbPath)
         }
     }
 
     public func deleteAllData() throws {
-        try Self.exec(db: db, sql: "DELETE FROM traffic_daily; DELETE FROM event_audit;")
+        // One transaction so history and notification watermark disappear together.
+        try Self.exec(db: db, sql: "BEGIN IMMEDIATE;")
+        do {
+            try Self.exec(db: db, sql: "DELETE FROM traffic_daily; DELETE FROM event_audit; DELETE FROM quota_notification_watermark;")
+            try Self.exec(db: db, sql: "COMMIT;")
+        } catch {
+            try? Self.exec(db: db, sql: "ROLLBACK;")
+            throw error
+        }
     }
 
     /// Persists a redacted `EventRecord` (including `metadata` JSON) into `event_audit` and enforces bounded retention (N7 & M3).

@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import TrafficEngine
+@preconcurrency import UserNotifications
 
 /// Native AppKit entry point that drives `NSStatusItem` directly without SwiftUI `MenuBarExtra`
 /// hosting/AutoLayout overhead, and instantiates Popover & Dashboard SwiftUI hierarchies lazily
@@ -20,7 +21,7 @@ enum NetGuardAppMain {
 }
 
 @MainActor
-final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
+final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private var viewModel: NetGuardViewModel?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
@@ -35,6 +36,7 @@ final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
         let vm = NetGuardViewModel()
         self.viewModel = vm
 
@@ -54,6 +56,12 @@ final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             self?.applyMenuBarVisual(style: style, title: title, image: image)
         }
         vm.emitCurrentMenuBarVisual()
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        notification.request.identifier.hasPrefix("quota.v1.") ? [.banner, .list] : []
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

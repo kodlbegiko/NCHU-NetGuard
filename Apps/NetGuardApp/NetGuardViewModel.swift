@@ -230,6 +230,13 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var scopedLedger = ScopedDailyLedger()
     @ObservationIgnored private var counterDayBoundary = CounterDayBoundary()
     @ObservationIgnored private var isPreparingForTermination = false
+    @ObservationIgnored private var eligibleQuotaNotices: [QuotaNotificationCandidate] = []
+    @ObservationIgnored private var acceptedQuotaTiersThisSession: [String: Int] = [:]
+    @ObservationIgnored private var deliveringQuotaNotices = false
+    @ObservationIgnored private var lastQuotaNoticeCheckUptime: TimeInterval = 0
+    public private(set) var quotaNoticesEnabled = UserDefaults.standard.bool(forKey: "netguard_enable_local_quota_notices")
+    public private(set) var quotaNoticeStatus: String?
+    public private(set) var quotaNoticePermissionPending = false
     @ObservationIgnored private let maxEventLogSize: Int = 200
 
     /// Selected ledger is a view only. The detected link determines where bytes are written.
@@ -479,6 +486,12 @@ public final class NetGuardViewModel {
                         Task { [weak self] in await self?.checkWiFiIdentityOnly() }
                     }
 
+                    if self.quotaNoticesEnabled && !self.deliveringQuotaNotices &&
+                        !self.eligibleQuotaNotices.isEmpty && uptime - self.lastQuotaNoticeCheckUptime >= 20 {
+                        self.lastQuotaNoticeCheckUptime = uptime
+                        Task { [weak self] in await self?.deliverQuotaNotices() }
+                    }
+
                     if !self.isPersistingInFlight && now.timeIntervalSince(self.lastPersistAt) >= 60.0 {
                         self.lastPersistAt = now
                         Task { [weak self] in await self?.persistLedgersToSQLite() }
@@ -559,6 +572,7 @@ public final class NetGuardViewModel {
             // A missing counter read does not defer the calendar day transition.
             lastObservedTrackerTotals.removeAll()
             throughputHistory.removeAll()
+            acceptedQuotaTiersThisSession.removeAll()
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
@@ -622,6 +636,23 @@ public final class NetGuardViewModel {
             activeScope, summaries: summaries, sampledInterfaces: stableInterfaces, hasRestoredHistory: hasRestoredHistory
         )
         let activeScopeRxRate = activeCounter.rxBytesPerSecond
+        if quotaNoticesEnabled, !isPreparingForTermination {
+            // Evaluate both ledgers independently; the dashboard's selection is irrelevant.
+            let profiles: [QuotaProfile] = [.nchuDormWiredBaseline, .nchuCampusWifiBaseline]
+            eligibleQuotaNotices = profiles.flatMap { profile in
+                let observation = scopeAttribution.observe(
+                    profile.scope, summaries: summaries, sampledInterfaces: stableInterfaces,
+                    hasRestoredHistory: hasRestoredHistory
+                )
+                return QuotaNotificationPlanner.candidates(
+                    dayKey: todayKey, profile: profile, used: scopeLedgers[profile.scope.rawValue] ?? ScopedTrafficBytes(),
+                    freshness: observation.freshness
+                )
+            }
+        } else {
+            eligibleQuotaNotices = []
+        }
+
         if activeCounter.freshness == .fresh {
             throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: activeScopeRxRate))
             if throughputHistory.count > 30 { throughputHistory.removeFirst(throughputHistory.count - 30) }
@@ -974,6 +1005,8 @@ public final class NetGuardViewModel {
             // Reset in-memory tracker & ledgers BEFORE deleting SQLite so any interleaved persist sees generation bump & empty state
             tracker.resetAll()
             counterDayBoundary.reset()
+            eligibleQuotaNotices.removeAll()
+            acceptedQuotaTiersThisSession.removeAll()
             crossDayUnassignedBytes = 0
             dailyHistoryRows.removeAll()
             eventLog.removeAll()
@@ -1037,6 +1070,7 @@ public final class NetGuardViewModel {
     }
 
     private func invalidateDetectedScopes() {
+        eligibleQuotaNotices.removeAll()
         wifiLinkEvidence.clear()
         scopeAttribution.invalidate()
         classificationConfidence = .unknown
@@ -1052,6 +1086,8 @@ public final class NetGuardViewModel {
     }
 
     private func invalidateWiFiAssociation(_ interface: String, refresh: Bool = true) {
+        let revokedScope = scopeAttribution.scope(for: interface)
+        eligibleQuotaNotices.removeAll { $0.scope == revokedScope }
         wifiLinkEvidence.clear()
         scopeAttribution.invalidate(interface: interface)
         if primaryInterfaceName == interface {
@@ -1941,6 +1977,85 @@ public final class NetGuardViewModel {
                 "讀取網路服務順序失敗：\(error.localizedDescription)",
                 "Failed to query network service order: \(error.localizedDescription)"
             )
+        }
+    }
+
+    public func setQuotaNoticesEnabled(_ enabled: Bool) async {
+        guard !quotaNoticePermissionPending else { return }
+        if enabled {
+            quotaNoticePermissionPending = true
+            defer { quotaNoticePermissionPending = false }
+            do {
+                guard try await QuotaAlertCenter.requestPermission() else {
+                    quotaNoticeStatus = t("未獲 macOS 通知允許，可在系統設定調整。", "macOS notification permission is off. You can change it in System Settings.")
+                    return
+                }
+                quotaNoticesEnabled = true
+                UserDefaults.standard.set(true, forKey: "netguard_enable_local_quota_notices")
+                quotaNoticeStatus = nil
+                lastQuotaNoticeCheckUptime = 0
+                refreshNow()
+            } catch {
+                quotaNoticeStatus = t("無法確認通知權限。", "Could not confirm notification permission.")
+            }
+        } else {
+            quotaNoticesEnabled = false
+            UserDefaults.standard.set(false, forKey: "netguard_enable_local_quota_notices")
+            eligibleQuotaNotices.removeAll()
+            quotaNoticeStatus = nil
+        }
+    }
+
+    private func quotaCandidateStillApplies(_ candidate: QuotaNotificationCandidate, generation: UInt64) -> Bool {
+        quotaNoticesEnabled && !isDeletingAllData && !isPreparingForTermination &&
+            generation == storageGeneration &&
+            candidate.dayKey == tracker.dateKey(for: Date()) &&
+            eligibleQuotaNotices.contains(where: { $0.laneID == candidate.laneID && $0.percent >= candidate.percent })
+    }
+
+    private func deliverQuotaNotices() async {
+        guard !deliveringQuotaNotices, quotaNoticesEnabled, !isPreparingForTermination, let store else { return }
+        let candidates = eligibleQuotaNotices.filter { $0.isNew(after: acceptedQuotaTiersThisSession[$0.laneID] ?? 0) }
+        guard !candidates.isEmpty else { return }
+        deliveringQuotaNotices = true
+        defer { deliveringQuotaNotices = false }
+        let generation = storageGeneration
+        guard await QuotaAlertCenter.allowsScheduling() else {
+            quotaNoticeStatus = t("macOS 未允許用量提醒，目前未送出。", "macOS is not allowing quota alerts; no alert was scheduled.")
+            return
+        }
+        let existing = await QuotaAlertCenter.existingRequestIDs()
+        for candidate in candidates where quotaCandidateStillApplies(candidate, generation: generation) {
+            do {
+                let persisted = try await store.acceptedQuotaNotificationLevel(for: candidate)
+                guard quotaCandidateStillApplies(candidate, generation: generation) else { continue }
+                let recovered = QuotaNotificationPlanner.tiers.first {
+                    existing.contains("\(candidate.laneID).\($0)")
+                } ?? 0
+                let accepted = max(persisted, recovered)
+                if accepted > 0 { acceptedQuotaTiersThisSession[candidate.laneID] = accepted }
+                if recovered > persisted {
+                    try await store.recordQuotaNotificationAccepted(candidate, level: recovered)
+                }
+                guard candidate.isNew(after: accepted), quotaCandidateStillApplies(candidate, generation: generation) else { continue }
+                let scope = candidate.scope == .dormWired ? t("有線宿網", "Wired dorm") : t("校園 Wi-Fi", "Campus Wi-Fi")
+                let direction = candidate.direction == .download ? t("下載", "download") : t("上傳", "upload")
+                try await QuotaAlertCenter.enqueue(
+                    id: candidate.requestID,
+                    title: t("本機用量提醒", "Local usage alert"),
+                    body: t(
+                        "\(scope)\(direction)已記錄用量達參考門檻的 \(candidate.percent)%。並非校方帳單。",
+                        "\(scope) \(direction) reached \(candidate.percent)% of the local reminder threshold. Not a campus billing measurement."
+                    )
+                )
+                guard storageGeneration == generation, !isDeletingAllData else { continue }
+                acceptedQuotaTiersThisSession[candidate.laneID] = candidate.percent
+                // Record OS acceptance, not a banner/display claim.
+                try await store.recordQuotaNotificationAccepted(candidate)
+                quotaNoticeStatus = nil
+            } catch {
+                quotaNoticeStatus = t("無法確認提醒或保存提醒紀錄。", "Could not confirm the alert or save its history.")
+            }
         }
     }
 

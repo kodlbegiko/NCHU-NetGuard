@@ -665,6 +665,25 @@ struct MainDashboardView: View {
                 }
             }
 
+            GlassCard {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(viewModel.t("本機用量提醒", "Local usage alerts")).font(.subheadline.weight(.semibold))
+                        Text(viewModel.t("有線宿網與校園 Wi-Fi 的上傳、下載達 70%、85%、95% 時由 macOS 提醒。預設關閉，不改動網路。", "Optional macOS alerts at 70%, 85%, and 95% for recorded campus download or upload. Network settings are never changed."))
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let status = viewModel.quotaNoticeStatus {
+                            Text(status).font(.caption).foregroundStyle(warnAmber)
+                        }
+                    }
+                    Spacer()
+                    Button(viewModel.quotaNoticesEnabled ? viewModel.t("關閉", "Disable") : viewModel.t("啟用", "Enable")) {
+                        Task { await viewModel.setQuotaNoticesEnabled(!viewModel.quotaNoticesEnabled) }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.quotaNoticePermissionPending)
+                }
+            }
+
             if viewModel.crossDayUnassignedBytes > 0 {
                 Text(viewModel.t("跨午夜未能分日：", "Traffic spanning midnight, date unresolved: ")
                      + NetGuardViewModel.formatBytes(viewModel.crossDayUnassignedBytes))
