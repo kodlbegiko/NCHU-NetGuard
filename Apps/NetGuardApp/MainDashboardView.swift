@@ -439,7 +439,7 @@ struct MainDashboardView: View {
 
                 GlassCard {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text(viewModel.t("智慧預測與校方同步狀態", "Forecast & Campus Sync"))
+                        Text(viewModel.t("預測與校方查詢", "Forecast & Campus Lookups"))
                             .font(.subheadline.weight(.semibold))
 
                         if let fc = viewModel.forecast {
@@ -462,16 +462,16 @@ struct MainDashboardView: View {
 
                         if let quota = viewModel.reconciledQuota {
                             let localStale = (quota.localFreshness == .stale)
-                            let isExactSynced = (quota.providerFreshness == .fresh && quota.providerListingState == .exact)
+                            let isListed = (quota.providerFreshness == .fresh && quota.providerListingState == .exact)
                             let isNotListed = (quota.providerFreshness == .fresh && quota.providerListingState == .notListed)
                             let pillText: String = localStale
                                 ? "LOCAL STALE"
-                                : (isExactSynced ? "SYNCED" : (isNotListed ? "NOT LISTED" : quota.providerFreshness.rawValue.uppercased()))
+                                : (isListed ? "LISTED" : (isNotListed ? "NOT LISTED" : quota.providerFreshness.rawValue.uppercased()))
                             let pillTint: Color = localStale
                                 ? warnAmber
-                                : (isExactSynced ? safeEmerald : warnAmber)
+                                : (isListed ? downloadBlue : warnAmber)
                             let campusDesc: String = {
-                                if isExactSynced { return viewModel.t("校方有實測值", "Campus exact") }
+                                if isListed { return viewModel.t("校方榜單有此 IP（計量時窗未驗證）", "IP listed by campus (measurement window unverified)") }
                                 if isNotListed { return viewModel.t("校方未上榜（非 0 GB）", "Not listed (not 0 GB)") }
                                 return "\(viewModel.t("校方", "Campus")) \(quota.providerFreshness.rawValue)"
                             }()
@@ -495,20 +495,36 @@ struct MainDashboardView: View {
                             )
                         }
 
-                        let blockLabel: String = {
-                            guard let b = viewModel.blockStatus else { return viewModel.t("尚未檢測", "Not checked") }
-                            if b.freshness != .fresh { return viewModel.t("狀態未知（TLS/連線失敗）", "Unknown (TLS / Network error)") }
-                            return b.isBlocked ? "\(viewModel.t("遭校方封鎖：", "Blocked: "))\(b.reason ?? "")" : viewModel.t("未見鎖卡紀錄", "Not listed")
-                        }()
+                        let block = blocklistPresentation
                         metricRow(
                             label: viewModel.t("計中鎖卡名單", "Campus Blocklist"),
-                            value: blockLabel,
-                            pillText: (viewModel.blockStatus?.isBlocked == true) ? "BLOCKED" : (viewModel.blockStatus?.freshness == .fresh ? "OK" : "UNKNOWN"),
-                            pillTint: (viewModel.blockStatus?.isBlocked == true) ? dangerRed : (viewModel.blockStatus?.freshness == .fresh ? safeEmerald : warnAmber)
+                            value: block.value,
+                            pillText: block.pill,
+                            pillTint: block.tint
                         )
                     }
                 }
             }
+        }
+    }
+
+    private var blocklistPresentation: (value: String, pill: String, tint: Color) {
+        guard let status = viewModel.blockStatus else {
+            return (viewModel.t("尚未檢測", "Not checked"), "UNKNOWN", warnAmber)
+        }
+        switch status.freshness {
+        case .unknown:
+            return (viewModel.t("無法確認鎖卡狀態", "Blocklist status unavailable"), "UNKNOWN", warnAmber)
+        case .stale:
+            let time = status.observedAt.formatted(date: .omitted, time: .shortened)
+            return (viewModel.t("上次查詢已過期（\(time)）", "Previous lookup expired (\(time))"), "STALE", warnAmber)
+        case .fresh:
+            if status.isBlocked {
+                let label = viewModel.t("榜單顯示已鎖卡", "Listed as blocked")
+                let reason = status.reason.map { ": \($0)" } ?? ""
+                return (label + reason, "BLOCKED", dangerRed)
+            }
+            return (viewModel.t("此次查詢未見鎖卡紀錄", "Not listed in this lookup"), "NOT LISTED", downloadBlue)
         }
     }
 

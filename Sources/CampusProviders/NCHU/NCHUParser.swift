@@ -17,20 +17,6 @@ public struct NCHUTop100ParseResult: Sendable, Equatable {
     public let matchedEntry: NCHUTop100Entry?
 }
 
-public struct NCHUBlockStatus: Codable, Sendable, Equatable {
-    public let isBlocked: Bool
-    public let reason: String?
-    public let observedAt: Date
-    public let freshness: DataFreshness
-
-    public init(isBlocked: Bool, reason: String?, observedAt: Date, freshness: DataFreshness) {
-        self.isBlocked = isBlocked
-        self.reason = reason
-        self.observedAt = observedAt
-        self.freshness = freshness
-    }
-}
-
 /// Pure, deterministic HTML parsers for NCHU campus endpoints (ROADMAP R4.5).
 public enum NCHUHTMLParser {
     /// Unified SI decimal units (10^9 / 10^6 / 10^3) matching `QuotaProfile.bytesPerDecimalGB` (P0-4)
@@ -347,7 +333,7 @@ public actor NCHUCampusProvider {
     public func fetchBlocklist(targetIP: String? = nil, now: Date = Date()) async -> NCHUBlockStatus {
         if let last = lastBlocklistFetchAt, now.timeIntervalSince(last) < minIntervalSeconds {
             if let cached = cachedBlockStatus, cachedBlocklistIP == targetIP {
-                return cached
+                return cached.assessed(at: now, maxAgeSeconds: cacheTTLSeconds)
             }
             return NCHUBlockStatus(isBlocked: false, reason: nil, observedAt: now, freshness: .unknown)
         }

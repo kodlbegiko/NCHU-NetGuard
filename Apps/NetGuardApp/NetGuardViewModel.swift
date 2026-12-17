@@ -585,6 +585,9 @@ public final class NetGuardViewModel {
             blockStatus = nil
             blockStatusIP = nil
             blockStatusDateKey = nil
+        } else if let status = blockStatus {
+            let aged = status.assessed(at: now, maxAgeSeconds: providerCacheTTLSeconds)
+            if aged != status { blockStatus = aged }
         }
         let effectiveProvider: ProviderUsageObservation? = {
             guard let obs = providerObservation,
@@ -1261,12 +1264,13 @@ public final class NetGuardViewModel {
         blockStatus = status
         blockStatusIP = reqIP
         blockStatusDateKey = reqDateKey
+        let currentlyBlocked = status.freshness == .fresh && status.isBlocked
         appendEvent(
             EventRecord(
                 id: UUID().uuidString,
                 timestamp: Date(),
                 category: .security,
-                reason: "Campus blocklist check: \(status.freshness.rawValue)\(status.isBlocked ? " (BLOCKED)" : "")",
+                reason: "Campus blocklist check: \(status.freshness.rawValue)\(currentlyBlocked ? " (BLOCKED)" : "")",
                 outcome: status.freshness == .fresh ? .succeeded : .unknown
             )
         )

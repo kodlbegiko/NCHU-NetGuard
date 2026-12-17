@@ -86,7 +86,7 @@ struct MenuBarContentView: View {
                 return viewModel.t("校方資料未知（僅本機估計）", "Campus unknown (local estimate)")
             }
             if q.providerFreshness == .fresh && q.providerListingState == .exact {
-                return viewModel.t("校方資料已同步", "Campus synced")
+                return viewModel.t("校方榜單有此 IP", "IP listed by campus")
             }
             if q.providerFreshness == .fresh && q.providerListingState == .notListed {
                 return viewModel.t("校方未上榜（非 0 GB，僅本機估計）", "Not on Top 1000 (local est.)")
