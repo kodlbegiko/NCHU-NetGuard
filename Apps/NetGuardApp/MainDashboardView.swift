@@ -653,9 +653,9 @@ struct MainDashboardView: View {
                     HStack(spacing: 10) {
                         IconBubble(systemName: "questionmark.circle", tint: warnAmber)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(viewModel.t("未分類 / 次網卡流量（未計入目前配額分類）", "Unclassified / Secondary NIC Traffic (Excluded from Active Quota)"))
+                            Text(viewModel.t("未分類流量（不列入配額帳本）", "Unclassified traffic (excluded from quota ledgers)"))
                                 .font(.caption.weight(.semibold))
-                            Text(viewModel.t("包含首次網路探測完成前或非主要實體網卡產生的流量，已獨立記錄於 unclassified 分類。", "Includes traffic before initial probe completes or from secondary physical NICs, isolated in the unclassified bucket."))
+                            Text(viewModel.t("網路歸屬未確認或切換期間的流量另計，不代表所有次要網卡都未分類。", "Unconfirmed or in-transition traffic is tracked separately; secondary adapters can have their own ledger."))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -664,6 +664,16 @@ struct MainDashboardView: View {
                     }
                 }
             }
+
+            if viewModel.crossDayUnassignedBytes > 0 {
+                Text(viewModel.t("跨午夜未能分日：", "Traffic spanning midnight, date unresolved: ")
+                     + NetGuardViewModel.formatBytes(viewModel.crossDayUnassignedBytes))
+                    .font(.caption)
+                    .foregroundStyle(warnAmber)
+            }
+            Text(viewModel.t("用量僅涵蓋 App 已取樣的區間。App 關閉、讀取失敗或跨午夜時，日帳可能不完整。", "Totals cover sampled intervals only. Quitting, read failures, and midnight boundaries can leave incomplete daily totals."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
@@ -680,7 +690,8 @@ struct MainDashboardView: View {
                         .buttonStyle(.bordered)
                     }
 
-                    let aggregatedByDay: [(dateKey: String, totalBytes: UInt64)] = Dictionary(grouping: viewModel.dailyHistoryRows, by: \.dateKey)
+                    let datedRows = viewModel.dailyHistoryRows.filter { $0.scope != CounterDayBoundary.unassignedScope }
+                    let aggregatedByDay: [(dateKey: String, totalBytes: UInt64)] = Dictionary(grouping: datedRows, by: \.dateKey)
                         .map { (dateKey: $0.key, totalBytes: $0.value.reduce(UInt64(0)) { $0 &+ $1.totalBytes }) }
                         .sorted { $0.dateKey < $1.dateKey }
 

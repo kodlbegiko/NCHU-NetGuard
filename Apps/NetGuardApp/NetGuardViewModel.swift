@@ -228,6 +228,8 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var storageGeneration: UInt64 = 0
     @ObservationIgnored private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
     @ObservationIgnored private var scopedLedger = ScopedDailyLedger()
+    @ObservationIgnored private var counterDayBoundary = CounterDayBoundary()
+    @ObservationIgnored private var isPreparingForTermination = false
     @ObservationIgnored private let maxEventLogSize: Int = 200
 
     /// Selected ledger is a view only. The detected link determines where bytes are written.
@@ -271,6 +273,7 @@ public final class NetGuardViewModel {
     public var activeScopeTxBytes: UInt64 = 0
     /// Unclassified traffic bucket exposed transparently to UI (N5).
     public var unclassifiedTotalBytes: UInt64 = 0
+    public var crossDayUnassignedBytes: UInt64 = 0
     public var physicalRxRate: Double = 0
     public var physicalTxRate: Double = 0
     /// True when the latest `sysctl` counter sample returned empty (live throughput unavailable, distinct from 0 bps).
@@ -407,6 +410,10 @@ public final class NetGuardViewModel {
                 "Failed to open SQLite traffic database: \(error.localizedDescription)"
             )
         }
+        if UserDefaults.standard.bool(forKey: "netguard_previous_exit_unconfirmed") {
+            statusBannerMessage = t("上次退出前最後一次存檔未能確認，日帳可能不完整。", "The final save before the previous quit was not confirmed; recorded totals may be incomplete.")
+            statusBannerIsError = true
+        }
         refreshNow()
         startNetworkPathMonitor()
         let wifiMonitor = WiFiLinkMonitor { [weak self] interface in
@@ -464,7 +471,7 @@ public final class NetGuardViewModel {
                 // and per-job in-flight guards prevent overlapping runs of the same job kind.
                 let now = Date()
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isPreparingForTermination else { return }
                     let uiOpen = self.activeVisibleSurfaces > 0
                     let uptime = ProcessInfo.processInfo.systemUptime
                     if !self.checkingWiFiIdentity && uptime - self.lastWiFiVerificationUptime >= 12 {
@@ -516,6 +523,7 @@ public final class NetGuardViewModel {
     }
 
     public func refreshNow() {
+        guard !isPreparingForTermination else { return }
         Task { [weak self] in
             await self?.refreshAsync()
         }
@@ -558,7 +566,7 @@ public final class NetGuardViewModel {
             blockStatus = nil
             blockStatusIP = nil
             blockStatusDateKey = nil
-            if canRestoreLedger {
+            if canRestoreLedger && !isPreparingForTermination {
                 Task { [weak self] in await self?.persistLedgersToSQLite() }
             }
         }
@@ -575,7 +583,8 @@ public final class NetGuardViewModel {
             invalidateWiFiAssociation(wifi, refresh: false)
         }
         let sampledInterfaces = Set(samples.map(\.interfaceName))
-        let stableInterfaces = scopeAttribution.stableInterfaces(in: sampledInterfaces)
+        let crossingDay = counterDayBoundary.interfacesCrossingDay(endingOn: todayKey, sampledInterfaces: sampledInterfaces)
+        let stableInterfaces = scopeAttribution.stableInterfaces(in: sampledInterfaces).subtracting(crossingDay)
 
         // Attribute each physical interface's delta to its OWN scope ledger (prevents wired & Wi-Fi mixing)
         for item in summaries where item.kind.isCountedInPhysicalTotal {
@@ -585,8 +594,13 @@ public final class NetGuardViewModel {
             lastObservedTrackerTotals[item.interfaceName] = (item.rxBytes, item.txBytes)
 
             if dRx > 0 || dTx > 0 {
-                let scope = stableInterfaces.contains(item.interfaceName) ? scopeAttribution.scope(for: item.interfaceName) : .unclassified
-                scopedLedger.record(scope: scope.rawValue, bytes: .init(rx: dRx, tx: dTx))
+                let key: String
+                if crossingDay.contains(item.interfaceName) {
+                    key = CounterDayBoundary.unassignedScope
+                } else {
+                    key = (stableInterfaces.contains(item.interfaceName) ? scopeAttribution.scope(for: item.interfaceName) : .unclassified).rawValue
+                }
+                scopedLedger.record(scope: key, bytes: .init(rx: dRx, tx: dTx))
             }
         }
 
@@ -598,9 +612,9 @@ public final class NetGuardViewModel {
         let newUnclass = unclassTotals.rx &+ unclassTotals.tx
 
         // Combined all-scope physical totals (includes restored SQLite totals from earlier sessions today)
-        let combinedAllScopes = scopeLedgers.values.reduce((rx: UInt64(0), tx: UInt64(0))) { acc, v in
-            (acc.rx &+ v.rx, acc.tx &+ v.tx)
-        }
+        let crossDay = scopeLedgers[CounterDayBoundary.unassignedScope] ?? ScopedTrafficBytes()
+        let combinedAllScopes = scopeLedgers.filter { $0.key != CounterDayBoundary.unassignedScope }.values
+            .reduce(into: ScopedTrafficBytes()) { totals, bytes in totals = totals.adding(bytes) }
         let newRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
         let newTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
         let hasRestoredHistory = store != nil && !scopedLedger.needsRestore
@@ -735,6 +749,9 @@ public final class NetGuardViewModel {
         if activeScopeRxBytes != activeTotals.rx { activeScopeRxBytes = activeTotals.rx }
         if activeScopeTxBytes != activeTotals.tx { activeScopeTxBytes = activeTotals.tx }
         if unclassifiedTotalBytes != newUnclass { unclassifiedTotalBytes = newUnclass }
+        let crossDayBytes = crossDay.rx.addingReportingOverflow(crossDay.tx)
+        let crossDayTotal = crossDayBytes.overflow ? UInt64.max : crossDayBytes.partialValue
+        if crossDayUnassignedBytes != crossDayTotal { crossDayUnassignedBytes = crossDayTotal }
         if physicalRxBytes != combinedAllScopes.rx { physicalRxBytes = combinedAllScopes.rx }
         if physicalTxBytes != combinedAllScopes.tx { physicalTxBytes = combinedAllScopes.tx }
         physicalRxRate = newRxRate
@@ -801,6 +818,7 @@ public final class NetGuardViewModel {
     }
 
     public func loadHistoryAndRefreshProviders() async {
+        guard !isPreparingForTermination else { return }
         if !canRestoreLedger && !isPreparingHistory {
             isPreparingHistory = true
             // Migration may add stored history, so complete it before taking the first base.
@@ -955,6 +973,8 @@ public final class NetGuardViewModel {
         do {
             // Reset in-memory tracker & ledgers BEFORE deleting SQLite so any interleaved persist sees generation bump & empty state
             tracker.resetAll()
+            counterDayBoundary.reset()
+            crossDayUnassignedBytes = 0
             dailyHistoryRows.removeAll()
             eventLog.removeAll()
             scopedLedger = ScopedDailyLedger()
@@ -1924,22 +1944,39 @@ public final class NetGuardViewModel {
         }
     }
 
-    private func persistLedgersToSQLite() async {
-        guard canRestoreLedger, !isPersistingInFlight, !isDeletingAllData, let store else { return }
+    /// Quiesce sampling, drain an in-flight writer, and checkpoint one final sample.
+    /// The app delegate independently bounds the time spent waiting for this work.
+    public func finishLedgerBeforeTermination() async -> Bool {
+        isPreparingForTermination = true
+        timerTask?.cancel()
+        while isSamplingInFlight || isPersistingInFlight || isPreparingHistory || isDeletingAllData {
+            do { try await Task.sleep(for: .milliseconds(30)) } catch { return false }
+        }
+        guard !Task.isCancelled else { return false }
+        await refreshAsync()
+        guard !Task.isCancelled else { return false }
+        return await persistLedgersToSQLite()
+    }
+
+    @discardableResult
+    private func persistLedgersToSQLite() async -> Bool {
+        guard canRestoreLedger, !isPersistingInFlight, !isDeletingAllData, let store else { return false }
         isPersistingInFlight = true
         defer { isPersistingInFlight = false }
         let generation = storageGeneration
+        var hadError = false
 
         for dateKey in scopedLedger.datesToRestore {
             do {
                 let rows = try await store.fetchRowsForDate(dateKey)
-                guard generation == storageGeneration, !isDeletingAllData else { return }
+                guard generation == storageGeneration, !isDeletingAllData else { return false }
                 let base = Dictionary(uniqueKeysWithValues: rows.map {
                     ($0.scope, ScopedTrafficBytes(rx: $0.rxBytes, tx: $0.txBytes))
                 })
                 scopedLedger.restore(dateKey: dateKey, base: base)
             } catch {
-                guard generation == storageGeneration else { return }
+                hadError = true
+                guard generation == storageGeneration else { return false }
                 statusBannerIsError = true
                 statusBannerMessage = t(
                     "讀取 SQLite 流量紀錄失敗（\(dateKey)）：\(error.localizedDescription)",
@@ -1951,16 +1988,17 @@ public final class NetGuardViewModel {
         var wroteAny = false
         for write in scopedLedger.pendingWrites {
             do {
-                guard generation == storageGeneration, !isDeletingAllData else { return }
+                guard generation == storageGeneration, !isDeletingAllData else { return false }
                 let rows = write.totals.map { scope, totals in
                     DailyTrafficRow(dateKey: write.dateKey, scope: scope, rxBytes: totals.rx, txBytes: totals.tx)
                 }
                 try await store.upsertDailyMonotonicBatch(rows)
-                guard generation == storageGeneration, !isDeletingAllData else { return }
+                guard generation == storageGeneration, !isDeletingAllData else { return false }
                 scopedLedger.acknowledge(write)
                 wroteAny = true
             } catch {
-                guard generation == storageGeneration else { return }
+                hadError = true
+                guard generation == storageGeneration else { return false }
                 statusBannerIsError = true
                 statusBannerMessage = t(
                     "寫入 SQLite 流量失敗（\(write.dateKey)）：\(error.localizedDescription)",
@@ -1968,7 +2006,8 @@ public final class NetGuardViewModel {
                 )
             }
         }
-        if wroteAny && activeVisibleSurfaces > 0 { await reloadSQLiteHistory() }
+        if wroteAny && activeVisibleSurfaces > 0 && !isPreparingForTermination { await reloadSQLiteHistory() }
+        return !hadError && scopedLedger.pendingWrites.isEmpty && scopedLedger.datesToRestore.isEmpty
     }
 
     private func reloadSQLiteHistory() async {

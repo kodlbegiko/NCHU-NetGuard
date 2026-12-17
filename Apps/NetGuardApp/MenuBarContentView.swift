@@ -158,7 +158,7 @@ struct MenuBarContentView: View {
     // MARK: - Card 2: 今日全部網路用量（本機觀測）
     private var dailyUsageCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(viewModel.t("今日全部網路用量（本機觀測）", "Today's Total Usage (Local)"))
+            Text(viewModel.t("今日已記錄用量（全部網路）", "Today's Recorded Usage (All Networks)"))
                 .font(.subheadline.weight(.semibold))
 
             HStack(alignment: .firstTextBaseline, spacing: 18) {

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TrafficEngine
 
 /// Native AppKit entry point that drives `NSStatusItem` directly without SwiftUI `MenuBarExtra`
 /// hosting/AutoLayout overhead, and instantiates Popover & Dashboard SwiftUI hierarchies lazily
@@ -25,6 +26,7 @@ final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private var popover: NSPopover?
     private var dashboardWindow: NSWindow?
     private var lastAppliedLength: CGFloat = -1
+    private var terminationGate = LedgerTerminationGate()
 
     private lazy var compactSymbolImage: NSImage? = {
         let img = NSImage(systemSymbolName: "network.badge.shield.half.filled", accessibilityDescription: "NCHU-NetGuard")
@@ -52,6 +54,29 @@ final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             self?.applyMenuBarVisual(style: style, title: title, image: image)
         }
         vm.emitCurrentMenuBarVisual()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let viewModel else { return .terminateNow }
+        guard let ticket = terminationGate.begin() else { return .terminateLater }
+        let save = Task { [weak self] in
+            let saved = await viewModel.finishLedgerBeforeTermination()
+            self?.finishTermination(ticket, saved: saved, application: sender)
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, self.finishTermination(ticket, saved: false, application: sender) else { return }
+            save.cancel()
+        }
+        return .terminateLater
+    }
+
+    @discardableResult
+    private func finishTermination(_ ticket: UUID, saved: Bool, application: NSApplication) -> Bool {
+        guard terminationGate.finish(ticket) else { return false }
+        UserDefaults.standard.set(!saved, forKey: "netguard_previous_exit_unconfirmed")
+        application.reply(toApplicationShouldTerminate: true)
+        return true
     }
 
     private func applyMenuBarVisual(style: MenuBarDisplayStyle, title: String, image: NSImage?) {
