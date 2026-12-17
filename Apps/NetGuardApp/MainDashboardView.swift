@@ -676,11 +676,20 @@ struct MainDashboardView: View {
                         }
                     }
                     Spacer()
-                    Button(viewModel.quotaNoticesEnabled ? viewModel.t("關閉", "Disable") : viewModel.t("啟用", "Enable")) {
-                        Task { await viewModel.setQuotaNoticesEnabled(!viewModel.quotaNoticesEnabled) }
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button(viewModel.quotaNoticesEnabled ? viewModel.t("關閉", "Disable") : viewModel.t("啟用", "Enable")) {
+                            Task { await viewModel.setQuotaNoticesEnabled(!viewModel.quotaNoticesEnabled) }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.quotaNoticePermissionPending)
+                        if viewModel.quotaNoticesEnabled {
+                            Button(viewModel.t("送出測試通知", "Send test notification")) {
+                                Task { await viewModel.previewQuotaNotice() }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(viewModel.quotaNoticePreviewPending)
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(viewModel.quotaNoticePermissionPending)
                 }
             }
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Check the actual built bundle in a private directory, without launching the app."""
+"""Check the installed bundle and run only its synthetic entry point in a private directory."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -27,6 +28,16 @@ def main():
         install = target / APP_NAME
         for path in ("Contents/Info.plist", f"Contents/MacOS/{EXECUTABLE}", "Contents/Resources/netguard-cli"):
             assert digest(app / path) == digest(install / path), f"installed bundle mismatch: {path}"
+        home = Path(temp) / "fixture-home"
+        home.mkdir(mode=0o700)
+        fixture = subprocess.run(
+            [str(install / "Contents" / "MacOS" / EXECUTABLE), "--fixture-smoke"],
+            check=True, capture_output=True, text=True, timeout=15,
+            env={**os.environ, "HOME": str(home), "CFFIXED_USER_HOME": str(home)},
+        )
+        assert fixture.stdout.strip() == "NETGUARD_PACKAGED_FIXTURES_OK checks=6", fixture.stdout
+        assert not (home / "Library/Application Support/NCHUNetGuard").exists(), "production storage touched"
+        print(fixture.stdout.strip())
         prior = install / "previous-bundle.marker"
         prior.write_bytes(b"do not replace")
         denied = subprocess.run(command, capture_output=True, text=True, timeout=20)

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import TrafficEngine
 @preconcurrency import UserNotifications
@@ -10,6 +11,14 @@ import TrafficEngine
 @MainActor
 enum NetGuardAppMain {
     static func main() {
+        if CommandLine.arguments.dropFirst().contains("--fixture-smoke") {
+            guard CommandLine.arguments.count == 2, NativeFixtureSmoke.run() else {
+                print("NETGUARD_PACKAGED_FIXTURES_FAILED")
+                exit(EXIT_FAILURE)
+            }
+            print(NativeFixtureSmoke.successLine)
+            return
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = NetGuardAppDelegate()

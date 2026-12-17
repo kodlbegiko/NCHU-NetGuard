@@ -237,6 +237,8 @@ public final class NetGuardViewModel {
     public private(set) var quotaNoticesEnabled = UserDefaults.standard.bool(forKey: "netguard_enable_local_quota_notices")
     public private(set) var quotaNoticeStatus: String?
     public private(set) var quotaNoticePermissionPending = false
+    public private(set) var quotaNoticePreviewPending = false
+    @ObservationIgnored private var lastQuotaNoticePreviewUptime: TimeInterval?
     @ObservationIgnored private let maxEventLogSize: Int = 200
 
     /// Selected ledger is a view only. The detected link determines where bytes are written.
@@ -2037,6 +2039,34 @@ public final class NetGuardViewModel {
             UserDefaults.standard.set(false, forKey: "netguard_enable_local_quota_notices")
             eligibleQuotaNotices.removeAll()
             quotaNoticeStatus = nil
+        }
+    }
+
+    /// Called only by the test-notification button. Does not inspect or alter the usage watermark.
+    public func previewQuotaNotice() async {
+        guard quotaNoticesEnabled, !quotaNoticePreviewPending, !isPreparingForTermination else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if let previous = lastQuotaNoticePreviewUptime, uptime - previous < 5 { return }
+        lastQuotaNoticePreviewUptime = uptime
+        quotaNoticePreviewPending = true
+        defer { quotaNoticePreviewPending = false }
+        guard await QuotaAlertCenter.allowsScheduling() else {
+            quotaNoticeStatus = t("macOS 沒有允許通知，未排入測試通知。", "macOS notification permission is off; preview not scheduled.")
+            return
+        }
+        guard quotaNoticesEnabled, !isPreparingForTermination else { return }
+        do {
+            try await QuotaAlertCenter.enqueue(
+                id: "quota.v1.preview",
+                title: t("NetGuard 測試通知", "NetGuard test notification"),
+                body: t("這是你要求的預覽，不代表已達用量門檻。", "Requested preview only; no quota threshold was reached.")
+            )
+            quotaNoticeStatus = t(
+                "macOS 已接受測試通知。如果沒看到橫幅，請檢查通知樣式或專注模式。",
+                "macOS accepted the preview. If no banner appears, check notification style and Focus."
+            )
+        } catch {
+            quotaNoticeStatus = t("無法排入測試通知。", "Could not schedule the test notification.")
         }
     }
 
