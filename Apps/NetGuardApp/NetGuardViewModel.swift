@@ -141,7 +141,7 @@ public final class NetGuardViewModel {
     }
 
     /// Stored menu bar title & sparkline image pushed directly to AppKit NSStatusItem (zero SwiftUI MenuBarExtra churn).
-    @ObservationIgnored public private(set) var menuBarTitle: String = "0 B"
+    @ObservationIgnored public private(set) var menuBarTitle: String = "—"
     @ObservationIgnored public private(set) var menuBarImage: NSImage?
     @ObservationIgnored public var onMenuBarVisualUpdate: ((MenuBarDisplayStyle, String, NSImage?) -> Void)?
 
@@ -220,7 +220,7 @@ public final class NetGuardViewModel {
         language == .en ? en : zh
     }
 
-    @ObservationIgnored private var hasManualProfileOverride: Bool = false
+    @ObservationIgnored private var hasManualLedgerSelection: Bool = false
     @ObservationIgnored private var canRestoreLedger: Bool = false
     @ObservationIgnored private var isPreparingHistory: Bool = false
     @ObservationIgnored private var isSamplingInFlight: Bool = false
@@ -230,25 +230,35 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var scopedLedger = ScopedDailyLedger()
     @ObservationIgnored private let maxEventLogSize: Int = 200
 
-    /// Active network profile: starts `.unclassified` until network probe identifies the link (or user overrides).
+    /// Selected ledger is a view only. The detected link determines where bytes are written.
     public var selectedProfileChoice: NetworkProfileChoice = .unclassified {
         didSet {
+            if !isApplyingAutoClassification { hasManualLedgerSelection = true }
+            guard oldValue != selectedProfileChoice else { return }
             quotaProfile = selectedProfileChoice.quotaProfile
-            // Clear provider observation on scope switch so previous scope's campus usage never pollutes new scope (R1)
-            if oldValue != selectedProfileChoice {
-                providerObservation = nil
-                providerObservationScope = nil
-                providerObservationIP = nil
-                providerObservationDateKey = nil
-            }
-            if !isApplyingAutoClassification {
-                hasManualProfileOverride = true
-            }
+            reconciledQuota = nil
+            throughputHistory.removeAll()
+            forecast = nil
+            anomaly = nil
             refreshNow()
         }
     }
     @ObservationIgnored private var isApplyingAutoClassification: Bool = false
-    public var quotaProfile: QuotaProfile = NetworkProfileChoice.unclassified.quotaProfile
+    public private(set) var detectedProfileChoice: NetworkProfileChoice = .unclassified
+    public private(set) var quotaProfile: QuotaProfile = NetworkProfileChoice.unclassified.quotaProfile
+
+    public func followDetectedLedger() {
+        hasManualLedgerSelection = false
+        applyDetectedLedger(detectedProfileChoice)
+    }
+
+    private func applyDetectedLedger(_ choice: NetworkProfileChoice) {
+        detectedProfileChoice = choice
+        guard !hasManualLedgerSelection, selectedProfileChoice != choice else { return }
+        isApplyingAutoClassification = true
+        selectedProfileChoice = choice
+        isApplyingAutoClassification = false
+    }
     public var requestedDashboardTab: String = "Overview"
 
     public var interfaceSummaries: [InterfaceDailySummary] = []
@@ -294,7 +304,8 @@ public final class NetGuardViewModel {
     public var dnsServers: [String] = []
     public var classificationConfidence: ClassificationConfidence = .unknown
     @ObservationIgnored private var discoveredWifiDevice: String?
-    @ObservationIgnored private var interfaceScopeMap: [String: QuotaScope] = [:]
+    @ObservationIgnored private var scopeAttribution = InterfaceScopeAttribution()
+    @ObservationIgnored private var policyScopeFreshness: DataFreshness = .unknown
     public var pingLatencyMs: Double?
     public var pingJitterMs: Double?
     public var packetLossPercent: Double?
@@ -348,8 +359,11 @@ public final class NetGuardViewModel {
             },
             wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isSystemAsleep = false
-                    self?.isDisplayAsleep = false
+                    guard let self else { return }
+                    self.isSystemAsleep = false
+                    self.isDisplayAsleep = false
+                    self.invalidateDetectedScopes()
+                    await self.probeNetworkQualityAndIdentity(includePing: false)
                 }
             },
             wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -409,10 +423,12 @@ public final class NetGuardViewModel {
             let sig = "\(path.status)|\(path.availableInterfaces.map(\.name).sorted().joined(separator: ","))"
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !self.lastPathSignature.isEmpty && self.lastPathSignature != sig {
+                let changed = !self.lastPathSignature.isEmpty && self.lastPathSignature != sig
+                self.lastPathSignature = sig
+                if changed {
+                    self.invalidateDetectedScopes()
                     await self.probeNetworkQualityAndIdentity(includePing: self.activeVisibleSurfaces > 0)
                 }
-                self.lastPathSignature = sig
             }
         }
         monitor.start(queue: queue)
@@ -518,6 +534,7 @@ public final class NetGuardViewModel {
         if dayChanged {
             // A missing counter read does not defer the calendar day transition.
             lastObservedTrackerTotals.removeAll()
+            throughputHistory.removeAll()
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
@@ -537,6 +554,9 @@ public final class NetGuardViewModel {
             return lhs.interfaceName < rhs.interfaceName
         }
 
+        let sampledInterfaces = Set(samples.map(\.interfaceName))
+        let stableInterfaces = scopeAttribution.stableInterfaces(in: sampledInterfaces)
+
         // Attribute each physical interface's delta to its OWN scope ledger (prevents wired & Wi-Fi mixing)
         for item in summaries where item.kind.isCountedInPhysicalTotal {
             let prev = lastObservedTrackerTotals[item.interfaceName] ?? (0, 0)
@@ -545,11 +565,13 @@ public final class NetGuardViewModel {
             lastObservedTrackerTotals[item.interfaceName] = (item.rxBytes, item.txBytes)
 
             if dRx > 0 || dTx > 0 {
-                scopedLedger.record(scope: ledgerKey(forInterface: item.interfaceName), bytes: .init(rx: dRx, tx: dTx))
+                let scope = stableInterfaces.contains(item.interfaceName) ? scopeAttribution.scope(for: item.interfaceName) : .unclassified
+                scopedLedger.record(scope: scope.rawValue, bytes: .init(rx: dRx, tx: dTx))
             }
         }
 
-        let activeKey = selectedProfileChoice.ledgerKey
+        let activeScope = quotaProfile.scope
+        let activeKey = activeScope.rawValue
         let scopeLedgers = scopedLedger.totals
         let activeTotals = scopeLedgers[activeKey] ?? ScopedTrafficBytes()
         let unclassTotals = scopeLedgers[QuotaScope.unclassified.rawValue] ?? ScopedTrafficBytes()
@@ -561,24 +583,20 @@ public final class NetGuardViewModel {
         }
         let newRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
         let newTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
-        // Feed ONLY the active scope's download rate into quota depletion forecasting (prevents secondary NIC traffic from skewing active scope forecast)
-        let activeScopeRxRate = summaries
-            .filter { $0.kind.isCountedInPhysicalTotal && ledgerKey(forInterface: $0.interfaceName) == activeKey }
-            .reduce(0) { $0 + $1.rxBytesPerSec }
-
-        throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: activeScopeRxRate))
-        if throughputHistory.count > 30 {
-            throughputHistory.removeFirst(throughputHistory.count - 30)
+        let hasRestoredHistory = store != nil && !scopedLedger.needsRestore
+        let activeCounter = scopeAttribution.observe(
+            activeScope, summaries: summaries, sampledInterfaces: stableInterfaces, hasRestoredHistory: hasRestoredHistory
+        )
+        let activeScopeRxRate = activeCounter.rxBytesPerSecond
+        if activeCounter.freshness == .fresh {
+            throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: activeScopeRxRate))
+            if throughputHistory.count > 30 { throughputHistory.removeFirst(throughputHistory.count - 30) }
+        } else {
+            throughputHistory.removeAll()
         }
 
-        let sampleFailed = tracker.lastSampleReadFailed
-        if isLiveRateUnavailable != sampleFailed {
-            isLiveRateUnavailable = sampleFailed
-        }
-
-        let localFreshness: DataFreshness = summaries.isEmpty ? .unknown :
-            (store == nil || scopedLedger.needsRestore ||
-             summaries.contains(where: { $0.kind.isCountedInPhysicalTotal && $0.freshness == .stale })) ? .stale : .fresh
+        let sampleFailed = !samples.contains { InterfaceClassifier.classify($0.interfaceName).isCountedInPhysicalTotal }
+        if isLiveRateUnavailable != sampleFailed { isLiveRateUnavailable = sampleFailed }
 
         // Re-evaluate provider observation freshness against TTL + active scope/IP/date (R1 + race guard)
         if let bsIP = blockStatusIP, (bsIP != localIPv4 || blockStatusDateKey != todayKey) {
@@ -589,9 +607,10 @@ public final class NetGuardViewModel {
             let aged = status.assessed(at: now, maxAgeSeconds: providerCacheTTLSeconds)
             if aged != status { blockStatus = aged }
         }
+        let policyProfile = detectedProfileChoice.quotaProfile
         let effectiveProvider: ProviderUsageObservation? = {
             guard let obs = providerObservation,
-                  providerObservationScope == activeKey,
+                  providerObservationScope == policyProfile.scope.rawValue,
                   providerObservationIP == localIPv4,
                   providerObservationDateKey == todayKey else {
                 return nil
@@ -600,7 +619,12 @@ public final class NetGuardViewModel {
                 return ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable)
             }
             let age = now.timeIntervalSince(observedAt)
-            let effFreshness: DataFreshness = (obs.freshness == .fresh && age > providerCacheTTLSeconds) ? .stale : obs.freshness
+            let effFreshness: DataFreshness
+            if age < 0 {
+                effFreshness = .unknown
+            } else {
+                effFreshness = (obs.freshness == .fresh && age > providerCacheTTLSeconds) ? .stale : obs.freshness
+            }
             return ProviderUsageObservation(
                 rxBytes: obs.rxBytes,
                 txBytes: obs.txBytes,
@@ -615,8 +639,9 @@ public final class NetGuardViewModel {
             profile: quotaProfile,
             localRxBytes: activeTotals.rx,
             localTxBytes: activeTotals.tx,
-            localFreshness: localFreshness,
-            provider: effectiveProvider
+            localFreshness: activeCounter.freshness,
+            provider: activeScope == policyProfile.scope ? effectiveProvider : nil,
+            providerComparisonVerified: false
         )
 
         // Keep lightweight background ring buffer updated for the Menu Bar sparkline without triggering UI chart churn
@@ -631,6 +656,7 @@ public final class NetGuardViewModel {
                 let prefix = reconciled.download.isLowerBoundEstimate ? "~" : ""
                 return String(format: "%@%.2fG", prefix, Double(dlRem) / 1_000_000_000.0)
             }
+            if activeCounter.freshness == .unknown { return "—" }
             return Self.formatBytes(activeTotals.rx &+ activeTotals.tx)
         }()
         let titleChanged = (menuBarTitle != nextMenuBarTitle)
@@ -653,9 +679,24 @@ public final class NetGuardViewModel {
         let activeOptInWorkflows = protectedWorkflows.filter { wf in
             wf.isActive(at: now) && activeProtectedWorkflowNames.contains(wf.name)
         }
+        // Automatic decisions follow the detected link, never the ledger opened by the user.
+        let policyQuota: ReconciledQuotaStatus
+        if policyProfile.scope == activeScope {
+            policyQuota = reconciled
+        } else {
+            let counts = scopeLedgers[policyProfile.scope.rawValue] ?? ScopedTrafficBytes()
+            let counter = scopeAttribution.observe(
+                policyProfile.scope, summaries: summaries, sampledInterfaces: stableInterfaces, hasRestoredHistory: hasRestoredHistory
+            )
+            policyQuota = QuotaReconciler.reconcile(
+                profile: policyProfile, localRxBytes: counts.rx, localTxBytes: counts.tx,
+                localFreshness: counter.freshness, provider: effectiveProvider, providerComparisonVerified: false
+            )
+        }
+        policyScopeFreshness = policyQuota.localFreshness
         let newPolicyDecision = PolicyEvaluator.evaluate(
             rules: policyRules,
-            quotaStatus: reconciled,
+            quotaStatus: policyQuota,
             activeWorkflows: activeOptInWorkflows,
             at: now,
             dryRunOnly: dryRunOnly
@@ -706,7 +747,7 @@ public final class NetGuardViewModel {
             forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "配額未設定或未知")
         }
         anomaly = TrafficPredictor.detectSpikeAnomaly(
-            currentBytesPerSecond: newRxRate,
+            currentBytesPerSecond: activeScopeRxRate,
             baselineSamples: Array(throughputHistory.dropLast())
         )
 
@@ -922,15 +963,18 @@ public final class NetGuardViewModel {
     /// Binds request-time `(ip, scope, dateKey)` BEFORE awaiting and discards stale responses if the network/day changed in-flight.
     public func refreshCampusProviders(manual: Bool = true) async {
         let reqIP = localIPv4
-        let reqScope = selectedProfileChoice.ledgerKey
+        let detectedScope = detectedProfileChoice.quotaProfile.scope
+        let reqScope = detectedScope.rawValue
+        let reqGeneration = scopeAttribution.generation
         let reqDateKey = tracker.dateKey(for: Date())
 
-        if reqIP.hasPrefix("140.120.") {
+        if reqIP.hasPrefix("140.120."), detectedScope == .dormWired || detectedScope == .campusWifi {
             let result = await campusProvider.fetchTop1000(targetIP: reqIP)
             let nowDateKey = tracker.dateKey(for: Date())
             // Discard stale response if network IP, scope, or local day changed while request was in-flight
             guard localIPv4 == reqIP,
-                  selectedProfileChoice.ledgerKey == reqScope,
+                  detectedProfileChoice.quotaProfile.scope.rawValue == reqScope,
+                  scopeAttribution.generation == reqGeneration,
                   nowDateKey == reqDateKey else {
                 return
             }
@@ -952,20 +996,28 @@ public final class NetGuardViewModel {
         }
     }
 
-    private func ledgerKey(forInterface iface: String) -> String {
-        // Before first network probe completes, attribute to "unclassified" instead of externalUnmetered (R6)
-        guard primaryInterfaceName != "—" else {
-            return NetworkProfileChoice.unclassified.ledgerKey
-        }
-        if iface == primaryInterfaceName {
-            return selectedProfileChoice.ledgerKey
-        }
-        // R5/Multi-NIC: If a secondary physical interface was independently classified (e.g., simultaneous campus Wi-Fi
-        // alongside wired dorm), credit its own isolated scope ledger; otherwise isolate in unclassified.
-        if let mapped = interfaceScopeMap[iface] {
-            return mapped.rawValue
-        }
-        return NetworkProfileChoice.unclassified.ledgerKey
+    private func invalidateDetectedScopes() {
+        scopeAttribution.invalidate()
+        classificationConfidence = .unknown
+        policyScopeFreshness = .unknown
+        latestPolicyDecision = nil
+        throughputHistory.removeAll()
+        reconciledQuota = nil
+        forecast = nil
+        anomaly = nil
+        clearCampusObservations()
+        applyDetectedLedger(.unclassified)
+        refreshNow()
+    }
+
+    private func clearCampusObservations() {
+        providerObservation = nil
+        providerObservationScope = nil
+        providerObservationIP = nil
+        providerObservationDateKey = nil
+        blockStatus = nil
+        blockStatusIP = nil
+        blockStatusDateKey = nil
     }
 
     private func loadAuditHistoryFromSQLite() async {
@@ -1021,8 +1073,11 @@ public final class NetGuardViewModel {
 
     /// Probes default interface, IPv4, gateway, DNS, and (when UI is visible) Ping/Jitter/Loss using timeout-bounded subprocesses (C2).
     public func probeNetworkQualityAndIdentity(includePing: Bool = true) async {
+        let observation = scopeAttribution.beginProbe()
         func runBounded(_ path: String, _ args: [String], timeout: TimeInterval = 5.0) async -> String {
-            (try? await BoundedSubprocess.run(path, arguments: args, timeoutSeconds: timeout).stdout) ?? ""
+            guard let result = try? await BoundedSubprocess.run(path, arguments: args, timeoutSeconds: timeout),
+                  result.exitCode == 0 else { return "" }
+            return result.stdout
         }
 
         // 1. Default route -> interface & gateway
@@ -1042,7 +1097,7 @@ public final class NetGuardViewModel {
         if discoveredWifiDevice == nil {
             discoveredWifiDevice = try? await networkAdapter.discoverWiFiDeviceName()
         }
-        let wifiDev = discoveredWifiDevice ?? "en0"
+        let wifiDev = discoveredWifiDevice
         var ip = "—"
         if iface != "—" {
             let ipOut = await runBounded("/usr/sbin/ipconfig", ["getifaddr", iface], timeout: 3.0)
@@ -1077,6 +1132,7 @@ public final class NetGuardViewModel {
 
         // Optional Wi-Fi SSID (gracefully nil if macOS redacts or Wi-Fi is off)
         let wifiSSID: String? = await {
+            guard let wifiDev else { return nil }
             let out = await runBounded("/usr/sbin/networksetup", ["-getairportnetwork", wifiDev], timeout: 2.5)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if out.hasPrefix("Current Wi-Fi Network:") {
@@ -1098,55 +1154,14 @@ public final class NetGuardViewModel {
             if pingRes.averageLatencyMs == nil && gw != "—" {
                 pingRes = await probePing(target: gw)
             }
-            lastPingAt = Date()
         }
 
         let info = (iface: iface, ip: ip, gw: gw, dns: dnsList, ping: pingRes.averageLatencyMs, jitter: pingRes.jitterMs, loss: pingRes.packetLossPercent)
 
-        let ipChanged = (localIPv4 != info.ip && localIPv4 != "—")
-        let gwChanged = (defaultGateway != info.gw && defaultGateway != "—")
-        primaryInterfaceName = info.iface
-        localIPv4 = info.ip
-        defaultGateway = info.gw
-        dnsServers = info.dns
-
-        if ipChanged || gwChanged {
-            providerObservation = nil
-            providerObservationScope = nil
-            providerObservationIP = nil
-            providerObservationDateKey = nil
-            blockStatus = nil
-            blockStatusIP = nil
-            blockStatusDateKey = nil
-            // Reset sticky manual override & stale ping metrics on network change
-            hasManualProfileOverride = false
-            if !includePing {
-                pingLatencyMs = nil
-                pingJitterMs = nil
-                packetLossPercent = nil
-                linkQualityScore = nil
-                lastPingAt = nil
-            }
-        }
-
-        if includePing {
-            pingLatencyMs = info.ping
-            pingJitterMs = info.jitter
-            packetLossPercent = info.loss
-            let probeSample = LinkProbeSample(
-                interfaceName: info.iface,
-                reachable: info.ping != nil,
-                latencyMs: info.ping,
-                packetLossRatio: (info.loss ?? 100.0) / 100.0,
-                probeBytesUsed: 192,
-                sampledAt: Date()
-            )
-            linkQualityScore = qualityEvaluator.score(probeSample)
-        }
-
         // R5: Evidence-based primary interface classification (confirmed vs inferred)
-        let primaryClassification = NetworkClassifier.classify(
-            InterfaceIdentityInput(
+        let primaryClassification = wifiDev == nil
+            ? NetworkClassificationResult(scope: .unclassified, confidence: .unknown, reason: "Wi-Fi device not identified")
+            : NetworkClassifier.classify(InterfaceIdentityInput(
                 interfaceName: info.iface,
                 isWifiInterface: info.iface == wifiDev,
                 ipv4: info.ip == "—" ? nil : info.ip,
@@ -1154,30 +1169,16 @@ public final class NetGuardViewModel {
                 dnsServers: dnsList,
                 dnsSearchDomains: dnsDomains,
                 wifiSSID: info.iface == wifiDev ? wifiSSID : nil
-            )
-        )
-        classificationConfidence = primaryClassification.confidence
-
-        if !hasManualProfileOverride {
-            let inferred: NetworkProfileChoice
-            switch primaryClassification.scope {
-            case .dormWired: inferred = .nchuDormWired
-            case .campusWifi: inferred = .nchuCampusWifi
-            case .externalUnmetered: inferred = .externalUnmetered
-            case .unclassified: inferred = .unclassified
-            }
-            if selectedProfileChoice != inferred {
-                isApplyingAutoClassification = true
-                selectedProfileChoice = inferred
-                isApplyingAutoClassification = false
-            }
-        }
-
+            ))
         // Independently classify active secondary physical NICs using tracker.summaries() (always populated even when UI is hidden!)
         // and pass empty DNS lists so primary interface's /etc/resolv.conf never leaks onto a secondary interface.
+        guard observation == scopeAttribution.generation else { return }
         var nextScopeMap: [String: QuotaScope] = [:]
+        if InterfaceClassifier.classify(info.iface).isCountedInPhysicalTotal {
+            nextScopeMap[info.iface] = primaryClassification.scope
+        }
         let secondaryPhysicals = tracker.summaries().values
-            .filter { $0.kind.isCountedInPhysicalTotal && $0.interfaceName != info.iface }
+            .filter { wifiDev != nil && $0.kind.isCountedInPhysicalTotal && $0.interfaceName != info.iface }
             .map(\.interfaceName)
         for secName in secondaryPhysicals {
             let secIP = await runBounded("/usr/sbin/ipconfig", ["getifaddr", secName], timeout: 2.0)
@@ -1199,7 +1200,45 @@ public final class NetGuardViewModel {
                 nextScopeMap[secName] = secResult.scope
             }
         }
-        interfaceScopeMap = nextScopeMap
+        guard scopeAttribution.publish(nextScopeMap, for: observation) else { return }
+        let identityChanged = primaryInterfaceName != info.iface || localIPv4 != info.ip || defaultGateway != info.gw
+        if identityChanged {
+            scopeAttribution.clearIntervalBaseline()
+            clearCampusObservations()
+            policyScopeFreshness = .unknown
+            latestPolicyDecision = nil
+            throughputHistory.removeAll()
+            if !includePing {
+                pingLatencyMs = nil
+                pingJitterMs = nil
+                packetLossPercent = nil
+                linkQualityScore = nil
+                lastPingAt = nil
+            }
+        }
+        primaryInterfaceName = info.iface
+        localIPv4 = info.ip
+        defaultGateway = info.gw
+        dnsServers = info.dns
+        classificationConfidence = nextScopeMap[info.iface] == nil ? .unknown : primaryClassification.confidence
+        switch scopeAttribution.scope(for: info.iface) {
+        case .dormWired: applyDetectedLedger(.nchuDormWired)
+        case .campusWifi: applyDetectedLedger(.nchuCampusWifi)
+        case .externalUnmetered: applyDetectedLedger(.externalUnmetered)
+        case .unclassified: applyDetectedLedger(.unclassified)
+        }
+
+        if includePing {
+            lastPingAt = Date()
+            pingLatencyMs = info.ping
+            pingJitterMs = info.jitter
+            packetLossPercent = info.loss
+            let probeSample = LinkProbeSample(
+                interfaceName: info.iface, reachable: info.ping != nil, latencyMs: info.ping,
+                packetLossRatio: (info.loss ?? 100.0) / 100.0, probeBytesUsed: 192, sampledAt: Date()
+            )
+            linkQualityScore = qualityEvaluator.score(probeSample)
+        }
         refreshNow()
     }
 
@@ -1253,12 +1292,13 @@ public final class NetGuardViewModel {
 
     public func refreshCampusBlocklist() async {
         let reqIP = localIPv4
+        let generation = scopeAttribution.generation
         let ipArg = reqIP == "—" ? nil : reqIP
         let reqDateKey = tracker.dateKey(for: Date())
         let status = await campusProvider.fetchBlocklist(targetIP: ipArg)
         let nowDateKey = tracker.dateKey(for: Date())
         // Discard stale blocklist result if IP or day changed while request was in-flight
-        guard localIPv4 == reqIP, nowDateKey == reqDateKey else {
+        guard localIPv4 == reqIP, scopeAttribution.generation == generation, nowDateKey == reqDateKey else {
             return
         }
         blockStatus = status
@@ -1668,12 +1708,14 @@ public final class NetGuardViewModel {
     /// Respects `dryRunOnly`, `automationAuthorized`, Safe Mode, and a 5-minute cooldown.
     public func evaluateAutomatedFailoverIfNeeded() async {
         guard autoFailoverEnabled,
+              policyScopeFreshness == .fresh,
               !isInSafeMode,
               !isRunningAutomationStep,
               let decision = latestPolicyDecision,
               decision.actionKind == .reorderServices else {
             return
         }
+        let generation = scopeAttribution.generation
         let now = Date()
         if let lastAttempt = lastAutoFailoverAttemptAt, now.timeIntervalSince(lastAttempt) < 300.0 {
             return
@@ -1770,6 +1812,7 @@ public final class NetGuardViewModel {
                 return
             }
 
+            guard generation == scopeAttribution.generation, policyScopeFreshness == .fresh, autoFailoverEnabled else { return }
             let effectiveDryRun = dryRunOnly || !automationAuthorized
             let action = NetworkAction(
                 id: decision.id,

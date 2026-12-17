@@ -122,7 +122,7 @@ struct MenuBarContentView: View {
 
             if isNetworkCardExpanded {
                 Divider().overlay(Color.white.opacity(0.08))
-                Picker(viewModel.t("網路分類", "Network Profile"), selection: $viewModel.selectedProfileChoice) {
+                Picker(viewModel.t("查看帳本", "View ledger"), selection: $viewModel.selectedProfileChoice) {
                     ForEach(NetworkProfileChoice.allCases) { choice in
                         Text(choice.title(for: viewModel.language)).tag(choice)
                     }
@@ -130,6 +130,14 @@ struct MenuBarContentView: View {
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(viewModel.t("目前偵測：", "Detected: ") + viewModel.detectedProfileChoice.title(for: viewModel.language))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Button(viewModel.t("跟隨目前網路", "Follow current network")) {
+                    viewModel.followDetectedLedger()
+                }
+                .buttonStyle(.borderless)
 
                 let activePhysical = viewModel.interfaceSummaries.filter { $0.kind.isCountedInPhysicalTotal && ($0.rxBytes > 0 || $0.txBytes > 0) }
                 if !activePhysical.isEmpty {
@@ -191,7 +199,8 @@ struct MenuBarContentView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                 }
-            } else if viewModel.selectedProfileChoice == .unclassified || viewModel.reconciledQuota?.overallAlertLevel == .unknown {
+            } else if viewModel.selectedProfileChoice == .unclassified ||
+                        viewModel.reconciledQuota == nil || viewModel.reconciledQuota?.overallAlertLevel == .unknown {
                 Text(viewModel.t("網路歸屬或配額狀態尚未確認，暫不判定剩餘配額。", "Network or quota status unconfirmed; remaining budget not evaluated."))
                     .font(.caption2)
                     .foregroundStyle(.secondary)

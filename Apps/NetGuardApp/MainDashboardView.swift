@@ -254,7 +254,7 @@ struct MainDashboardView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                         Spacer(minLength: 12)
-                        Picker(viewModel.t("網路分類", "Network"), selection: $viewModel.selectedProfileChoice) {
+                        Picker(viewModel.t("查看帳本", "View ledger"), selection: $viewModel.selectedProfileChoice) {
                             ForEach(NetworkProfileChoice.allCases) { choice in
                                 Text(choice.title(for: viewModel.language)).tag(choice)
                             }
@@ -285,10 +285,14 @@ struct MainDashboardView: View {
                             StatusPill(text: viewModel.t("待復原快照", "Pending Snapshot"), tint: dangerRed)
                         }
                         Spacer(minLength: 8)
-                        Text(viewModel.t("64-bit 實體網卡去重統計（自動排除 VPN / 虛擬介面）", "64-bit physical NIC accounting (VPN & virtual tunnels deduplicated)"))
+                        Text(viewModel.t("目前偵測：", "Detected: ") + viewModel.detectedProfileChoice.title(for: viewModel.language))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        Button(viewModel.t("跟隨目前網路", "Follow current network")) {
+                            viewModel.followDetectedLedger()
+                        }
+                        .buttonStyle(.borderless)
                     }
                 }
             }
@@ -545,14 +549,20 @@ struct MainDashboardView: View {
                     }
                 }
 
-                Text(NetGuardViewModel.formatBytes(dimension.localUsedBytes))
+                let unavailable = viewModel.reconciledQuota?.localFreshness == .unknown
+                let amount = NetGuardViewModel.formatBytes(dimension.localUsedBytes)
+                Text(unavailable
+                     ? (dimension.localUsedBytes == 0 ? viewModel.t("未量測", "Not measured") : viewModel.t("已記錄 ", "Recorded ") + amount)
+                     : amount)
                     .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
                     .foregroundStyle(accent)
 
-                ProgressView(value: min(max(dimension.usageRatio ?? 0, 0), 1))
-                    .tint(tintForAlert(dimension.alertLevel, fallback: accent))
+                if let ratio = dimension.usageRatio {
+                    ProgressView(value: min(max(ratio, 0), 1))
+                        .tint(tintForAlert(dimension.alertLevel, fallback: accent))
+                }
 
                 if let rem = dimension.conservativeRemainingBytes {
                     let prefix = dimension.isLowerBoundEstimate ? "≤ " : ""
