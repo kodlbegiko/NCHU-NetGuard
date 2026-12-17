@@ -74,12 +74,14 @@ NCHU-NetGuard/
 ### 建置與驗證
 ```bash
 make build        # 預設編譯原生 App -> build/NCHU-NetGuard.app
-make install      # 安裝原生 App 至 ~/Applications/NCHU-NetGuard.app
+make install      # 全新安裝原生 App；已存在時不覆寫
 make test         # 執行靜態安全、CLI 契約與全部 SwiftPM 單元測試
 make build-legacy # 編譯已棄用的舊版單檔 App -> build/NCHUTraffic.app（僅供封存參考）
 ```
 
 ---
+
+已有舊版時，`make install` 會保留它並停止。可用 `make INSTALL_DIR="$HOME/Applications/NetGuard-Review" install` 在另一資料夾預覽候選。這不是自動升級、簽署、或把執行中的舊版換掉。CI 只在暫存目錄測試。
 
 ## 📜 開發藍圖與授權
 

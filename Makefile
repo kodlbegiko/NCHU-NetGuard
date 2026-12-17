@@ -34,10 +34,7 @@ build-legacy:
 	@echo "Built deprecated legacy app at $(LEGACY_APP_BUNDLE)"
 
 install: build
-	mkdir -p "$(INSTALL_DIR)"
-	rm -rf "$(INSTALL_DIR)/$(APP_NAME)"
-	cp -R $(APP_BUNDLE) "$(INSTALL_DIR)/$(APP_NAME)"
-	@echo "Installed native SwiftUI app to $(INSTALL_DIR)/$(APP_NAME)"
+	python3 scripts/install_native_app.py --app "$(APP_BUNDLE)" --install-dir "$(INSTALL_DIR)"
 
 install-app: install
 
