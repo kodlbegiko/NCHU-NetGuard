@@ -887,6 +887,18 @@ public final class NetGuardViewModel {
             }
             return
         }
+        if !force {
+            do {
+                let previouslySuppressed = UserDefaults.standard.bool(forKey: "netguard_legacy_migration_suppressed")
+                guard try await store.canAutomaticallyImportLegacyState(previouslySuppressed: previouslySuppressed) else { return }
+            } catch {
+                legacyMigrationStatus = t(
+                    "無法確認匯入設定，已略過自動匯入舊版紀錄。",
+                    "Could not verify the import setting. Automatic legacy import was skipped."
+                )
+                return
+            }
+        }
         let legacyData: Data? = await Task.detached(priority: .utility) {
             let legacyURL = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".nchu_traffic_state.json")
@@ -905,9 +917,8 @@ public final class NetGuardViewModel {
 
         do {
             let legacy = try JSONDecoder().decode(LegacyTrafficState.self, from: legacyData)
-            let suppressed = UserDefaults.standard.bool(forKey: "netguard_legacy_migration_suppressed")
             let alreadyMigratedDate = UserDefaults.standard.string(forKey: "netguard_legacy_migrated_date")
-            if !force && (suppressed || alreadyMigratedDate == legacy.date) {
+            if !force && alreadyMigratedDate == legacy.date {
                 return
             }
 
@@ -925,7 +936,7 @@ public final class NetGuardViewModel {
             try await store.upsertDailyMonotonicBatch(rows)
             let importedScopes = rows.count
 
-            UserDefaults.standard.set(false, forKey: "netguard_legacy_migration_suppressed")
+            // An explicit import does not restore the permission for future automatic imports.
             UserDefaults.standard.set(legacy.date, forKey: "netguard_legacy_migrated_date")
             let summary = t(
                 "已從舊版狀態檔遷移 \(legacy.date)（\(importedScopes) 個分類）",
@@ -1052,7 +1063,7 @@ public final class NetGuardViewModel {
         trafficHistory = .loaded(DailyTrafficHistory(
             dateKeys: tracker.recentDateKeys(endingAt: Date(), limitDays: 14), rows: []
         ))
-        // Suppress automatic legacy re-import on the next launch; explicit imports remain available.
+        // Keep the preference for older builds; the current SQLite erase already committed its durable marker.
         UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
         legacyMigrationStatus = nil
         statusBannerIsError = false

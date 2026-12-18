@@ -26,8 +26,12 @@ def checked_schema(database, deadline):
     required = {"traffic_daily", "event_audit"}
     if version >= 3:
         required.add("quota_notification_watermark")
+    if version >= 4:
+        required.add("legacy_auto_import_block")
     if version < 1 or not required.issubset(tables):
         raise ValueError("file is not a recognizable native NetGuard ledger")
+    if version >= 4 and database.execute("SELECT id FROM legacy_auto_import_block LIMIT 2;").fetchall() not in ([], [(1,)]):
+        raise ValueError("invalid legacy import policy")
     return version
 
 

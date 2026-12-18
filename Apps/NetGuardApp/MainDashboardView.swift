@@ -833,7 +833,10 @@ struct MainDashboardView: View {
                             }
                             Button(viewModel.t("取消", "Cancel"), role: .cancel) {}
                         } message: {
-                            Text(viewModel.t("此操作會清空 SQLite 內的歷史流量與稽核事件，且無法復原。", "This permanently clears local SQLite traffic rows and audit events."))
+                            Text(viewModel.t(
+                                "永久清除本機流量、通知紀錄與稽核。舊版檔案不會刪除，但之後不再自動匯入。",
+                                "Permanently clears local traffic, notification records, and audit history. The legacy file is not deleted, but it will no longer be imported automatically."
+                            ))
                         }
                     }
 

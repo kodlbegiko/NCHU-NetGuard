@@ -28,7 +28,7 @@ private final class SQLiteHandle: @unchecked Sendable {
 /// SQLite-backed local traffic and audit store with schema migrations, range views (7/30/90/365d),
 /// CSV export, retention pruning, and full deletion (ROADMAP R4.5).
 public actor SQLiteTrafficStore {
-    public static let currentSchemaVersion: Int32 = 3
+    public static let currentSchemaVersion: Int32 = 4
     public static let defaultMaxAuditEvents: Int = 1000
 
     private let dbPath: String
@@ -95,6 +95,16 @@ public actor SQLiteTrafficStore {
                 );
                 CREATE INDEX IF NOT EXISTS idx_quota_notification_date ON quota_notification_watermark(date_key);
                 PRAGMA user_version = 3;
+            """)
+        }
+        if version < 4 {
+            try exec(db: db, sql: """
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS legacy_auto_import_block (
+                    id INTEGER PRIMARY KEY CHECK(id = 1)
+                );
+                PRAGMA user_version = 4;
+                COMMIT;
             """)
         }
     }
@@ -403,11 +413,36 @@ public actor SQLiteTrafficStore {
         }
     }
 
+    /// Automatic migration is allowed only when this SQLite ledger has no durable erase block.
+    /// Retain an older installation's suppression preference when first observed after upgrading.
+    public func canAutomaticallyImportLegacyState(previouslySuppressed: Bool) throws -> Bool {
+        var stmt: OpaquePointer?
+        let sql = "SELECT id FROM legacy_auto_import_block WHERE id = 1;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let result = sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+        switch result {
+        case SQLITE_ROW: return false
+        case SQLITE_DONE:
+            if previouslySuppressed { try blockAutomaticLegacyImport() }
+            return !previouslySuppressed
+        default: throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+    }
+
+    private func blockAutomaticLegacyImport() throws {
+        try Self.exec(db: db, sql: "INSERT OR IGNORE INTO legacy_auto_import_block(id) VALUES (1);")
+    }
+
     public func deleteAllData() throws {
-        // One transaction so history and notification watermark disappear together.
+        // Clear the history and stop automatic re-import in the same transaction.
         try Self.exec(db: db, sql: "BEGIN IMMEDIATE;")
         do {
             try Self.exec(db: db, sql: "DELETE FROM traffic_daily; DELETE FROM event_audit; DELETE FROM quota_notification_watermark;")
+            try blockAutomaticLegacyImport()
             try Self.exec(db: db, sql: "COMMIT;")
         } catch {
             try? Self.exec(db: db, sql: "ROLLBACK;")

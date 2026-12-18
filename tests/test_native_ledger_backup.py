@@ -39,6 +39,33 @@ class NativeLedgerBackupTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
                 self.assertFalse(Path(str(output) + "-wal").exists())
 
+    def test_v4_backup_keeps_automatic_import_block_and_rejects_missing_policy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "v4.sqlite"
+            output = Path(temp) / "saved.sqlite"
+            with closing(sqlite3.connect(source)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL;")
+                writer.execute("PRAGMA wal_autocheckpoint=0;")
+                writer.executescript(LEGACY + """
+                    CREATE TABLE quota_notification_watermark (lane_id TEXT PRIMARY KEY);
+                    PRAGMA user_version = 3;
+                """)
+                self.assertEqual(verify(source), 3)
+                writer.execute("PRAGMA user_version = 4;")
+                with self.assertRaisesRegex(ValueError, "not a recognizable"):
+                    create_snapshot(source, output)
+                self.assertFalse(output.exists())
+
+                writer.executescript("""
+                    CREATE TABLE legacy_auto_import_block (id INTEGER PRIMARY KEY CHECK(id = 1));
+                    INSERT INTO legacy_auto_import_block VALUES (1);
+                """)
+                self.assertGreater(Path(str(source) + "-wal").stat().st_size, 0)
+                self.assertEqual(create_snapshot(source, output), 4)
+                self.assertEqual(verify(output), 4)
+                with closing(sqlite3.connect(output)) as archived:
+                    self.assertEqual(archived.execute("SELECT id FROM legacy_auto_import_block").fetchall(), [(1,)])
+
     def test_refuses_existing_target_and_non_netguard_database(self):
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp) / "fixture.sqlite"
