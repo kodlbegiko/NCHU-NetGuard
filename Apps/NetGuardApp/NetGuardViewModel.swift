@@ -107,7 +107,7 @@ public final class NetGuardViewModel {
     private let recoveryCoordinator: TransactionalRecoveryCoordinator
     @ObservationIgnored private var store: SQLiteTrafficStore?
     @ObservationIgnored nonisolated(unsafe) private var timerTask: Task<Void, Never>?
-    @ObservationIgnored private var throughputHistory: [ThroughputSample] = []
+    @ObservationIgnored private var throughputHistory = MeasuredThroughputHistory()
     @ObservationIgnored private var lastAutoFailoverAttemptAt: Date?
     @ObservationIgnored private var isSystemAsleep: Bool = false
     @ObservationIgnored private var isDisplayAsleep: Bool = false
@@ -186,6 +186,11 @@ public final class NetGuardViewModel {
 
     public func endUISurface() {
         activeVisibleSurfaces = max(0, activeVisibleSurfaces - 1)
+        if activeVisibleSurfaces == 0 {
+            throughputHistory.removeAll()
+            forecast = nil
+            anomaly = nil
+        }
     }
 
     public var language: AppLanguage = AppLanguage(rawValue: UserDefaults.standard.string(forKey: "netguard_language") ?? "") ?? .zhHant {
@@ -648,7 +653,10 @@ public final class NetGuardViewModel {
         let activeCounter = scopeAttribution.observe(
             activeScope, summaries: summaries, sampledInterfaces: stableInterfaces, hasRestoredHistory: hasRestoredHistory
         )
-        let activeScopeRxRate = activeCounter.rxBytesPerSecond
+        let measuredScopeRxRate: Double? = activeVisibleSurfaces > 0 && activeCounter.freshness == .fresh
+            ? scopeAttribution.measuredDownloadRate(for: activeScope, sampledInterfaces: sampledInterfaces,
+                                                    stableInterfaces: stableInterfaces, byInterface: liveRates.byInterface)
+            : nil
         if quotaNoticesEnabled, !isPreparingForTermination {
             // Evaluate both ledgers independently; the dashboard's selection is irrelevant.
             let profiles: [QuotaProfile] = [.nchuDormWiredBaseline, .nchuCampusWifiBaseline]
@@ -666,12 +674,7 @@ public final class NetGuardViewModel {
             eligibleQuotaNotices = []
         }
 
-        if activeCounter.freshness == .fresh {
-            throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: activeScopeRxRate))
-            if throughputHistory.count > 30 { throughputHistory.removeFirst(throughputHistory.count - 30) }
-        } else {
-            throughputHistory.removeAll()
-        }
+        throughputHistory.record(measuredScopeRxRate, at: now)
 
         // Re-evaluate provider observation freshness against TTL + active scope/IP/date (R1 + race guard)
         if let bsIP = blockStatusIP, (bsIP != localIPv4 || blockStatusDateKey != todayKey) {
@@ -802,25 +805,29 @@ public final class NetGuardViewModel {
             reconciledQuota = reconciled
         }
 
-        if let remDl = reconciled.download.conservativeRemainingBytes {
-            let rawForecast = TrafficPredictor.forecastTimeToQuota(remainingBytes: remDl, samples: throughputHistory)
+        if let remDl = reconciled.download.conservativeRemainingBytes,
+           let localHorizon = tracker.secondsUntilLocalDayEnds(after: now) {
+            let rawForecast = TrafficPredictor.forecastTimeToQuota(
+                remainingBytes: remDl, samples: throughputHistory.samples, secondsUntilLocalDayEnds: localHorizon
+            )
             // M2: Downgrade forecast confidence when local counters are stale lower-bound estimates
             if reconciled.download.isLowerBoundEstimate && (rawForecast.confidence == .high || rawForecast.confidence == .medium) {
                 forecast = ForecastResult(
                     estimatedSecondsToQuota: rawForecast.estimatedSecondsToQuota,
                     meanBytesPerSecond: rawForecast.meanBytesPerSecond,
                     confidence: .low,
-                    reason: "\(rawForecast.reason) (lower-bound stale local counter)"
+                    reason: "\(rawForecast.reason) (lower-bound stale local counter)",
+                    limit: rawForecast.limit
                 )
             } else {
                 forecast = rawForecast
             }
         } else {
-            forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "配額未設定或未知")
+            forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "配額或本機帳本時窗未知")
         }
         anomaly = TrafficPredictor.detectSpikeAnomaly(
-            currentBytesPerSecond: activeScopeRxRate,
-            baselineSamples: Array(throughputHistory.dropLast())
+            currentBytesPerSecond: measuredScopeRxRate,
+            baselineSamples: Array(throughputHistory.samples.dropLast())
         )
 
         let hasVPN = summaries.contains(where: { $0.kind == .vpnTunnel && ($0.rxBytes > 0 || $0.txBytes > 0) })

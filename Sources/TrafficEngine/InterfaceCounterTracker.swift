@@ -277,6 +277,13 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
+    /// Uses the exact calendar that owns the ledger dates, including daylight-saving boundaries.
+    public func secondsUntilLocalDayEnds(after date: Date) -> Double? {
+        guard let day = calendar.dateInterval(of: .day, for: date) else { return nil }
+        let remaining = day.end.timeIntervalSince(date)
+        return remaining.isFinite && remaining > 0 ? remaining : nil
+    }
+
     /// Calendar dates in the same local calendar as this ledger, oldest first and including today.
     public func recentDateKeys(endingAt date: Date, limitDays: Int) -> [String] {
         guard limitDays > 0 else { return [] }

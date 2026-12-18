@@ -53,6 +53,24 @@ public struct InterfaceScopeAttribution: Sendable {
         return stable
     }
 
+    /// Requires a measured stable interval on every sampled physical interface assigned to this scope.
+    /// A partial sum would look like low usage and is deliberately unavailable.
+    public func measuredDownloadRate(
+        for scope: QuotaScope,
+        sampledInterfaces: Set<String>,
+        stableInterfaces: Set<String>,
+        byInterface: [String: LiveTransferRate]
+    ) -> Double? {
+        var hasPhysical = false
+        var rate = 0.0
+        for name in sampledInterfaces where self.scope(for: name) == scope && InterfaceClassifier.classify(name).isCountedInPhysicalTotal {
+            guard stableInterfaces.contains(name), let measurement = byInterface[name] else { return nil }
+            rate += measurement.rxBytesPerSecond
+            hasPhysical = true
+        }
+        return hasPhysical && rate.isFinite ? rate : nil
+    }
+
     public func observe(
         _ scope: QuotaScope,
         summaries: [InterfaceDailySummary],

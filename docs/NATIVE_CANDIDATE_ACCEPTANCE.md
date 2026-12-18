@@ -27,7 +27,7 @@ make test
 python3 scripts/check_native_install.py --app build/NCHU-NetGuard.app
 ```
 
-最後一項用暫存資料夾安裝**剛建立的** App，核對執行檔、plist、隨附 CLI，再以該 App 的實際可執行檔跑八個純合成案例。出現 `NETGUARD_PACKAGED_FIXTURES_OK checks=8` 才算通過；這個入口不進入 AppKit、正式偏好、資料庫、網路或通知服務。它也會驗證再次安裝不會覆寫同名 App。**能驗證的是 bundle、入口與合成邏輯，不代表畫面已開過或通知已送達。**
+最後一項用暫存資料夾安裝**剛建立的** App，核對執行檔、plist、隨附 CLI，再以該 App 的實際可執行檔跑九個純合成案例。出現 `NETGUARD_PACKAGED_FIXTURES_OK checks=9` 才算通過；這個入口不進入 AppKit、正式偏好、資料庫、網路或通知服務。它也會驗證再次安裝不會覆寫同名 App。**能驗證的是 bundle、入口與合成邏輯，不代表畫面已開過或通知已送達。**
 
 需要在獨立使用者帳號看實際畫面時，可用 `make install` 全新安裝。已有 App 就停止，不會自動升級或刪除。僅複製到另一個資料夾不等於資料隔離。
 

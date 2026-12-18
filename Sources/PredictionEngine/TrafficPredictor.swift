@@ -18,29 +18,56 @@ public struct ThroughputSample: Codable, Sendable, Equatable {
     }
 }
 
+public enum ForecastLimit: String, Codable, Sendable, Equatable {
+    case localDayEndsFirst
+}
+
 public struct ForecastResult: Codable, Sendable, Equatable {
     public let estimatedSecondsToQuota: Double?
     public let meanBytesPerSecond: Double?
     public let confidence: ForecastConfidence
     public let reason: String
+    public let limit: ForecastLimit?
 
     public init(
         estimatedSecondsToQuota: Double?,
         meanBytesPerSecond: Double?,
         confidence: ForecastConfidence,
-        reason: String
+        reason: String,
+        limit: ForecastLimit? = nil
     ) {
         self.estimatedSecondsToQuota = estimatedSecondsToQuota
         self.meanBytesPerSecond = meanBytesPerSecond
         self.confidence = confidence
         self.reason = reason
+        self.limit = limit
     }
+}
+
+public enum AnomalyAssessment: String, Codable, Sendable, Equatable {
+    case insufficientData
+    case noSpike
+    case spike
 }
 
 public struct AnomalyReport: Codable, Sendable, Equatable {
     public let isAnomaly: Bool
     public let zScore: Double?
     public let reason: String
+    // Missing in older payloads: a false boolean alone did not establish a measured baseline.
+    private let evaluated: Bool?
+
+    public var assessment: AnomalyAssessment {
+        if isAnomaly { return .spike }
+        return evaluated == true ? .noSpike : .insufficientData
+    }
+
+    fileprivate init(assessment: AnomalyAssessment, zScore: Double? = nil, reason: String) {
+        isAnomaly = assessment == .spike
+        evaluated = assessment != .insufficientData
+        self.zScore = zScore
+        self.reason = reason
+    }
 }
 
 /// Pure local statistical traffic forecaster & anomaly detector (no LLM dependency).
@@ -50,7 +77,8 @@ public enum TrafficPredictor {
         remainingBytes: UInt64,
         samples: [ThroughputSample],
         minimumSampleCount: Int = 3,
-        minActiveRateBytesPerSec: Double = 10_240.0
+        minActiveRateBytesPerSec: Double = 10_240.0,
+        secondsUntilLocalDayEnds: Double? = nil
     ) -> ForecastResult {
         if remainingBytes == 0 {
             return ForecastResult(
@@ -105,6 +133,17 @@ public enum TrafficPredictor {
         }
 
         let seconds = Double(remainingBytes) / mean
+        if let horizon = secondsUntilLocalDayEnds {
+            guard horizon.isFinite, horizon > 0 else {
+                return ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: mean,
+                                      confidence: .unknown, reason: "Local ledger day boundary unavailable")
+            }
+            if seconds >= horizon {
+                return ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: mean,
+                                      confidence: confidence, reason: "At this rate, the local ledger day ends first",
+                                      limit: .localDayEndsFirst)
+            }
+        }
         return ForecastResult(
             estimatedSecondsToQuota: seconds,
             meanBytesPerSecond: mean,
@@ -114,15 +153,17 @@ public enum TrafficPredictor {
     }
 
     public static func detectSpikeAnomaly(
-        currentBytesPerSecond: Double,
+        currentBytesPerSecond: Double?,
         baselineSamples: [ThroughputSample],
         zThreshold: Double = 3.0
     ) -> AnomalyReport {
-        guard baselineSamples.count >= 5 else {
-            return AnomalyReport(isAnomaly: false, zScore: nil, reason: "Insufficient baseline samples")
+        guard let currentBytesPerSecond, currentBytesPerSecond.isFinite, currentBytesPerSecond >= 0 else {
+            return AnomalyReport(assessment: .insufficientData, reason: "Current throughput not measured")
         }
-
-        let rates = baselineSamples.map(\.bytesPerSecond)
+        let rates = baselineSamples.map(\.bytesPerSecond).filter(\.isFinite)
+        guard rates.count >= 5 else {
+            return AnomalyReport(assessment: .insufficientData, reason: "Insufficient baseline samples")
+        }
         let mean = rates.reduce(0, +) / Double(rates.count)
         let variance = rates.reduce(0) { $0 + pow($1 - mean, 2) } / Double(rates.count)
         let stdDev = sqrt(variance)
@@ -130,8 +171,7 @@ public enum TrafficPredictor {
         if stdDev < 1.0 {
             let isSpike = currentBytesPerSecond > max(mean * 3.0, 512_000.0)
             return AnomalyReport(
-                isAnomaly: isSpike,
-                zScore: nil,
+                assessment: isSpike ? .spike : .noSpike,
                 reason: isSpike ? "Sudden burst above flat baseline" : "Within flat baseline"
             )
         }
@@ -139,7 +179,7 @@ public enum TrafficPredictor {
         let z = (currentBytesPerSecond - mean) / stdDev
         let isSpike = z >= zThreshold && currentBytesPerSecond >= 256_000.0
         return AnomalyReport(
-            isAnomaly: isSpike,
+            assessment: isSpike ? .spike : .noSpike,
             zScore: z,
             reason: String(format: "z=%.2f (threshold=%.1f)", z, zThreshold)
         )

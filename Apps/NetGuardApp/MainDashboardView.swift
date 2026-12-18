@@ -419,21 +419,11 @@ struct MainDashboardView: View {
                             .font(.subheadline.weight(.semibold))
 
                         if let fc = viewModel.forecast {
-                            metricRow(
-                                label: viewModel.t("耗盡預估", "Estimated Depletion"),
-                                value: fc.estimatedSecondsToQuota.map { NetGuardViewModel.formatDuration($0, language: viewModel.language) } ?? viewModel.t("未知", "Unknown"),
-                                pillText: fc.confidence.rawValue.uppercased(),
-                                pillTint: fc.confidence == .unknown ? warnAmber : downloadBlue
-                            )
+                            forecastMetric(fc)
                         }
 
                         if let an = viewModel.anomaly {
-                            metricRow(
-                                label: viewModel.t("突波異常偵測", "Spike Anomaly"),
-                                value: an.isAnomaly ? viewModel.t("偵測到高耗流突波", "Traffic spike detected") : viewModel.t("正常平穩", "Normal"),
-                                pillText: an.isAnomaly ? "ALERT" : "NORMAL",
-                                pillTint: an.isAnomaly ? dangerRed : safeEmerald
-                            )
+                            anomalyMetric(an)
                         }
 
                         if let quota = viewModel.reconciledQuota {
@@ -566,6 +556,41 @@ struct MainDashboardView: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.white.opacity(colorScheme == .dark ? 0.04 : 0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func forecastMetric(_ forecast: ForecastResult) -> some View {
+        let beyondToday = forecast.limit == .localDayEndsFirst
+        let countdown = forecast.estimatedSecondsToQuota.map { NetGuardViewModel.formatDuration($0, language: viewModel.language) }
+        return metricRow(
+            label: viewModel.t("下載門檻預估", "Download Threshold Estimate"),
+            value: beyondToday
+                ? viewModel.t("按目前速率，達門檻的時間在本地午夜之後", "At this rate, the threshold falls after local midnight")
+                : (countdown ?? viewModel.t("未知", "Unknown")),
+            pillText: beyondToday ? viewModel.t("帳本時窗", "LOCAL DAY") : forecast.confidence.rawValue.uppercased(),
+            pillTint: beyondToday || forecast.confidence == .unknown ? warnAmber : downloadBlue
+        )
+    }
+
+    private func anomalyMetric(_ report: AnomalyReport) -> some View {
+        let value: String
+        let pill: String
+        let tint: Color
+        switch report.assessment {
+        case .insufficientData:
+            value = viewModel.t("目前速率未量測，或基準樣本不足", "Current rate not measured or insufficient baseline")
+            pill = viewModel.t("待觀測", "WAITING")
+            tint = warnAmber
+        case .noSpike:
+            value = viewModel.t("這筆量測未見高流量突波", "No spike in the measured interval")
+            pill = viewModel.t("未見突波", "NO SPIKE")
+            tint = safeEmerald
+        case .spike:
+            value = viewModel.t("偵測到高流量突波", "Traffic spike detected")
+            pill = viewModel.t("突波", "SPIKE")
+            tint = dangerRed
+        }
+        return metricRow(label: viewModel.t("下載突波偵測", "Download Spike Detection"), value: value,
+                         pillText: pill, pillTint: tint)
     }
 
     private func metricRow(label: String, value: String, pillText: String, pillTint: Color) -> some View {

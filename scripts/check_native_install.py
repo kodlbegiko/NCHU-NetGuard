@@ -35,7 +35,7 @@ def main():
             check=True, capture_output=True, text=True, timeout=15,
             env={**os.environ, "HOME": str(home), "CFFIXED_USER_HOME": str(home)},
         )
-        assert fixture.stdout.strip() == "NETGUARD_PACKAGED_FIXTURES_OK checks=8", fixture.stdout
+        assert fixture.stdout.strip() == "NETGUARD_PACKAGED_FIXTURES_OK checks=9", fixture.stdout
         assert not (home / "Library/Application Support/NCHUNetGuard").exists(), "production storage touched"
         print(fixture.stdout.strip())
         prior = install / "previous-bundle.marker"

@@ -1,12 +1,13 @@
 import DataStore
 import Foundation
 import NetGuardCore
+import PredictionEngine
 import TrafficEngine
 
 /// App-binary fixture path. This runs before AppKit, NetGuardViewModel, host probes, UserDefaults,
 /// SQLite or notification services are created. Every input below is synthetic.
 enum NativeFixtureSmoke {
-    static let successLine = "NETGUARD_PACKAGED_FIXTURES_OK checks=8"
+    static let successLine = "NETGUARD_PACKAGED_FIXTURES_OK checks=9"
 
     static func run() -> Bool {
         var scopes = InterfaceScopeAttribution()
@@ -83,6 +84,20 @@ enum NativeFixtureSmoke {
               trend.recordedPoints.map(\.rate) == [idle, idle],
               trend.recordedPoints.first?.segment != trend.recordedPoints.last?.segment,
               trend.recentRates(limit: 3) == [idle, nil, idle] else { return false }
+        let beforeMidnight = date.addingTimeInterval(-60)
+        let countdownCalendar = InterfaceCounterTracker(calendar: calendar)
+        guard let horizon = countdownCalendar.secondsUntilLocalDayEnds(after: beforeMidnight) else { return false }
+        var measuredHistory = MeasuredThroughputHistory()
+        for offset in -11...0 {
+            measuredHistory.record(1_000_000, at: beforeMidnight.addingTimeInterval(Double(offset)))
+        }
+        let estimated = TrafficPredictor.forecastTimeToQuota(
+            remainingBytes: 600_000_000, samples: measuredHistory.samples, secondsUntilLocalDayEnds: horizon
+        )
+        let waiting = TrafficPredictor.detectSpikeAnomaly(currentBytesPerSecond: nil, baselineSamples: measuredHistory.samples)
+        let measured = TrafficPredictor.detectSpikeAnomaly(currentBytesPerSecond: 1_000_000, baselineSamples: measuredHistory.samples)
+        guard estimated.limit == .localDayEndsFirst, estimated.estimatedSecondsToQuota == nil,
+              waiting.assessment == .insufficientData, measured.assessment == .noSpike else { return false }
         return true
     }
 }
