@@ -792,6 +792,7 @@ struct MainDashboardView: View {
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(viewModel.isLocalHistoryMaintenanceBusy)
                         Spacer()
                     }
 
@@ -803,6 +804,7 @@ struct MainDashboardView: View {
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(viewModel.isLocalHistoryMaintenanceBusy)
 
                         if let status = viewModel.legacyMigrationStatus {
                             Text(status)
@@ -819,6 +821,7 @@ struct MainDashboardView: View {
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(viewModel.isLocalHistoryMaintenanceBusy)
                         .tint(dangerRed)
                         .confirmationDialog(
                             viewModel.t("確定要刪除所有本機流量與稽核紀錄嗎？", "Delete all local traffic history and audit logs?"),
@@ -832,6 +835,11 @@ struct MainDashboardView: View {
                         } message: {
                             Text(viewModel.t("此操作會清空 SQLite 內的歷史流量與稽核事件，且無法復原。", "This permanently clears local SQLite traffic rows and audit events."))
                         }
+                    }
+
+                    if viewModel.isLocalHistoryMaintenanceBusy {
+                        ProgressView(viewModel.t("正在處理本機紀錄…", "Working on local history…"))
+                            .controlSize(.small)
                     }
                 }
             }

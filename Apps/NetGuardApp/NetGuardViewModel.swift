@@ -226,7 +226,9 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var canRestoreLedger: Bool = false
     @ObservationIgnored private var isPreparingHistory: Bool = false
     @ObservationIgnored private var isSamplingInFlight: Bool = false
-    @ObservationIgnored private var isDeletingAllData: Bool = false
+    @ObservationIgnored private let historyMaintenance = LocalHistoryMaintenance()
+    private var isDeletingAllData: Bool { historyMaintenance.activeOperation == .eraseHistory }
+    public var isLocalHistoryMaintenanceBusy: Bool { historyMaintenance.activeOperation != nil }
     @ObservationIgnored private var storageGeneration: UInt64 = 0
     @ObservationIgnored private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
     @ObservationIgnored private var scopedLedger = ScopedDailyLedger()
@@ -871,6 +873,13 @@ public final class NetGuardViewModel {
 
     /// Migrates legacy `~/.nchu_traffic_state.json` into SQLite monotonically via `LegacyTrafficState` (R4.1).
     public func migrateLegacyStateIfPresent(force: Bool = false) async {
+        guard !isPreparingForTermination else { return }
+        try? await historyMaintenance.perform(.importLegacy, work: {
+            await performLegacyMigration(force: force)
+        })
+    }
+
+    private func performLegacyMigration(force: Bool) async {
         guard let store else {
             if force {
                 statusBannerIsError = true
@@ -909,17 +918,12 @@ public final class NetGuardViewModel {
                 (QuotaScope.externalUnmetered.rawValue, snapshots[2])
             ]
 
-            var importedScopes = 0
-            for item in scopeMapping where (item.snap.rxBytes > 0 || item.snap.txBytes > 0) {
-                let row = DailyTrafficRow(
-                    dateKey: legacy.date,
-                    scope: item.scope,
-                    rxBytes: item.snap.rxBytes,
-                    txBytes: item.snap.txBytes
-                )
-                try await store.upsertDailyMonotonic(row)
-                importedScopes += 1
+            let rows = scopeMapping.filter { $0.snap.rxBytes > 0 || $0.snap.txBytes > 0 }.map { item in
+                DailyTrafficRow(dateKey: legacy.date, scope: item.scope,
+                                rxBytes: item.snap.rxBytes, txBytes: item.snap.txBytes)
             }
+            try await store.upsertDailyMonotonicBatch(rows)
+            let importedScopes = rows.count
 
             UserDefaults.standard.set(false, forKey: "netguard_legacy_migration_suppressed")
             UserDefaults.standard.set(legacy.date, forKey: "netguard_legacy_migrated_date")
@@ -955,6 +959,13 @@ public final class NetGuardViewModel {
 
     /// Prunes SQLite rows older than `retentionDays` and trims audit log to bounded retention (R4.5).
     public func applyRetentionPolicyNow() async {
+        guard !isPreparingForTermination else { return }
+        try? await historyMaintenance.perform(.pruneHistory, work: {
+            await performRetentionCleanup()
+        })
+    }
+
+    private func performRetentionCleanup() async {
         guard let store else {
             statusBannerIsError = true
             statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
@@ -990,43 +1001,23 @@ public final class NetGuardViewModel {
         }
     }
 
-    /// Deletes all local traffic history and audit logs from SQLite and resets in-memory ledgers (R4.5).
+    /// Clears the SQLite ledger first. No live or unsaved state is reset if that transaction fails.
     public func deleteAllLocalDataNow() async {
-        guard let store, !isDeletingAllData else {
-            if store == nil {
-                statusBannerIsError = true
-                statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
-            }
+        guard !isPreparingForTermination else { return }
+        guard let store else {
+            statusBannerIsError = true
+            statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
             return
         }
-        isDeletingAllData = true
-        storageGeneration &+= 1
-        defer { isDeletingAllData = false }
         do {
-            // Reset in-memory tracker & ledgers BEFORE deleting SQLite so any interleaved persist sees generation bump & empty state
-            tracker.resetAll()
-            resetLiveTrafficTrend()
-            counterDayBoundary.reset()
-            eligibleQuotaNotices.removeAll()
-            acceptedQuotaTiersThisSession.removeAll()
-            crossDayUnassignedBytes = 0
-            eventLog.removeAll()
-            scopedLedger = ScopedDailyLedger()
-            lastObservedTrackerTotals.removeAll()
-            activeScopeRxBytes = 0
-            activeScopeTxBytes = 0
-            physicalRxBytes = 0
-            physicalTxBytes = 0
-            unclassifiedTotalBytes = 0
-            try await store.deleteAllData()
-            trafficHistory = .loaded(DailyTrafficHistory(
-                dateKeys: tracker.recentDateKeys(endingAt: Date(), limitDays: 14), rows: []
-            ))
-            // Suppress automatic legacy re-import on subsequent restarts (manual import still works)
-            UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
-            legacyMigrationStatus = nil
-            statusBannerIsError = false
-            statusBannerMessage = t("已清除所有本機 SQLite 流量與稽核紀錄。", "Deleted all local SQLite traffic history and audit logs.")
+            try await historyMaintenance.perform(.eraseHistory, work: {
+                try await store.deleteAllData()
+            }, committed: {
+                finishLocalHistoryErase()
+            })
+        } catch LocalHistoryMaintenanceError.pendingWrites {
+            statusBannerIsError = true
+            statusBannerMessage = t("仍有本機資料正在儲存，未執行清除。請稍後重試。", "Local writes are still in progress. Nothing was erased; try again shortly.")
         } catch {
             statusBannerIsError = true
             statusBannerMessage = t(
@@ -1034,6 +1025,38 @@ public final class NetGuardViewModel {
                 "Failed to delete local data: \(error.localizedDescription)"
             )
         }
+    }
+
+    private func finishLocalHistoryErase() {
+        storageGeneration &+= 1
+        tracker.resetAll()
+        counterDayBoundary.reset()
+        eligibleQuotaNotices.removeAll()
+        acceptedQuotaTiersThisSession.removeAll()
+        crossDayUnassignedBytes = 0
+        eventLog.removeAll()
+        scopedLedger = ScopedDailyLedger()
+        lastObservedTrackerTotals.removeAll()
+        activeScopeRxBytes = 0
+        activeScopeTxBytes = 0
+        physicalRxBytes = 0
+        physicalTxBytes = 0
+        unclassifiedTotalBytes = 0
+        interfaceSummaries = []
+        throughputHistory.removeAll()
+        reconciledQuota = nil
+        forecast = nil
+        anomaly = nil
+        menuBarTitle = "—"
+        resetLiveTrafficTrend()
+        trafficHistory = .loaded(DailyTrafficHistory(
+            dateKeys: tracker.recentDateKeys(endingAt: Date(), limitDays: 14), rows: []
+        ))
+        // Suppress automatic legacy re-import on the next launch; explicit imports remain available.
+        UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
+        legacyMigrationStatus = nil
+        statusBannerIsError = false
+        statusBannerMessage = t("已清除所有本機 SQLite 流量與稽核紀錄。", "Deleted all local SQLite traffic history and audit logs.")
     }
 
     /// Queries NCHU Top 1000 & IP Blocklist when on campus IP (140.120.*) or explicitly requested (saves idle TLS overhead off-campus).
@@ -1201,25 +1224,24 @@ public final class NetGuardViewModel {
     }
 
     private func appendEvent(_ event: EventRecord) {
+        guard !isDeletingAllData else { return }
         eventLog.insert(event, at: 0)
         if eventLog.count > maxEventLogSize {
             eventLog.removeLast(eventLog.count - maxEventLogSize)
         }
-        if let store {
-            let gen = storageGeneration
+        if let store, historyMaintenance.beginWrite() {
+            let generation = storageGeneration
             Task {
-                guard await MainActor.run(body: { !self.isDeletingAllData && self.storageGeneration == gen }) else { return }
+                defer { historyMaintenance.endWrite() }
                 do {
                     try await store.appendAuditEvent(event)
                 } catch {
-                    await MainActor.run {
-                        guard self.storageGeneration == gen else { return }
-                        self.statusBannerIsError = true
-                        self.statusBannerMessage = self.t(
-                            "寫入稽核事件失敗：\(error.localizedDescription)",
-                            "Failed to persist audit event: \(error.localizedDescription)"
-                        )
-                    }
+                    guard storageGeneration == generation, !isDeletingAllData else { return }
+                    statusBannerIsError = true
+                    statusBannerMessage = t(
+                        "寫入稽核事件失敗：\(error.localizedDescription)",
+                        "Failed to persist audit event: \(error.localizedDescription)"
+                    )
                 }
             }
         }
@@ -2088,7 +2110,7 @@ public final class NetGuardViewModel {
     }
 
     private func deliverQuotaNotices() async {
-        guard !deliveringQuotaNotices, quotaNoticesEnabled, !isPreparingForTermination, let store else { return }
+        guard !deliveringQuotaNotices, quotaNoticesEnabled, !isPreparingForTermination, !isDeletingAllData, let store else { return }
         let candidates = eligibleQuotaNotices.filter { $0.isNew(after: acceptedQuotaTiersThisSession[$0.laneID] ?? 0) }
         guard !candidates.isEmpty else { return }
         deliveringQuotaNotices = true
@@ -2109,7 +2131,7 @@ public final class NetGuardViewModel {
                 let accepted = max(persisted, recovered)
                 if accepted > 0 { acceptedQuotaTiersThisSession[candidate.laneID] = accepted }
                 if recovered > persisted {
-                    try await store.recordQuotaNotificationAccepted(candidate, level: recovered)
+                    try await saveQuotaNotice(store, candidate: candidate, level: recovered)
                 }
                 guard candidate.isNew(after: accepted), quotaCandidateStillApplies(candidate, generation: generation) else { continue }
                 let scope = candidate.scope == .dormWired ? t("有線宿網", "Wired dorm") : t("校園 Wi-Fi", "Campus Wi-Fi")
@@ -2125,12 +2147,20 @@ public final class NetGuardViewModel {
                 guard storageGeneration == generation, !isDeletingAllData else { continue }
                 acceptedQuotaTiersThisSession[candidate.laneID] = candidate.percent
                 // Record OS acceptance, not a banner/display claim.
-                try await store.recordQuotaNotificationAccepted(candidate)
-                quotaNoticeStatus = nil
+                try await saveQuotaNotice(store, candidate: candidate)
+                if generation == storageGeneration, !isDeletingAllData { quotaNoticeStatus = nil }
             } catch {
-                quotaNoticeStatus = t("無法確認提醒或保存提醒紀錄。", "Could not confirm the alert or save its history.")
+                if generation == storageGeneration, !isDeletingAllData {
+                    quotaNoticeStatus = t("無法確認提醒或保存提醒紀錄。", "Could not confirm the alert or save its history.")
+                }
             }
         }
+    }
+
+    private func saveQuotaNotice(_ store: SQLiteTrafficStore, candidate: QuotaNotificationCandidate, level: Int? = nil) async throws {
+        guard historyMaintenance.beginWrite() else { return }
+        defer { historyMaintenance.endWrite() }
+        try await store.recordQuotaNotificationAccepted(candidate, level: level)
     }
 
     /// Quiesce sampling, drain an in-flight writer, and checkpoint one final sample.
@@ -2138,7 +2168,7 @@ public final class NetGuardViewModel {
     public func finishLedgerBeforeTermination() async -> Bool {
         isPreparingForTermination = true
         timerTask?.cancel()
-        while isSamplingInFlight || isPersistingInFlight || isPreparingHistory || isDeletingAllData {
+        while isSamplingInFlight || isPersistingInFlight || isPreparingHistory || isLocalHistoryMaintenanceBusy {
             do { try await Task.sleep(for: .milliseconds(30)) } catch { return false }
         }
         guard !Task.isCancelled else { return false }
@@ -2149,9 +2179,12 @@ public final class NetGuardViewModel {
 
     @discardableResult
     private func persistLedgersToSQLite() async -> Bool {
-        guard canRestoreLedger, !isPersistingInFlight, !isDeletingAllData, let store else { return false }
+        guard canRestoreLedger, !isPersistingInFlight, let store, historyMaintenance.beginWrite() else { return false }
         isPersistingInFlight = true
-        defer { isPersistingInFlight = false }
+        defer {
+            isPersistingInFlight = false
+            historyMaintenance.endWrite()
+        }
         let generation = storageGeneration
         var hadError = false
 
