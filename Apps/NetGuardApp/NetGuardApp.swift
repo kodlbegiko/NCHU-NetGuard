@@ -1,4 +1,5 @@
 import AppKit
+import DataStore
 import Darwin
 import SwiftUI
 import TrafficEngine
@@ -19,13 +20,52 @@ enum NetGuardAppMain {
             print(NativeFixtureSmoke.successLine)
             return
         }
+        if CommandLine.arguments.dropFirst().contains("--fixture-instance-lease") {
+            guard CommandLine.arguments.count == 2 else { exit(EXIT_FAILURE) }
+            exit(NativeInstanceFixture.run())
+        }
+
+        let lease: LocalInstanceLease
+        do {
+            let path = LocalInstanceLease.fileURL(in: FileManager.default.homeDirectoryForCurrentUser)
+            lease = try LocalInstanceLease(fileURL: path)
+        } catch LocalInstanceLeaseError.alreadyRunning {
+            reportLaunchProblem(alreadyRunning: true)
+            return
+        } catch {
+            reportLaunchProblem(alreadyRunning: false)
+            return
+        }
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = NetGuardAppDelegate()
         app.delegate = delegate
-        withExtendedLifetime(delegate) {
+        withExtendedLifetime((delegate, lease)) {
             app.run()
         }
+    }
+
+    private static func reportLaunchProblem(alreadyRunning: Bool) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.activate()
+        let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if alreadyRunning {
+            alert.messageText = chinese ? "NetGuard 已在執行" : "NetGuard is already running"
+            alert.informativeText = chinese
+                ? "請使用現有的選單列圖示，或正常退出原本版本，再開啟這一份。"
+                : "Use the existing menu bar item, or quit that copy before opening this one."
+        } else {
+            alert.messageText = chinese ? "NetGuard 無法開始記錄" : "NetGuard could not start recording"
+            alert.informativeText = chinese
+                ? "無法取得本機帳本的使用權。帳本沒有被更動。"
+                : "Could not get exclusive access to local history. The ledger was not changed."
+        }
+        alert.addButton(withTitle: chinese ? "好" : "OK")
+        alert.runModal()
     }
 }
 

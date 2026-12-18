@@ -85,7 +85,7 @@ make build-legacy # 編譯已棄用的舊版單檔 App -> build/NCHUTraffic.app�
 
 ---
 
-已有舊版時，`make install` 會保留它並停止。可用 `make INSTALL_DIR="$HOME/Applications/NetGuard-Review" install` 留存候選。兩份 App 仍共用同一使用者的帳本與設定，不能把不同資料夾當成隔離，也不要同時執行。這不是自動升級或簽署。CI 只在暫存目錄測試。
+已有舊版時，`make install` 會保留它並停止。可用 `make INSTALL_DIR="$HOME/Applications/NetGuard-Review" install` 留存候選。兩份 App 仍共用同一使用者的帳本與設定，不能把不同資料夾當成隔離。含單一執行檢查的原生版本會阻止同帳號第二份 App 開始記錄，但較舊版本不會遵守檢查；換版本前請正常退出原本 App。這不是自動升級或簽署。CI 只在暫存目錄測試。
 
 ## ✅ 試用前準備
 

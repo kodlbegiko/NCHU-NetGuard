@@ -16,6 +16,15 @@ class NativeAcceptanceContractTests(unittest.TestCase):
         self.assertIn("--fixture-smoke", installer)
         self.assertIn("CFFIXED_USER_HOME", installer)
 
+    def test_instance_lease_is_acquired_before_starting_the_app_delegate(self):
+        entry = (APP / "NetGuardApp.swift").read_text()
+        installer = (ROOT / "scripts/check_native_install.py").read_text()
+        self.assertLess(entry.index('contains("--fixture-instance-lease")'), entry.index("NSApplication.shared"))
+        self.assertLess(entry.index("try LocalInstanceLease(fileURL: path)"), entry.index("NetGuardAppDelegate()"))
+        self.assertIn("withExtendedLifetime((delegate, lease))", entry)
+        self.assertIn("NETGUARD_INSTANCE_FIXTURE_BUSY", installer)
+        self.assertIn("NETGUARD_INSTANCE_LEASE_OK", installer)
+
     def test_forecast_explanations_are_not_forced_to_one_line(self):
         dashboard = (APP / "MainDashboardView.swift").read_text()
         forecast = dashboard.split("private func forecastMetric", 1)[1].split("private func anomalyMetric", 1)[0]

@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import select
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,46 @@ from install_native_app import APP_NAME, EXECUTABLE
 def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def check_instance_lease(executable, home):
+    command = [str(executable), "--fixture-instance-lease"]
+
+    def environment(profile):
+        return {**os.environ, "HOME": str(profile), "CFFIXED_USER_HOME": str(profile),
+                "NETGUARD_INSTANCE_FIXTURE_HOME": str(profile)}
+
+    def probe(profile):
+        return subprocess.run(command, env=environment(profile), input=b"", capture_output=True, timeout=8)
+
+    owner = subprocess.Popen(command, env=environment(home), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        ready, _, _ = select.select([owner.stdout], [], [], 8)
+        assert ready, "first instance did not acquire its lease"
+        assert owner.stdout.readline().strip() == b"NETGUARD_INSTANCE_FIXTURE_HELD"
+        competing = probe(home)
+        assert competing.returncode != 0 and competing.stdout.strip() == b"NETGUARD_INSTANCE_FIXTURE_BUSY"
+
+        other_home = home.parent / "other-fixture-home"
+        other_home.mkdir(mode=0o700)
+        unrelated = probe(other_home)
+        assert unrelated.returncode == 0 and unrelated.stdout.strip() == b"NETGUARD_INSTANCE_FIXTURE_HELD"
+        assert owner.poll() is None, "an unrelated profile changed the original owner"
+    finally:
+        # Only this synthetic child is terminated, to simulate an abrupt process exit.
+        if owner.poll() is None:
+            owner.terminate()
+        owner.communicate(timeout=8)
+
+    lock_file = home / ".nchu_netguard_instance.lock"
+    assert lock_file.stat().st_size == 0, "lease should contain no user data"
+    assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
+    reopened = probe(home)
+    assert reopened.returncode == 0 and reopened.stdout.strip() == b"NETGUARD_INSTANCE_FIXTURE_HELD"
+    for profile in (home, other_home):
+        assert not (profile / "Library/Application Support/NCHUNetGuard").exists(), "production storage touched"
+    print("NETGUARD_INSTANCE_LEASE_OK shared-home blocked, different home isolated, abrupt-exit lease released")
 
 
 def main():
@@ -30,14 +72,16 @@ def main():
             assert digest(app / path) == digest(install / path), f"installed bundle mismatch: {path}"
         home = Path(temp) / "fixture-home"
         home.mkdir(mode=0o700)
+        installed_executable = install / "Contents" / "MacOS" / EXECUTABLE
         fixture = subprocess.run(
-            [str(install / "Contents" / "MacOS" / EXECUTABLE), "--fixture-smoke"],
+            [str(installed_executable), "--fixture-smoke"],
             check=True, capture_output=True, text=True, timeout=15,
             env={**os.environ, "HOME": str(home), "CFFIXED_USER_HOME": str(home)},
         )
         assert fixture.stdout.strip() == "NETGUARD_PACKAGED_FIXTURES_OK checks=10", fixture.stdout
         assert not (home / "Library/Application Support/NCHUNetGuard").exists(), "production storage touched"
         print(fixture.stdout.strip())
+        check_instance_lease(installed_executable, home)
         prior = install / "previous-bundle.marker"
         prior.write_bytes(b"do not replace")
         denied = subprocess.run(command, capture_output=True, text=True, timeout=20)
