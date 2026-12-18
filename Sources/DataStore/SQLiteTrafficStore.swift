@@ -323,6 +323,31 @@ public actor SQLiteTrafficStore {
     }
 
     public func pruneOlderThan(cutoffDateKey: String) throws {
+        try withRetentionTransaction {
+            try pruneDatedRows(cutoffDateKey: cutoffDateKey)
+        }
+    }
+
+    /// A user-triggered cleanup succeeds only if traffic, notification history and audit retention all succeed.
+    public func applyRetentionPolicy(cutoffDateKey: String, keepLatestAuditEvents: Int = defaultMaxAuditEvents) throws {
+        try withRetentionTransaction {
+            try pruneDatedRows(cutoffDateKey: cutoffDateKey)
+            try pruneAuditEvents(keepLatest: keepLatestAuditEvents)
+        }
+    }
+
+    private func withRetentionTransaction(_ prune: () throws -> Void) throws {
+        try Self.exec(db: db, sql: "BEGIN IMMEDIATE;")
+        do {
+            try prune()
+            try Self.exec(db: db, sql: "COMMIT;")
+        } catch {
+            try? Self.exec(db: db, sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func pruneDatedRows(cutoffDateKey: String) throws {
         for sql in ["DELETE FROM traffic_daily WHERE date_key < ?1;",
                     "DELETE FROM quota_notification_watermark WHERE date_key < ?1;"] {
             var stmt: OpaquePointer?

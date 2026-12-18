@@ -965,8 +965,7 @@ public final class NetGuardViewModel {
         formatter.dateFormat = "yyyy-MM-dd"
         let cutoffKey = formatter.string(from: cutoffDate)
         do {
-            try await store.pruneOlderThan(cutoffDateKey: cutoffKey)
-            try await store.pruneAuditEvents(keepLatest: SQLiteTrafficStore.defaultMaxAuditEvents)
+            try await store.applyRetentionPolicy(cutoffDateKey: cutoffKey)
             appendEvent(
                 EventRecord(
                     id: UUID().uuidString,
