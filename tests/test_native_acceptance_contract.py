@@ -16,6 +16,14 @@ class NativeAcceptanceContractTests(unittest.TestCase):
         self.assertIn("--fixture-smoke", installer)
         self.assertIn("CFFIXED_USER_HOME", installer)
 
+    def test_build_info_is_available_without_launching_monitoring(self):
+        entry = (APP / "NetGuardApp.swift").read_text()
+        installer = (ROOT / "scripts/check_native_install.py").read_text()
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertLess(entry.index('contains("--build-info")'), entry.index("try LocalInstanceLease"))
+        self.assertIn("check_build_identity(install, home, args.expected_commit)", installer)
+        self.assertIn('--expected-commit "$GITHUB_SHA"', workflow)
+
     def test_instance_lease_is_acquired_before_starting_the_app_delegate(self):
         entry = (APP / "NetGuardApp.swift").read_text()
         installer = (ROOT / "scripts/check_native_install.py").read_text()

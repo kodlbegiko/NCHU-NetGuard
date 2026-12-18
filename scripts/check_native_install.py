@@ -2,8 +2,10 @@
 """Check the installed bundle and run only its synthetic entry point in a private directory."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
+import plistlib
 import select
 import stat
 import subprocess
@@ -11,11 +13,41 @@ import sys
 import tempfile
 
 from install_native_app import APP_NAME, EXECUTABLE
+from stamp_native_build import REVISION_KEY, SHA, STATE_KEY
 
 
 def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def check_build_identity(install, home, expected_commit):
+    with (install / "Contents" / "Info.plist").open("rb") as file:
+        info = plistlib.load(file)
+    state = info.get(STATE_KEY)
+    commit = info.get(REVISION_KEY)
+    assert state in {"clean", "modified", "unknown"}, "bundle has no build identity; rebuild before checking"
+    if state == "unknown":
+        assert commit is None, "unknown source cannot claim a revision"
+    else:
+        assert isinstance(commit, str) and SHA.fullmatch(commit), "invalid stamped revision"
+    if expected_commit is not None:
+        assert state == "clean" and commit == expected_commit, "installed bundle is not the expected clean revision"
+
+    found = subprocess.run(
+        [str(install / "Contents" / "MacOS" / EXECUTABLE), "--build-info"],
+        env={**os.environ, "HOME": str(home), "CFFIXED_USER_HOME": str(home)},
+        check=True, capture_output=True, text=True, timeout=8,
+    )
+    expected = {"sourceState": state}
+    for key, field in [("CFBundleShortVersionString", "version"), ("CFBundleVersion", "bundleBuild"),
+                       (REVISION_KEY, "gitCommit")]:
+        if info.get(key) is not None:
+            expected[field] = info[key]
+    assert json.loads(found.stdout) == expected, "running binary disagrees with its installed build identity"
+    assert not (home / ".nchu_netguard_instance.lock").exists(), "build-info took the production lease"
+    assert not (home / "Library/Application Support/NCHUNetGuard").exists(), "build-info touched production storage"
+    print(f"NETGUARD_BUILD_INFO_OK commit={commit or 'unknown'} source={state}")
 
 
 def check_instance_lease(executable, home):
@@ -61,7 +93,9 @@ def check_instance_lease(executable, home):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", required=True, type=Path)
-    app = parser.parse_args().app.resolve(strict=True)
+    parser.add_argument("--expected-commit", help="require this exact clean Git revision")
+    args = parser.parse_args()
+    app = args.app.resolve(strict=True)
     installer = Path(__file__).with_name("install_native_app.py")
     with tempfile.TemporaryDirectory(prefix="netguard-ci-install-") as temp:
         target = Path(temp) / "Applications"
@@ -73,6 +107,7 @@ def main():
         home = Path(temp) / "fixture-home"
         home.mkdir(mode=0o700)
         installed_executable = install / "Contents" / "MacOS" / EXECUTABLE
+        check_build_identity(install, home, args.expected_commit)
         fixture = subprocess.run(
             [str(installed_executable), "--fixture-smoke"],
             check=True, capture_output=True, text=True, timeout=15,

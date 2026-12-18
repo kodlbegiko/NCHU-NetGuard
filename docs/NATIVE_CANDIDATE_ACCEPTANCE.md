@@ -24,10 +24,10 @@ python3 scripts/backup_native_ledger.py verify --file "$backup"
 ```sh
 make build
 make test
-python3 scripts/check_native_install.py --app build/NCHU-NetGuard.app
+python3 scripts/check_native_install.py --app build/NCHU-NetGuard.app --expected-commit "$(git rev-parse HEAD)"
 ```
 
-最後一項用暫存資料夾安裝**剛建立的** App，核對執行檔、plist、隨附 CLI，再以該 App 的實際可執行檔跑十個純合成案例。出現 `NETGUARD_PACKAGED_FIXTURES_OK checks=10` 才算通過；這個入口不進入 AppKit、正式偏好、資料庫、網路或通知服務。另一個隔離測試會讓已安裝的執行檔分別啟動測試程序：同一暫存家目錄拒絕雙開、不同暫存家目錄各自獨立、持有執行權的測試程序結束後可重新開啟，應顯示 `NETGUARD_INSTANCE_LEASE_OK`。它也會驗證再次安裝不會覆寫同名 App。**能驗證的是 bundle、入口與合成邏輯，不代表畫面已開過或通知已送達。**
+最後一項用暫存資料夾安裝**剛建立的** App，核對執行檔、plist、隨附 CLI，並執行已安裝的 App 查詢來源提交。乾淨 checkout 才會通過 `--expected-commit` 的比對。拿來比對畫面的 SHA 可以在「診斷與復原 → 目前執行的版本」找到。若要離線查已建置的 App，可執行 `build/NCHU-NetGuard.app/Contents/MacOS/NetGuardApp --build-info`，不會啟動監測或讀日帳。接著，檢查腳本以該 App 的實際可執行檔跑十個純合成案例。出現 `NETGUARD_PACKAGED_FIXTURES_OK checks=10` 才算通過；這個入口不進入 AppKit、正式偏好、資料庫、網路或通知服務。另一個隔離測試會讓已安裝的執行檔分別啟動測試程序：同一暫存家目錄拒絕雙開、不同暫存家目錄各自獨立、持有執行權的測試程序結束後可重新開啟，應顯示 `NETGUARD_INSTANCE_LEASE_OK`。它也會驗證再次安裝不會覆寫同名 App。**能驗證的是 bundle、入口與合成邏輯，不代表畫面已開過或通知已送達。**
 
 需要在獨立使用者帳號看實際畫面時，可用 `make install` 全新安裝。已有 App 就停止，不會自動升級或刪除。僅複製到另一個資料夾不等於資料隔離。
 
@@ -61,4 +61,4 @@ Wi-Fi 切換（通過／失敗／未驗）：
 備註：觀測到的缺口、是否用獨立 macOS 使用者：
 ```
 
-獨立計量精度、簽署／公證、公開發版和真正升級流程是其他驗收項目，不由本清單或 CI 自動授權。
+來源標記不是數位簽章。App 版本號相同不代表來源相同；封存原始碼或未提交變更也不會假裝是乾淨的提交。獨立計量精度、簽署／公證、公開發版和真正升級流程是其他驗收項目，不由本清單或 CI 自動授權。

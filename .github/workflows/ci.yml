@@ -24,8 +24,8 @@ jobs:
       - name: Build native SwiftUI macOS app bundle
         run: make build
 
-      - name: Check isolated bundle install, production binary fixtures and no-overwrite behavior
-        run: python3 scripts/check_native_install.py --app build/NCHU-NetGuard.app
+      - name: Check isolated bundle install, exact build identity, and off-line native fixtures
+        run: python3 scripts/check_native_install.py --app build/NCHU-NetGuard.app --expected-commit "$GITHUB_SHA"
 
       - name: Run R4.0 static safety, CLI contract, and SwiftPM tests
         run: make test

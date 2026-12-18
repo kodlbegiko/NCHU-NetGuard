@@ -1192,8 +1192,39 @@ struct MainDashboardView: View {
     }
 
     // MARK: - 6. 診斷與復原 (Diagnostics)
+    private var runningBuildCard: some View {
+        let build = NativeBuildIdentity.current
+        let version = build.version ?? viewModel.t("未標示", "Unmarked")
+        let buildNumber = build.bundleBuild ?? "—"
+        let source: String
+        switch build.sourceState {
+        case .clean:
+            source = viewModel.t("建置時沒有未提交的變更。", "No uncommitted changes were detected at build time.")
+        case .modified:
+            source = viewModel.t("建置含未提交變更，下方提交僅是基準。", "This build contains local changes; the commit below is only its base.")
+        case .unknown:
+            source = viewModel.t("無法確認來源提交。", "Source revision could not be verified.")
+        }
+        return GlassCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(viewModel.t("目前執行的版本", "Running App Build"))
+                    .font(.subheadline.weight(.semibold))
+                Text(viewModel.t("版本 \(version)（組建 \(buildNumber)）", "Version \(version) (build \(buildNumber))"))
+                    .font(.caption)
+                Text(build.gitCommit ?? viewModel.t("Git 提交未標示", "Git commit not recorded"))
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Text(source)
+                    .font(.caption2)
+                    .foregroundStyle(build.sourceState == .clean ? Color.secondary : warnAmber)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private var diagnosticsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
+            runningBuildCard
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {

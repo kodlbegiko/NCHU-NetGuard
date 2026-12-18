@@ -1,6 +1,7 @@
 import AppKit
 import DataStore
 import Darwin
+import NetGuardCore
 import SwiftUI
 import TrafficEngine
 @preconcurrency import UserNotifications
@@ -12,6 +13,18 @@ import TrafficEngine
 @MainActor
 enum NetGuardAppMain {
     static func main() {
+        if CommandLine.arguments.dropFirst().contains("--build-info") {
+            guard CommandLine.arguments.count == 2 else { exit(EXIT_FAILURE) }
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(NativeBuildIdentity.current)
+                print(String(decoding: data, as: UTF8.self))
+                return
+            } catch {
+                exit(EXIT_FAILURE)
+            }
+        }
         if CommandLine.arguments.dropFirst().contains("--fixture-smoke") {
             guard CommandLine.arguments.count == 2, NativeFixtureSmoke.run() else {
                 print("NETGUARD_PACKAGED_FIXTURES_FAILED")
