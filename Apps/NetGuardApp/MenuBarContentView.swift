@@ -255,7 +255,7 @@ struct MenuBarContentView: View {
                     Label(viewModel.t("下載", "Download"), systemImage: "arrow.down")
                         .font(.caption)
                         .foregroundStyle(downloadBlue)
-                    Text(viewModel.isLiveRateUnavailable ? viewModel.t("暫無資料", "N/A") : NetGuardViewModel.formatBitsPerSec(viewModel.physicalRxRate))
+                    Text(viewModel.liveRateText(viewModel.liveRateSnapshot.physical?.rxBytesPerSecond))
                         .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -264,63 +264,27 @@ struct MenuBarContentView: View {
                     Label(viewModel.t("上傳", "Upload"), systemImage: "arrow.up")
                         .font(.caption)
                         .foregroundStyle(uploadMagenta)
-                    Text(viewModel.isLiveRateUnavailable ? viewModel.t("暫無資料", "N/A") : NetGuardViewModel.formatBitsPerSec(viewModel.physicalTxRate))
+                    Text(viewModel.liveRateText(viewModel.liveRateSnapshot.physical?.txBytesPerSecond))
                         .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             HStack {
-                Text(viewModel.t("目前網卡・即時趨勢", "Active NIC • Live Trend"))
+                Text(viewModel.t("實體網卡・即時趨勢", "Physical Interfaces • Live Trend"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(viewModel.t("峰值", "Peak")) \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
+                Text("\(viewModel.t("峰值", "Peak")) \(viewModel.liveRateText(viewModel.peakRateBytesPerSec))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
 
-            Chart {
-                ForEach(viewModel.liveTrendPoints) { pt in
-                    AreaMark(
-                        x: .value("T", pt.id),
-                        y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0)
-                    )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [downloadBlue.opacity(0.28), downloadBlue.opacity(0.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .interpolationMethod(.catmullRom)
-
-                    LineMark(
-                        x: .value("T", pt.id),
-                        y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0),
-                        series: .value("Series", "Download")
-                    )
-                    .foregroundStyle(downloadBlue)
-                    .lineStyle(StrokeStyle(lineWidth: 2.0))
-                    .interpolationMethod(.catmullRom)
-
-                    LineMark(
-                        x: .value("T", pt.id),
-                        y: .value("UL", pt.txBytesPerSec * 8.0 / 1000.0),
-                        series: .value("Series", "Upload")
-                    )
-                    .foregroundStyle(uploadMagenta)
-                    .lineStyle(StrokeStyle(lineWidth: 2.0, dash: [4, 3]))
-                    .interpolationMethod(.catmullRom)
-                }
-            }
-            .chartXAxis(.hidden)
-            .chartYAxis(.hidden)
-            .chartLegend(.hidden)
+            LiveTrafficTrendChart(points: viewModel.liveTrendPoints, download: downloadBlue, upload: uploadMagenta)
             .frame(height: 82)
             .padding(.vertical, 4)
             .background(Color.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .accessibilityLabel("近 60 秒即時下載與上傳趨勢圖")
+            .accessibilityLabel(viewModel.t("近 60 秒即時下載與上傳趨勢圖", "Download and upload in the last 60 seconds"))
 
             HStack(spacing: 12) {
                 HStack(spacing: 4) {

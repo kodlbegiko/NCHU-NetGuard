@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import Foundation
+import TrafficEngine
 
 public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
     case sparklineSpeed = "sparkline_speed"
@@ -123,32 +124,35 @@ public enum MenuBarSparklineRenderer {
     /// Computes a quantized visual signature and returns a pre-rasterized `NSImage` ONLY if it differs
     /// from `previousSignature` (returning `nil` on identical frames avoids SwiftUI & WindowServer repaints).
     public static func renderIfChanged(
-        points: [LiveTrendPoint],
-        txBytesPerSec: Double,
-        rxBytesPerSec: Double,
+        trend: LiveRateTrend,
         quotaLabel: String?,
         previousSignature: RenderSignature?
     ) -> (image: NSImage, signature: RenderSignature)? {
-        let recent = points.suffix(barCount)
-        let upText = "↑ \(formatCompactBitsPerSec(txBytesPerSec))"
-        let dnText = "↓ \(formatCompactBitsPerSec(rxBytesPerSec))"
+        let recent = trend.recentRates(limit: barCount)
+        let upText = "↑ \(trend.latestRate.map { formatCompactBitsPerSec($0.txBytesPerSecond) } ?? "—")"
+        let dnText = "↓ \(trend.latestRate.map { formatCompactBitsPerSec($0.rxBytesPerSecond) } ?? "—")"
         let effectiveApp = appearanceProvider?() ?? NSApp?.effectiveAppearance
         let isDark = (effectiveApp?.bestMatch(from: [.darkAqua, .aqua]) ?? .darkAqua) == .darkAqua
 
         let maxRate = max(
             8_000.0,
-            recent.reduce(0.0) { max($0, max($1.rxBytesPerSec, $1.txBytesPerSec)) }
+            recent.reduce(0.0) { peak, rate in
+                guard let rate else { return peak }
+                return max(peak, rate.rxBytesPerSecond, rate.txBytesPerSecond)
+            }
         )
 
+        // A stored bin of 0 is missing; measured 0 uses bin 1 and keeps a baseline mark.
         var upQuant = [UInt8](repeating: 0, count: barCount)
         var dnQuant = [UInt8](repeating: 0, count: barCount)
         let startIdx = max(0, barCount - recent.count)
-        for (i, pt) in recent.enumerated() {
+        for (i, rate) in recent.enumerated() {
+            guard let rate else { continue }
             let slot = startIdx + i
-            let txNorm = pt.txBytesPerSec > 0 ? min(1.0, sqrt(pt.txBytesPerSec / maxRate)) : 0.0
-            let rxNorm = pt.rxBytesPerSec > 0 ? min(1.0, sqrt(pt.rxBytesPerSec / maxRate)) : 0.0
-            upQuant[slot] = UInt8((txNorm * 16.0).rounded())
-            dnQuant[slot] = UInt8((rxNorm * 16.0).rounded())
+            let txNorm = sqrt(min(1.0, max(0, rate.txBytesPerSecond) / maxRate))
+            let rxNorm = sqrt(min(1.0, max(0, rate.rxBytesPerSecond) / maxRate))
+            upQuant[slot] = UInt8((txNorm * 16.0).rounded()) + 1
+            dnQuant[slot] = UInt8((rxNorm * 16.0).rounded()) + 1
         }
 
         let hasQuota = (quotaLabel?.isEmpty == false)
@@ -175,16 +179,16 @@ public enum MenuBarSparklineRenderer {
 
         // 1. Direct CGContext bar fills (zero NSBezierPath allocations)
         ctx.setFillColor(uploadMagentaCG)
-        for slot in 0..<barCount {
+        for slot in 0..<barCount where upQuant[slot] > 0 {
             let x = CGFloat(slot) * (barWidth + barGap)
-            let upH = max(1.2, (CGFloat(upQuant[slot]) / 16.0) * maxHalfHeight)
+            let upH = max(1.2, (CGFloat(upQuant[slot] - 1) / 16.0) * maxHalfHeight)
             ctx.fill(CGRect(x: x, y: midY + 0.5, width: barWidth, height: upH))
         }
 
         ctx.setFillColor(downloadBlueCG)
-        for slot in 0..<barCount {
+        for slot in 0..<barCount where dnQuant[slot] > 0 {
             let x = CGFloat(slot) * (barWidth + barGap)
-            let dnH = max(1.2, (CGFloat(dnQuant[slot]) / 16.0) * maxHalfHeight)
+            let dnH = max(1.2, (CGFloat(dnQuant[slot] - 1) / 16.0) * maxHalfHeight)
             ctx.fill(CGRect(x: x, y: midY - 0.5 - dnH, width: barWidth, height: dnH))
         }
 

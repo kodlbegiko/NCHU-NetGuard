@@ -66,6 +66,8 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         var dailyTx: UInt64 = 0
         var rxRate: Double = 0
         var txRate: Double = 0
+        var presentInLatestBatch = true
+        var hasLiveRate = false
         var freshness: DataFreshness = .fresh
         var gapCount: Int = 0
         var resetCount: Int = 0
@@ -126,6 +128,8 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
                 states[name]?.rxRate = 0
                 states[name]?.txRate = 0
                 states[name]?.freshness = .stale
+                states[name]?.presentInLatestBatch = false
+                states[name]?.hasLiveRate = false
             }
             return archive
         }
@@ -142,8 +146,49 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         for name in states.keys where !seenNames.contains(name) {
             states[name]?.rxRate = 0
             states[name]?.txRate = 0
+            states[name]?.presentInLatestBatch = false
+            states[name]?.hasLiveRate = false
         }
         return archive
+    }
+
+    /// Live interval evidence is independent of the daily ledger's freshness.
+    /// An empty/incomplete physical measurement is nil; a measured idle interval is 0/0.
+    public func liveRates(includeInterfaces: Bool = true) -> LiveRateSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        var rates: [String: LiveTransferRate] = [:]
+        var rx = 0.0
+        var tx = 0.0
+        var hasPhysical = false
+        var complete = true
+        for (name, state) in states where state.presentInLatestBatch {
+            let physical = InterfaceClassifier.classify(name).isCountedInPhysicalTotal
+            hasPhysical = hasPhysical || physical
+            guard state.hasLiveRate else {
+                if physical { complete = false }
+                continue
+            }
+            if includeInterfaces {
+                rates[name] = LiveTransferRate(rxBytesPerSecond: state.rxRate, txBytesPerSecond: state.txRate)
+            }
+            if physical {
+                rx += state.rxRate
+                tx += state.txRate
+            }
+        }
+        let combined = hasPhysical && complete ? LiveTransferRate(rxBytesPerSecond: rx, txBytesPerSecond: tx) : nil
+        return LiveRateSnapshot(physical: combined, byInterface: rates)
+    }
+
+    /// Resume requires two observed counters for a current rate, but keeps daily byte accounting intact.
+    public func invalidateLiveRateContinuity() {
+        lock.lock()
+        defer { lock.unlock() }
+        for name in states.keys {
+            states[name]?.presentInLatestBatch = false
+            states[name]?.hasLiveRate = false
+        }
     }
 
     /// Clears all in-memory interface baselines, daily counters, and archived days so
@@ -287,8 +332,11 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
             return
         }
 
+        let hadPreviousSample = prev.presentInLatestBatch
+        prev.presentInLatestBatch = true
+        prev.hasLiveRate = false
         let elapsed = sample.monotonicSeconds - prev.lastMonotonic
-        guard elapsed > 0 else {
+        guard elapsed.isFinite, elapsed > 0 else {
             // Non-monotonic or duplicate timestamp: update baseline conservatively without spike.
             prev.lastRawRx = sample.rawRxBytes
             prev.lastRawTx = sample.rawTxBytes
@@ -323,6 +371,8 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         prev.dailyTx &+= txOutcome.delta
         prev.rxRate = Double(rxOutcome.delta) / elapsed
         prev.txRate = Double(txOutcome.delta) / elapsed
+        prev.hasLiveRate = hadPreviousSample && !hasGap && !rxOutcome.wasReset && !txOutcome.wasReset
+            && prev.rxRate.isFinite && prev.txRate.isFinite
 
         if rxOutcome.wasReset || txOutcome.wasReset {
             prev.resetCount += 1

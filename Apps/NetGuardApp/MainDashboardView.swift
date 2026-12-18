@@ -393,52 +393,23 @@ struct MainDashboardView: View {
                             Text(viewModel.t("即時流量趨勢（近 60 秒）", "Live Traffic Trend (Last 60s)"))
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Text("\(viewModel.t("峰值", "Peak")) \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
+                            Text("\(viewModel.t("峰值", "Peak")) \(viewModel.liveRateText(viewModel.peakRateBytesPerSec))")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
 
                         HStack(spacing: 20) {
-                            Label(NetGuardViewModel.formatBitsPerSec(viewModel.physicalRxRate), systemImage: "arrow.down")
+                            Label(viewModel.liveRateText(viewModel.liveRateSnapshot.physical?.rxBytesPerSecond), systemImage: "arrow.down")
                                 .font(.headline.monospacedDigit())
                                 .foregroundStyle(downloadBlue)
-                            Label(NetGuardViewModel.formatBitsPerSec(viewModel.physicalTxRate), systemImage: "arrow.up")
+                            Label(viewModel.liveRateText(viewModel.liveRateSnapshot.physical?.txBytesPerSecond), systemImage: "arrow.up")
                                 .font(.headline.monospacedDigit())
                                 .foregroundStyle(uploadMagenta)
                         }
 
-                        Chart {
-                            ForEach(viewModel.liveTrendPoints) { pt in
-                                AreaMark(
-                                    x: .value("T", pt.id),
-                                    y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0)
-                                )
-                                .foregroundStyle(LinearGradient(colors: [downloadBlue.opacity(0.28), .clear], startPoint: .top, endPoint: .bottom))
-                                .interpolationMethod(.catmullRom)
-
-                                LineMark(
-                                    x: .value("T", pt.id),
-                                    y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0),
-                                    series: .value("S", "DL")
-                                )
-                                .foregroundStyle(downloadBlue)
-                                .lineStyle(StrokeStyle(lineWidth: 2))
-                                .interpolationMethod(.catmullRom)
-
-                                LineMark(
-                                    x: .value("T", pt.id),
-                                    y: .value("UL", pt.txBytesPerSec * 8.0 / 1000.0),
-                                    series: .value("S", "UL")
-                                )
-                                .foregroundStyle(uploadMagenta)
-                                .lineStyle(StrokeStyle(lineWidth: 2, dash: [4, 3]))
-                                .interpolationMethod(.catmullRom)
-                            }
-                        }
-                        .chartXAxis(.hidden)
-                        .chartYAxis(.hidden)
-                        .chartLegend(.hidden)
-                        .frame(height: 110)
+                        LiveTrafficTrendChart(points: viewModel.liveTrendPoints, download: downloadBlue, upload: uploadMagenta)
+                            .accessibilityLabel(viewModel.t("近 60 秒即時下載與上傳趨勢圖", "Download and upload in the last 60 seconds"))
+                            .frame(height: 110)
                     }
                 }
 
@@ -897,7 +868,7 @@ struct MainDashboardView: View {
                         VStack(alignment: .trailing, spacing: 2) {
                             Text("↓ \(NetGuardViewModel.formatBytes(item.rxBytes))   ↑ \(NetGuardViewModel.formatBytes(item.txBytes))")
                                 .font(.caption.monospacedDigit().weight(.medium))
-                            Text("\(NetGuardViewModel.formatBitsPerSec(item.rxBytesPerSec)) / \(NetGuardViewModel.formatBitsPerSec(item.txBytesPerSec))")
+                            Text(viewModel.interfaceRateText(item.interfaceName))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }

@@ -32,12 +32,6 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct LiveTrendPoint: Identifiable, Sendable {
-    public let id: Int
-    public let rxBytesPerSec: Double
-    public let txBytesPerSec: Double
-}
-
 public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
     case unclassified = "網路歸屬未確認"
     case nchuDormWired = "興大有線宿網 (11 GB)"
@@ -131,7 +125,7 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var isPowerEvalInFlight: Bool = false
     @ObservationIgnored private var isProbeInFlight: Bool = false
     @ObservationIgnored nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var sparklineBuffer: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
+    @ObservationIgnored private var liveTrend = LiveRateTrend()
     @ObservationIgnored private var lastSparklineSignature: MenuBarSparklineRenderer.RenderSignature?
     @ObservationIgnored private let samplerQueue = DispatchQueue(label: "tw.edu.nchu.netguard.sampler", qos: .utility)
     @ObservationIgnored private let snapshotFilePath: String = FileManager.default.homeDirectoryForCurrentUser
@@ -152,13 +146,15 @@ public final class NetGuardViewModel {
     @ObservationIgnored public var onMenuBarVisualUpdate: ((MenuBarDisplayStyle, String, NSImage?) -> Void)?
 
     public func emitCurrentMenuBarVisual() {
-        let latest = sparklineBuffer.last
-        updateMenuBarImage(
-            rxRate: latest?.rxBytesPerSec ?? physicalRxRate,
-            txRate: latest?.txBytesPerSec ?? physicalTxRate,
-            quotaTitle: menuBarTitle,
-            forceNotify: true
-        )
+        updateMenuBarImage(quotaTitle: menuBarTitle, forceNotify: true)
+    }
+
+    private func resetLiveTrafficTrend() {
+        tracker.invalidateLiveRateContinuity()
+        liveTrend = LiveRateTrend()
+        liveRateSnapshot = LiveRateSnapshot()
+        liveTrendPoints = []
+        emitCurrentMenuBarVisual()
     }
 
     public var menuBarStyle: MenuBarDisplayStyle = MenuBarDisplayStyle(
@@ -290,14 +286,13 @@ public final class NetGuardViewModel {
     /// Unclassified traffic bucket exposed transparently to UI (N5).
     public var unclassifiedTotalBytes: UInt64 = 0
     public var crossDayUnassignedBytes: UInt64 = 0
-    public var physicalRxRate: Double = 0
-    public var physicalTxRate: Double = 0
-    /// True when the latest `sysctl` counter sample returned empty (live throughput unavailable, distinct from 0 bps).
-    public var isLiveRateUnavailable: Bool = false
-
-    // 60-second rolling dual-line chart buffer (30 points @ 2s interval)
-    public var liveTrendPoints: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
-    public var peakRateBytesPerSec: Double = 0
+    public private(set) var liveRateSnapshot = LiveRateSnapshot()
+    public private(set) var liveTrendPoints: [LiveRateTrend.Point] = []
+    public var peakRateBytesPerSec: Double? {
+        liveTrendPoints.reduce(nil as Double?) { peak, point in
+            max(peak ?? 0, point.rate.rxBytesPerSecond, point.rate.txBytesPerSecond)
+        }
+    }
 
     public var reconciledQuota: ReconciledQuotaStatus?
     public var forecast: ForecastResult?
@@ -390,6 +385,7 @@ public final class NetGuardViewModel {
                     guard let self else { return }
                     self.isSystemAsleep = false
                     self.isDisplayAsleep = false
+                    self.resetLiveTrafficTrend()
                     self.invalidateDetectedScopes()
                     await self.probeNetworkQualityAndIdentity(includePing: false)
                 }
@@ -645,8 +641,7 @@ public final class NetGuardViewModel {
         let crossDay = scopeLedgers[CounterDayBoundary.unassignedScope] ?? ScopedTrafficBytes()
         let combinedAllScopes = scopeLedgers.filter { $0.key != CounterDayBoundary.unassignedScope }.values
             .reduce(into: ScopedTrafficBytes()) { totals, bytes in totals = totals.adding(bytes) }
-        let newRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
-        let newTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
+        let liveRates = tracker.liveRates(includeInterfaces: activeVisibleSurfaces > 0)
         let hasRestoredHistory = store != nil && !scopedLedger.needsRestore
         let activeCounter = scopeAttribution.observe(
             activeScope, summaries: summaries, sampledInterfaces: stableInterfaces, hasRestoredHistory: hasRestoredHistory
@@ -675,9 +670,6 @@ public final class NetGuardViewModel {
         } else {
             throughputHistory.removeAll()
         }
-
-        let sampleFailed = !samples.contains { InterfaceClassifier.classify($0.interfaceName).isCountedInPhysicalTotal }
-        if isLiveRateUnavailable != sampleFailed { isLiveRateUnavailable = sampleFailed }
 
         // Re-evaluate provider observation freshness against TTL + active scope/IP/date (R1 + race guard)
         if let bsIP = blockStatusIP, (bsIP != localIPv4 || blockStatusDateKey != todayKey) {
@@ -725,11 +717,8 @@ public final class NetGuardViewModel {
             providerComparisonVerified: false
         )
 
-        // Keep lightweight background ring buffer updated for the Menu Bar sparkline without triggering UI chart churn
-        if sparklineBuffer.count >= 30 {
-            sparklineBuffer.removeFirst()
-        }
-        sparklineBuffer.append(LiveTrendPoint(id: 0, rxBytesPerSec: newRxRate, txBytesPerSec: newTxRate))
+        // A missing sample still advances the chart clock without becoming 0 bps.
+        liveTrend.record(liveRates.physical, uptime: samples.first?.monotonicSeconds ?? ProcessInfo.processInfo.systemUptime)
 
         // Compute compact menu bar title and only notify SwiftUI when the string actually changes
         let nextMenuBarTitle: String = {
@@ -749,7 +738,7 @@ public final class NetGuardViewModel {
                 onMenuBarVisualUpdate?(.compactQuota, nextMenuBarTitle, nil)
             }
         } else {
-            updateMenuBarImage(rxRate: newRxRate, txRate: newTxRate, quotaTitle: nextMenuBarTitle)
+            updateMenuBarImage(quotaTitle: nextMenuBarTitle)
         }
 
         // Always keep PolicyEvaluator & SafeMode snapshot flag fresh even while UI is hidden
@@ -801,14 +790,11 @@ public final class NetGuardViewModel {
         if crossDayUnassignedBytes != crossDayTotal { crossDayUnassignedBytes = crossDayTotal }
         if physicalRxBytes != combinedAllScopes.rx { physicalRxBytes = combinedAllScopes.rx }
         if physicalTxBytes != combinedAllScopes.tx { physicalTxBytes = combinedAllScopes.tx }
-        physicalRxRate = newRxRate
-        physicalTxRate = newTxRate
+        if liveRateSnapshot != liveRates { liveRateSnapshot = liveRates }
 
-        // Sync 60s dual-line trend buffer to Observable UI only when UI is open
-        liveTrendPoints = sparklineBuffer.enumerated().map { idx, pt in
-            LiveTrendPoint(id: idx, rxBytesPerSec: pt.rxBytesPerSec, txBytesPerSec: pt.txBytesPerSec)
-        }
-        peakRateBytesPerSec = liveTrendPoints.reduce(0.0) { max($0, max($1.rxBytesPerSec, $1.txBytesPerSec)) }
+        // Publish timestamped points only while a native surface is visible.
+        let points = liveTrend.recordedPoints
+        if liveTrendPoints != points { liveTrendPoints = points }
 
         if reconciledQuota != reconciled {
             reconciledQuota = reconciled
@@ -1020,6 +1006,7 @@ public final class NetGuardViewModel {
         do {
             // Reset in-memory tracker & ledgers BEFORE deleting SQLite so any interleaved persist sees generation bump & empty state
             tracker.resetAll()
+            resetLiveTrafficTrend()
             counterDayBoundary.reset()
             eligibleQuotaNotices.removeAll()
             acceptedQuotaTiersThisSession.removeAll()
@@ -2233,7 +2220,7 @@ public final class NetGuardViewModel {
         }
     }
 
-    private func updateMenuBarImage(rxRate: Double, txRate: Double, quotaTitle: String, forceNotify: Bool = false) {
+    private func updateMenuBarImage(quotaTitle: String, forceNotify: Bool = false) {
         switch menuBarStyle {
         case .compactQuota:
             if menuBarImage != nil { menuBarImage = nil }
@@ -2241,9 +2228,7 @@ public final class NetGuardViewModel {
             onMenuBarVisualUpdate?(.compactQuota, quotaTitle, nil)
         case .sparklineSpeed:
             if let rendered = MenuBarSparklineRenderer.renderIfChanged(
-                points: sparklineBuffer,
-                txBytesPerSec: txRate,
-                rxBytesPerSec: rxRate,
+                trend: liveTrend,
                 quotaLabel: nil,
                 previousSignature: forceNotify ? nil : lastSparklineSignature
             ) {
@@ -2253,9 +2238,7 @@ public final class NetGuardViewModel {
             }
         case .sparklineSpeedAndQuota:
             if let rendered = MenuBarSparklineRenderer.renderIfChanged(
-                points: sparklineBuffer,
-                txBytesPerSec: txRate,
-                rxBytesPerSec: rxRate,
+                trend: liveTrend,
                 quotaLabel: quotaTitle,
                 previousSignature: forceNotify ? nil : lastSparklineSignature
             ) {
@@ -2277,6 +2260,15 @@ public final class NetGuardViewModel {
         } else {
             return "\(bytes) B"
         }
+    }
+
+    func liveRateText(_ bytesPerSecond: Double?) -> String {
+        bytesPerSecond.map { Self.formatBitsPerSec($0) } ?? t("未量測", "Not measured")
+    }
+
+    func interfaceRateText(_ name: String) -> String {
+        guard let rate = liveRateSnapshot.byInterface[name] else { return liveRateText(nil) }
+        return "\(liveRateText(rate.rxBytesPerSecond)) / \(liveRateText(rate.txBytesPerSecond))"
     }
 
     /// Formats throughput in kbps / Mbps matching the reference design.

@@ -6,7 +6,7 @@ import TrafficEngine
 /// App-binary fixture path. This runs before AppKit, NetGuardViewModel, host probes, UserDefaults,
 /// SQLite or notification services are created. Every input below is synthetic.
 enum NativeFixtureSmoke {
-    static let successLine = "NETGUARD_PACKAGED_FIXTURES_OK checks=7"
+    static let successLine = "NETGUARD_PACKAGED_FIXTURES_OK checks=8"
 
     static func run() -> Bool {
         var scopes = InterfaceScopeAttribution()
@@ -60,6 +60,29 @@ enum NativeFixtureSmoke {
               history.missingDayCount == 1,
               history.recordedDays.map(\.dateKey) == ["2026-12-30", "2027-01-01"],
               history.recordedDays.map(\.totalBytes) == [47, 0] else { return false }
+        let liveTracker = InterfaceCounterTracker(calendar: calendar)
+        func sample(_ uptime: Double) -> RawInterfaceSample {
+            .init(interfaceName: "en0", rawRxBytes: 100, rawTxBytes: 100,
+                  capturedAt: date.addingTimeInterval(uptime), monotonicSeconds: uptime)
+        }
+        var trend = LiveRateTrend()
+        liveTracker.ingest([sample(1)])
+        guard liveTracker.liveRates().physical == nil else { return false }
+        liveTracker.ingest([sample(2)])
+        let idle = LiveTransferRate(rxBytesPerSecond: 0, txBytesPerSecond: 0)
+        guard liveTracker.liveRates().physical == idle else { return false }
+        trend.record(liveTracker.liveRates().physical, uptime: 2)
+        liveTracker.ingest([], at: date.addingTimeInterval(4))
+        guard liveTracker.liveRates().physical == nil else { return false }
+        trend.record(liveTracker.liveRates().physical, uptime: 4)
+        liveTracker.ingest([sample(6)])
+        guard liveTracker.liveRates().physical == nil else { return false }
+        liveTracker.ingest([sample(8)])
+        trend.record(liveTracker.liveRates().physical, uptime: 8)
+        guard trend.recordedPoints.map(\.secondsFromLatest) == [-6, 0],
+              trend.recordedPoints.map(\.rate) == [idle, idle],
+              trend.recordedPoints.first?.segment != trend.recordedPoints.last?.segment,
+              trend.recentRates(limit: 3) == [idle, nil, idle] else { return false }
         return true
     }
 }
