@@ -7,7 +7,7 @@ import TrafficEngine
 /// App-binary fixture path. This runs before AppKit, NetGuardViewModel, host probes, UserDefaults,
 /// SQLite or notification services are created. Every input below is synthetic.
 enum NativeFixtureSmoke {
-    static let successLine = "NETGUARD_PACKAGED_FIXTURES_OK checks=9"
+    static let successLine = "NETGUARD_PACKAGED_FIXTURES_OK checks=10"
 
     static func run() -> Bool {
         var scopes = InterfaceScopeAttribution()
@@ -98,6 +98,12 @@ enum NativeFixtureSmoke {
         let measured = TrafficPredictor.detectSpikeAnomaly(currentBytesPerSecond: 1_000_000, baselineSamples: measuredHistory.samples)
         guard estimated.limit == .localDayEndsFirst, estimated.estimatedSecondsToQuota == nil,
               waiting.assessment == .insufficientData, measured.assessment == .noSpike else { return false }
+        var saveSchedule = LedgerCheckpointSchedule()
+        guard saveSchedule.begin(at: 100), !saveSchedule.begin(at: 100, immediate: true) else { return false }
+        saveSchedule.finish(at: 101, outcome: .failed)
+        guard !saveSchedule.isDue(at: 105), saveSchedule.begin(at: 106) else { return false }
+        saveSchedule.finish(at: 107, outcome: .saved)
+        guard !saveSchedule.isDue(at: 166), saveSchedule.isDue(at: 167) else { return false }
         return true
     }
 }

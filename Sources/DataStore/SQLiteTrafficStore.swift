@@ -52,6 +52,13 @@ public actor SQLiteTrafficStore {
         try Self.migrate(db: opened)
     }
 
+    /// Open or migrate local history away from the main actor, including during a retry.
+    public static func openForCheckpoint(path: String) async throws -> SQLiteTrafficStore {
+        try await Task.detached(priority: .utility) {
+            try SQLiteTrafficStore(path: path)
+        }.value
+    }
+
     private static func migrate(db: OpaquePointer) throws {
         try exec(db: db, sql: "PRAGMA journal_mode=WAL; PRAGMA cache_size=-1024;")
         let version = try queryUserVersion(db: db)

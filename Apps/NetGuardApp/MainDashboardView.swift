@@ -765,6 +765,21 @@ struct MainDashboardView: View {
                     .font(.caption)
                     .foregroundStyle(warnAmber)
             }
+            if let issue = viewModel.ledgerPersistenceIssue {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(viewModel.t("本機存檔暫停，會自動重試", "Local saving paused; will retry"),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(warnAmber)
+                        Text(viewModel.t("尚未入庫的流量暫留在這次執行中。", "Traffic not yet written is kept for this run."))
+                            .font(.caption)
+                        Text(issue)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             Text(viewModel.t("用量僅涵蓋 App 已取樣的區間。App 關閉、讀取失敗或跨午夜時，日帳可能不完整。", "Totals cover sampled intervals only. Quitting, read failures, and midnight boundaries can leave incomplete daily totals."))
                 .font(.caption)
                 .foregroundStyle(.secondary)

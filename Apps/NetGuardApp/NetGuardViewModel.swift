@@ -116,7 +116,8 @@ public final class NetGuardViewModel {
     @ObservationIgnored nonisolated(unsafe) private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String = ""
     @ObservationIgnored private var lastPingAt: Date?
-    @ObservationIgnored private var lastPersistAt: Date = Date()
+    @ObservationIgnored private var checkpointSchedule = LedgerCheckpointSchedule()
+    public private(set) var ledgerPersistenceIssue: String?
     @ObservationIgnored private var lastProviderRefreshAt: Date = Date()
     @ObservationIgnored private var lastProbeAt: Date = Date()
     @ObservationIgnored private var lastPowerCheckAt: Date = Date()
@@ -229,7 +230,6 @@ public final class NetGuardViewModel {
 
     @ObservationIgnored private var hasManualLedgerSelection: Bool = false
     @ObservationIgnored private var canRestoreLedger: Bool = false
-    @ObservationIgnored private var isPreparingHistory: Bool = false
     @ObservationIgnored private var isSamplingInFlight: Bool = false
     @ObservationIgnored private let historyMaintenance = LocalHistoryMaintenance()
     private var isDeletingAllData: Bool { historyMaintenance.activeOperation == .eraseHistory }
@@ -420,18 +420,6 @@ public final class NetGuardViewModel {
             }
         }
 
-        let dbURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/NCHUNetGuard/netguard.sqlite")
-        do {
-            self.store = try SQLiteTrafficStore(path: dbURL.path)
-        } catch {
-            self.store = nil
-            self.statusBannerIsError = true
-            self.statusBannerMessage = t(
-                "無法開啟 SQLite 歷史資料庫：\(error.localizedDescription)",
-                "Failed to open SQLite traffic database: \(error.localizedDescription)"
-            )
-        }
         if UserDefaults.standard.bool(forKey: "netguard_previous_exit_unconfirmed") {
             statusBannerMessage = t("上次退出前最後一次存檔未能確認，日帳可能不完整。", "The final save before the previous quit was not confirmed; recorded totals may be incomplete.")
             statusBannerIsError = true
@@ -507,9 +495,8 @@ public final class NetGuardViewModel {
                         Task { [weak self] in await self?.deliverQuotaNotices() }
                     }
 
-                    if !self.isPersistingInFlight && now.timeIntervalSince(self.lastPersistAt) >= 60.0 {
-                        self.lastPersistAt = now
-                        Task { [weak self] in await self?.persistLedgersToSQLite() }
+                    if self.checkpointSchedule.isDue(at: uptime) {
+                        Task { [weak self] in await self?.checkpointLedger() }
                     }
 
                     let providerInterval: TimeInterval = uiOpen ? 60.0 : 180.0
@@ -599,7 +586,7 @@ public final class NetGuardViewModel {
                 Task { [weak self] in
                     guard let self else { return }
                     if self.activeVisibleSurfaces > 0 { await self.reloadSQLiteHistory() }
-                    await self.persistLedgersToSQLite()
+                    await self.checkpointLedger(immediate: true)
                 }
             }
         }
@@ -861,16 +848,7 @@ public final class NetGuardViewModel {
 
     public func loadHistoryAndRefreshProviders() async {
         guard !isPreparingForTermination else { return }
-        if !canRestoreLedger && !isPreparingHistory {
-            isPreparingHistory = true
-            // Migration may add stored history, so complete it before taking the first base.
-            await migrateLegacyStateIfPresent(force: false)
-            canRestoreLedger = true
-            await refreshAsync()
-            await persistLedgersToSQLite()
-            await loadAuditHistoryFromSQLite()
-            isPreparingHistory = false
-        }
+        await checkpointLedger(immediate: true)
         await checkCrashRecoveryOnStartup()
         await probeNetworkQualityAndIdentity(includePing: activeVisibleSurfaces > 0)
         await reloadSQLiteHistory()
@@ -1073,6 +1051,7 @@ public final class NetGuardViewModel {
         // Keep the preference for older builds; the current SQLite erase already committed its durable marker.
         UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
         legacyMigrationStatus = nil
+        ledgerPersistenceIssue = nil
         statusBannerIsError = false
         statusBannerMessage = t("已清除所有本機 SQLite 流量與稽核紀錄。", "Deleted all local SQLite traffic history and audit logs.")
     }
@@ -2186,18 +2165,56 @@ public final class NetGuardViewModel {
     public func finishLedgerBeforeTermination() async -> Bool {
         isPreparingForTermination = true
         timerTask?.cancel()
-        while isSamplingInFlight || isPersistingInFlight || isPreparingHistory || isLocalHistoryMaintenanceBusy {
+        while isSamplingInFlight || checkpointSchedule.isInFlight || isLocalHistoryMaintenanceBusy {
             do { try await Task.sleep(for: .milliseconds(30)) } catch { return false }
         }
         guard !Task.isCancelled else { return false }
         await refreshAsync()
         guard !Task.isCancelled else { return false }
-        return await persistLedgersToSQLite()
+        return await checkpointLedger(immediate: true, duringTermination: true)
     }
 
     @discardableResult
-    private func persistLedgersToSQLite() async -> Bool {
-        guard canRestoreLedger, !isPersistingInFlight, let store, historyMaintenance.beginWrite() else { return false }
+    private func checkpointLedger(immediate: Bool = false, duringTermination: Bool = false) async -> Bool {
+        guard !isPreparingForTermination || duringTermination else { return false }
+        guard !isDeletingAllData, checkpointSchedule.begin(at: ProcessInfo.processInfo.systemUptime, immediate: immediate) else {
+            return false
+        }
+        var outcome: LedgerCheckpointSchedule.Outcome = .deferred
+        defer { checkpointSchedule.finish(at: ProcessInfo.processInfo.systemUptime, outcome: outcome) }
+
+        if !canRestoreLedger {
+            do {
+                let dbURL = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Application Support/NCHUNetGuard/netguard.sqlite")
+                let opened = try await SQLiteTrafficStore.openForCheckpoint(path: dbURL.path)
+                guard (!isPreparingForTermination || duringTermination), !Task.isCancelled else { return false }
+                store = opened
+                // Migration can add stored history; finish before merging any session deltas.
+                // A final save should not start an unrelated legacy import.
+                if !duringTermination { await migrateLegacyStateIfPresent(force: false) }
+                canRestoreLedger = true
+                if !duringTermination {
+                    await refreshAsync()
+                    await loadAuditHistoryFromSQLite()
+                }
+            } catch {
+                outcome = .failed
+                ledgerPersistenceIssue = t(
+                    "無法開啟 SQLite 歷史資料庫：\(error.localizedDescription)",
+                    "Could not open the SQLite traffic database: \(error.localizedDescription)"
+                )
+                return false
+            }
+        }
+        guard (!isPreparingForTermination || duringTermination), !Task.isCancelled else { return false }
+        outcome = await persistLedgersToSQLite()
+        if outcome == .saved || outcome == .morePending { ledgerPersistenceIssue = nil }
+        return outcome == .saved
+    }
+
+    private func persistLedgersToSQLite() async -> LedgerCheckpointSchedule.Outcome {
+        guard canRestoreLedger, !isPersistingInFlight, let store, historyMaintenance.beginWrite() else { return .deferred }
         isPersistingInFlight = true
         defer {
             isPersistingInFlight = false
@@ -2209,16 +2226,15 @@ public final class NetGuardViewModel {
         for dateKey in scopedLedger.datesToRestore {
             do {
                 let rows = try await store.fetchRowsForDate(dateKey)
-                guard generation == storageGeneration, !isDeletingAllData else { return false }
+                guard generation == storageGeneration, !isDeletingAllData else { return .deferred }
                 let base = Dictionary(uniqueKeysWithValues: rows.map {
                     ($0.scope, ScopedTrafficBytes(rx: $0.rxBytes, tx: $0.txBytes))
                 })
                 scopedLedger.restore(dateKey: dateKey, base: base)
             } catch {
                 hadError = true
-                guard generation == storageGeneration else { return false }
-                statusBannerIsError = true
-                statusBannerMessage = t(
+                guard generation == storageGeneration else { return .deferred }
+                ledgerPersistenceIssue = t(
                     "讀取 SQLite 流量紀錄失敗（\(dateKey)）：\(error.localizedDescription)",
                     "Failed to restore SQLite traffic for \(dateKey): \(error.localizedDescription)"
                 )
@@ -2228,26 +2244,28 @@ public final class NetGuardViewModel {
         var wroteAny = false
         for write in scopedLedger.pendingWrites {
             do {
-                guard generation == storageGeneration, !isDeletingAllData else { return false }
+                guard generation == storageGeneration, !isDeletingAllData else { return .deferred }
                 let rows = write.totals.map { scope, totals in
                     DailyTrafficRow(dateKey: write.dateKey, scope: scope, rxBytes: totals.rx, txBytes: totals.tx)
                 }
                 try await store.upsertDailyMonotonicBatch(rows)
-                guard generation == storageGeneration, !isDeletingAllData else { return false }
+                guard generation == storageGeneration, !isDeletingAllData else { return .deferred }
                 scopedLedger.acknowledge(write)
                 wroteAny = true
             } catch {
                 hadError = true
-                guard generation == storageGeneration else { return false }
-                statusBannerIsError = true
-                statusBannerMessage = t(
+                guard generation == storageGeneration else { return .deferred }
+                ledgerPersistenceIssue = t(
                     "寫入 SQLite 流量失敗（\(write.dateKey)）：\(error.localizedDescription)",
                     "Failed to persist SQLite traffic for \(write.dateKey): \(error.localizedDescription)"
                 )
             }
         }
-        if wroteAny && activeVisibleSurfaces > 0 && !isPreparingForTermination { await reloadSQLiteHistory() }
-        return !hadError && scopedLedger.pendingWrites.isEmpty && scopedLedger.datesToRestore.isEmpty
+        if (wroteAny || ledgerPersistenceIssue != nil) && activeVisibleSurfaces > 0 && !isPreparingForTermination {
+            await reloadSQLiteHistory()
+        }
+        if hadError { return .failed }
+        return scopedLedger.pendingWrites.isEmpty && scopedLedger.datesToRestore.isEmpty ? .saved : .morePending
     }
 
     public func reloadSQLiteHistory() async {
