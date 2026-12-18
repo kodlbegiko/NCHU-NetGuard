@@ -1,10 +1,12 @@
+import DataStore
+import Foundation
 import NetGuardCore
 import TrafficEngine
 
 /// App-binary fixture path. This runs before AppKit, NetGuardViewModel, host probes, UserDefaults,
 /// SQLite or notification services are created. Every input below is synthetic.
 enum NativeFixtureSmoke {
-    static let successLine = "NETGUARD_PACKAGED_FIXTURES_OK checks=6"
+    static let successLine = "NETGUARD_PACKAGED_FIXTURES_OK checks=7"
 
     static func run() -> Bool {
         var scopes = InterfaceScopeAttribution()
@@ -45,6 +47,19 @@ enum NativeFixtureSmoke {
 
         var quit = LedgerTerminationGate()
         guard let ticket = quit.begin(), quit.begin() == nil, quit.finish(ticket), !quit.finish(ticket) else { return false }
+        let date = Date(timeIntervalSince1970: 1_798_761_600) // 2027-01-01 00:00 UTC
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let keys = InterfaceCounterTracker(calendar: calendar).recentDateKeys(endingAt: date, limitDays: 3)
+        let history = DailyTrafficHistory(dateKeys: keys, rows: [
+            .init(dateKey: "2026-12-30", scope: "dormWired", rxBytes: 42, txBytes: 5),
+            .init(dateKey: "2026-12-31", scope: CounterDayBoundary.unassignedScope, rxBytes: 9, txBytes: 0),
+            .init(dateKey: "2027-01-01", scope: "campusWifi", rxBytes: 0, txBytes: 0)
+        ])
+        guard history.dateKeys == ["2026-12-30", "2026-12-31", "2027-01-01"],
+              history.missingDayCount == 1,
+              history.recordedDays.map(\.dateKey) == ["2026-12-30", "2027-01-01"],
+              history.recordedDays.map(\.totalBytes) == [47, 0] else { return false }
         return true
     }
 }

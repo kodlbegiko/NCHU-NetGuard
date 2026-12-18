@@ -167,6 +167,7 @@ struct MainDashboardView: View {
                         overviewSection
                     case .analytics:
                         analyticsSection
+                            .task { await viewModel.reloadSQLiteHistory() }
                     case .connections:
                         connectionsSection
                     case .applications:
@@ -618,6 +619,69 @@ struct MainDashboardView: View {
     }
 
     // MARK: - 2. 歷史統計 (Analytics)
+    private var recordedDaysLabel: String {
+        guard case .loaded(let history) = viewModel.trafficHistory else { return "—" }
+        return "\(history.recordedDays.count) / \(history.dateKeys.count)"
+    }
+
+    @ViewBuilder
+    private var trafficHistoryBody: some View {
+        switch viewModel.trafficHistory {
+        case .loading:
+            ProgressView(viewModel.t("讀取本機流量紀錄…", "Loading local traffic history…"))
+        case .unavailable:
+            Text(viewModel.t("無法讀取本機流量紀錄。", "Local traffic history is unavailable."))
+                .foregroundStyle(warnAmber)
+        case .loaded(let history):
+            if history.recordedDays.isEmpty {
+                Text(viewModel.t("近 14 日沒有可分日的已存流量紀錄。", "No saved, date-attributed traffic in the last 14 days."))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 24)
+            } else {
+                trafficHistoryChart(history)
+                if history.missingDayCount > 0 {
+                    Text(viewModel.t("空白的 \(history.missingDayCount) 天沒有可分日的已存紀錄，不代表用量為 0。",
+                                     "\(history.missingDayCount) blank days have no date-attributed record, not zero usage."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func trafficHistoryChart(_ history: DailyTrafficHistory) -> some View {
+        let dateName = viewModel.t("日期", "Date")
+        let labelDays = history.dateKeys.enumerated().compactMap { index, key in
+            (index == 0 || (history.dateKeys.count - 1 - index).isMultiple(of: 4)) ? key : nil
+        }
+        return Chart(history.recordedDays, id: \.dateKey) { row in
+            if row.totalBytes == 0 {
+                PointMark(x: .value(dateName, row.dateKey), y: .value("MiB", 0.0))
+                    .foregroundStyle(downloadBlue)
+            } else {
+                BarMark(
+                    x: .value(dateName, row.dateKey),
+                    y: .value("MiB", Double(row.totalBytes) / 1_048_576.0)
+                )
+                .foregroundStyle(
+                    LinearGradient(colors: [downloadBlue, totalIndigo], startPoint: .top, endPoint: .bottom)
+                )
+                .cornerRadius(6)
+            }
+        }
+        .chartXScale(domain: history.dateKeys)
+        .chartXAxis {
+            AxisMarks(values: labelDays) { value in
+                AxisTick()
+                if let key = value.as(String.self) {
+                    AxisValueLabel { Text(String(key.suffix(5))) }
+                }
+            }
+        }
+        .frame(height: 220)
+        .accessibilityLabel(viewModel.t("近 14 日實體流量趨勢", "Physical traffic chart for the last 14 days"))
+    }
+
     private var analyticsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
@@ -639,9 +703,8 @@ struct MainDashboardView: View {
                 }
                 GlassCard {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(viewModel.t("已保存天數 (SQLite)", "Days Recorded (SQLite)")).font(.caption).foregroundStyle(.secondary)
-                        let distinctDays = Set(viewModel.dailyHistoryRows.map(\.dateKey)).count
-                        Text("\(distinctDays) \(viewModel.t("天", "days"))")
+                        Text(viewModel.t("近 14 日有紀錄", "Recorded in Last 14 Days")).font(.caption).foregroundStyle(.secondary)
+                        Text(recordedDaysLabel)
                             .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(totalIndigo)
                     }
@@ -706,7 +769,7 @@ struct MainDashboardView: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text(viewModel.t("每日實體流量趨勢（MiB）", "Daily Physical Traffic Trend (MiB)"))
+                        Text(viewModel.t("近 14 日實體流量（MiB）", "Physical Traffic, Last 14 Days (MiB)"))
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Button {
@@ -718,29 +781,7 @@ struct MainDashboardView: View {
                         .buttonStyle(.bordered)
                     }
 
-                    let datedRows = viewModel.dailyHistoryRows.filter { $0.scope != CounterDayBoundary.unassignedScope }
-                    let aggregatedByDay: [(dateKey: String, totalBytes: UInt64)] = Dictionary(grouping: datedRows, by: \.dateKey)
-                        .map { (dateKey: $0.key, totalBytes: $0.value.reduce(UInt64(0)) { $0 &+ $1.totalBytes }) }
-                        .sorted { $0.dateKey < $1.dateKey }
-
-                    if aggregatedByDay.isEmpty {
-                        Text(viewModel.t("目前 SQLite 尚無歷史紀錄，持續運行後將自動累計。", "No SQLite history rows yet."))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 24)
-                    } else {
-                        Chart(aggregatedByDay, id: \.dateKey) { row in
-                            BarMark(
-                                x: .value("日期", String(row.dateKey.suffix(5))),
-                                y: .value("MiB", Double(row.totalBytes) / 1_048_576.0)
-                            )
-                            .foregroundStyle(
-                                LinearGradient(colors: [downloadBlue, totalIndigo], startPoint: .top, endPoint: .bottom)
-                            )
-                            .cornerRadius(6)
-                        }
-                        .frame(height: 220)
-                        .accessibilityLabel("每日流量趨勢柱狀圖")
-                    }
+                    trafficHistoryBody
                 }
             }
 

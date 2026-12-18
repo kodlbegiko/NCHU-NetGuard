@@ -232,6 +232,15 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
+    /// Calendar dates in the same local calendar as this ledger, oldest first and including today.
+    public func recentDateKeys(endingAt date: Date, limitDays: Int) -> [String] {
+        guard limitDays > 0 else { return [] }
+        let end = calendar.startOfDay(for: date)
+        return (0..<limitDays).reversed().compactMap { offset in
+            calendar.date(byAdding: .day, value: -offset, to: end).map { dateKey(for: $0) }
+        }
+    }
+
     private func rolloverIfNeededLocked(at date: Date) -> DailyTrafficArchive? {
         let newKey = dateKey(for: date)
         guard let existingKey = currentDateKey else {

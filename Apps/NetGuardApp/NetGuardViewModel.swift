@@ -96,6 +96,12 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum TrafficHistoryState: Equatable, Sendable {
+    case loading
+    case unavailable
+    case loaded(DailyTrafficHistory)
+}
+
 @Observable
 @MainActor
 public final class NetGuardViewModel {
@@ -273,7 +279,8 @@ public final class NetGuardViewModel {
     public var requestedDashboardTab: String = "Overview"
 
     public var interfaceSummaries: [InterfaceDailySummary] = []
-    public var dailyHistoryRows: [DailyTrafficRow] = []
+    public private(set) var trafficHistory: TrafficHistoryState = .loading
+    @ObservationIgnored private var historyRequest: UInt64 = 0
     /// Deduplicated totals across all physical NICs today (all scopes combined).
     public var physicalRxBytes: UInt64 = 0
     public var physicalTxBytes: UInt64 = 0
@@ -586,7 +593,11 @@ public final class NetGuardViewModel {
             blockStatusIP = nil
             blockStatusDateKey = nil
             if canRestoreLedger && !isPreparingForTermination {
-                Task { [weak self] in await self?.persistLedgersToSQLite() }
+                Task { [weak self] in
+                    guard let self else { return }
+                    if self.activeVisibleSurfaces > 0 { await self.reloadSQLiteHistory() }
+                    await self.persistLedgersToSQLite()
+                }
             }
         }
 
@@ -1013,7 +1024,6 @@ public final class NetGuardViewModel {
             eligibleQuotaNotices.removeAll()
             acceptedQuotaTiersThisSession.removeAll()
             crossDayUnassignedBytes = 0
-            dailyHistoryRows.removeAll()
             eventLog.removeAll()
             scopedLedger = ScopedDailyLedger()
             lastObservedTrackerTotals.removeAll()
@@ -1023,6 +1033,9 @@ public final class NetGuardViewModel {
             physicalTxBytes = 0
             unclassifiedTotalBytes = 0
             try await store.deleteAllData()
+            trafficHistory = .loaded(DailyTrafficHistory(
+                dateKeys: tracker.recentDateKeys(endingAt: Date(), limitDays: 14), rows: []
+            ))
             // Suppress automatic legacy re-import on subsequent restarts (manual import still works)
             UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
             legacyMigrationStatus = nil
@@ -1507,12 +1520,23 @@ public final class NetGuardViewModel {
             statusBannerMessage = t("SQLite 資料庫尚未初始化，無法匯出 CSV。", "SQLite database unavailable; cannot export CSV.")
             return
         }
+        let generation = storageGeneration
+        let keys = tracker.recentDateKeys(endingAt: Date(), limitDays: 365)
+        guard !isDeletingAllData, let start = keys.first, let end = keys.last else { return }
         do {
-            let csv = try await store.exportDailyCSV(limitDays: 365)
+            let csv = try await store.exportDailyCSV(in: start...end)
+            guard generation == storageGeneration, !isDeletingAllData else { return }
+            guard let csv else {
+                statusBannerIsError = false
+                statusBannerMessage = t("近 365 日沒有可匯出的流量紀錄，未更動剪貼簿。", "No traffic rows in the last 365 days. The clipboard was not changed.")
+                return
+            }
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(csv, forType: .string)
-            statusBannerIsError = false
-            statusBannerMessage = t("已複製近 365 日流量 CSV 至剪貼簿。", "Copied 365-day traffic CSV to clipboard.")
+            let copied = NSPasteboard.general.setString(csv, forType: .string)
+            statusBannerIsError = !copied
+            statusBannerMessage = copied
+                ? t("已複製近 365 個日曆日內的流量紀錄。", "Copied saved traffic rows from the last 365 calendar days.")
+                : t("無法將流量 CSV 寫入剪貼簿。", "Could not write the traffic CSV to the clipboard.")
         } catch {
             statusBannerIsError = true
             statusBannerMessage = t(
@@ -2189,17 +2213,23 @@ public final class NetGuardViewModel {
         return !hadError && scopedLedger.pendingWrites.isEmpty && scopedLedger.datesToRestore.isEmpty
     }
 
-    private func reloadSQLiteHistory() async {
-        guard let store else { return }
+    public func reloadSQLiteHistory() async {
+        guard !isDeletingAllData, !isPreparingForTermination else { return }
+        let keys = tracker.recentDateKeys(endingAt: Date(), limitDays: 14)
+        guard let store, let start = keys.first, let end = keys.last else {
+            trafficHistory = .unavailable
+            return
+        }
+        historyRequest &+= 1
+        let request = historyRequest
+        let generation = storageGeneration
         do {
-            let rows = try await store.fetchRecentDays(limitDays: 14)
-            dailyHistoryRows = rows.reversed()
+            let rows = try await store.fetchDailyRows(in: start...end)
+            guard generation == storageGeneration, request == historyRequest, !isDeletingAllData else { return }
+            trafficHistory = .loaded(DailyTrafficHistory(dateKeys: keys, rows: rows))
         } catch {
-            statusBannerIsError = true
-            statusBannerMessage = t(
-                "讀取 SQLite 歷史趨勢失敗：\(error.localizedDescription)",
-                "Failed to load SQLite history: \(error.localizedDescription)"
-            )
+            guard generation == storageGeneration, request == historyRequest, !isDeletingAllData else { return }
+            trafficHistory = .unavailable
         }
     }
 

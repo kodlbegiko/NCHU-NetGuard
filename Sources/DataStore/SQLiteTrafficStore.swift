@@ -270,19 +270,51 @@ public actor SQLiteTrafficStore {
             sqlite3_bind_int(stmt, 1, Int32(max(1, limitDays)))
         }
 
+        return try readDailyRows(stmt)
+    }
+
+    /// Calendar window, rather than the last N stored dates. Empty days do not widen it.
+    public func fetchDailyRows(in dates: ClosedRange<String>) throws -> [DailyTrafficRow] {
+        let sql = """
+            SELECT date_key, scope, rx_bytes, tx_bytes FROM traffic_daily
+            WHERE date_key BETWEEN ?1 AND ?2 ORDER BY date_key DESC, scope ASC;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw NetGuardError.snapshotCorrupted(path: dbPath)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, dates.lowerBound, -1, transient)
+        sqlite3_bind_text(stmt, 2, dates.upperBound, -1, transient)
+        return try readDailyRows(stmt)
+    }
+
+    private func readDailyRows(_ stmt: OpaquePointer?) throws -> [DailyTrafficRow] {
         var rows: [DailyTrafficRow] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let result = sqlite3_step(stmt)
+            if result == SQLITE_DONE { return rows }
+            guard result == SQLITE_ROW else { throw NetGuardError.snapshotCorrupted(path: dbPath) }
             let dateKey = String(cString: sqlite3_column_text(stmt, 0))
             let rowScope = String(cString: sqlite3_column_text(stmt, 1))
             let rx = UInt64(bitPattern: sqlite3_column_int64(stmt, 2))
             let tx = UInt64(bitPattern: sqlite3_column_int64(stmt, 3))
             rows.append(DailyTrafficRow(dateKey: dateKey, scope: rowScope, rxBytes: rx, txBytes: tx))
         }
-        return rows
     }
 
     public func exportDailyCSV(limitDays: Int = 365) throws -> String {
-        let rows = try fetchRecentDays(limitDays: limitDays)
+        Self.renderDailyCSV(try fetchRecentDays(limitDays: limitDays))
+    }
+
+    /// Returns nil for an empty window so the UI need not replace the clipboard with a header.
+    public func exportDailyCSV(in dates: ClosedRange<String>) throws -> String? {
+        let rows = try fetchDailyRows(in: dates)
+        return rows.isEmpty ? nil : Self.renderDailyCSV(rows)
+    }
+
+    private static func renderDailyCSV(_ rows: [DailyTrafficRow]) -> String {
         var lines = ["date,scope,rx_bytes,tx_bytes,total_bytes"]
         for r in rows {
             lines.append("\(r.dateKey),\(r.scope),\(r.rxBytes),\(r.txBytes),\(r.totalBytes)")
