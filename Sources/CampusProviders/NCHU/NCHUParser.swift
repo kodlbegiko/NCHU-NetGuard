@@ -33,7 +33,8 @@ public struct NCHUBlockStatus: Codable, Sendable, Equatable {
 
 /// Pure, deterministic HTML parsers for NCHU campus endpoints (ROADMAP R4.5).
 public enum NCHUHTMLParser {
-    /// Unified SI decimal units (10^9 / 10^6 / 10^3) matching `QuotaProfile.bytesPerDecimalGB` (P0-4)
+    /// Binary 1024-based units (`2^30 / 2^20 / 2^10`) matching `QuotaProfile.bytesPerBinaryGiB`
+    /// and empirically verified live NCHU Top 1000 arithmetic (e.g. `12.01 GB + 826.78 MB = 12.82 GB`, NG-012),
     /// with overflow clamping to prevent `UInt64(Double)` trap crashes (P1-13).
     public static func parseByteUnit(_ raw: String) -> UInt64? {
         let stripped = raw
@@ -43,15 +44,24 @@ public enum NCHUHTMLParser {
 
         let multiplier: Double
         let numberPart: String
-        if stripped.hasSuffix("GB") {
-            multiplier = 1_000_000_000.0
-            numberPart = stripped.replacingOccurrences(of: "GB", with: "").trimmingCharacters(in: .whitespaces)
-        } else if stripped.hasSuffix("MB") {
-            multiplier = 1_000_000.0
-            numberPart = stripped.replacingOccurrences(of: "MB", with: "").trimmingCharacters(in: .whitespaces)
-        } else if stripped.hasSuffix("KB") {
-            multiplier = 1_000.0
-            numberPart = stripped.replacingOccurrences(of: "KB", with: "").trimmingCharacters(in: .whitespaces)
+        if stripped.hasSuffix("GB") || stripped.hasSuffix("GIB") {
+            multiplier = 1_073_741_824.0
+            numberPart = stripped
+                .replacingOccurrences(of: "GIB", with: "")
+                .replacingOccurrences(of: "GB", with: "")
+                .trimmingCharacters(in: .whitespaces)
+        } else if stripped.hasSuffix("MB") || stripped.hasSuffix("MIB") {
+            multiplier = 1_048_576.0
+            numberPart = stripped
+                .replacingOccurrences(of: "MIB", with: "")
+                .replacingOccurrences(of: "MB", with: "")
+                .trimmingCharacters(in: .whitespaces)
+        } else if stripped.hasSuffix("KB") || stripped.hasSuffix("KIB") {
+            multiplier = 1_024.0
+            numberPart = stripped
+                .replacingOccurrences(of: "KIB", with: "")
+                .replacingOccurrences(of: "KB", with: "")
+                .trimmingCharacters(in: .whitespaces)
         } else {
             return nil
         }

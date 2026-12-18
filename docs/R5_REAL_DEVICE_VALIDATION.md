@@ -62,6 +62,19 @@ Tested using standard OS TLS validation (`NG-001`, zero TLS bypass):
 
 > **Root Cause**: Both NCHU servers omit their intermediate CA (`TWCA SSL Certification Authority`) and chain to `TWCA CYBER Root CA G3`, which is not in the default macOS root store. Per `NG-001`, the app refuses to disable TLS verification and honestly reports `unknown`.
 
+### 4.1 Live Campus Top 1000 Binary Unit Empirical Proof (`2026-12-18`, `NG-012`)
+
+Browser inspection of the live NCHU Top 1000 table (`top100.nchu.edu.tw/nchubody2.php?date=2026-12-18`, anonymized rows) proved mathematically that NCHU's Top 1000 page computes `GB` using **binary `1024`-based units (`1 GB = 1024 MB = 2^30 bytes`)** rather than SI decimal `10^9`:
+
+| Anonymized Row | Download (`IN`) | Upload (`OUT`) | Table Total | Binary (`÷1024`) | Decimal (`÷1000`) | Match |
+|---|---:|---:|---:|---:|---:|---|
+| Dorm 2 (red throttled row) | `12.01 GB` | `826.78 MB` | **`12.82 GB`** | `12.817 → 12.82` | `12.837 → 12.84` | **Binary ✅** |
+| Campus host A | `12.26 GB` | `650.49 MB` | **`12.89 GB`** | `12.895 → 12.89` | `12.910 → 12.91` | **Binary ✅** |
+| Campus host B | `12.00 GB` | `626.23 MB` | **`12.61 GB`** | `12.611 → 12.61` | `12.626 → 12.63` | **Binary ✅** |
+| Campus host C | `12.11 GB` | `367.81 MB` | **`12.47 GB`** | `12.469 → 12.47` | `12.478 → 12.48` | **Binary ✅** |
+
+Accordingly, `NCHUHTMLParser.parseByteUnit`, `QuotaProfile` (`bytesPerBinaryGiB = 1_073_741_824`), `NetGuardViewModel.menuBarTitle`, `formatBytes` (`GiB`), and `scripts/traffic_monitor.py` (`1024^3`) are now 100% unified on binary `1024`-based units. Live comparison on `2026-12-18` also confirmed local `dormWired` (`13.42 GiB` DL) tracked conservatively ~`1.4 GiB` above campus off-campus計費 (`12.01 GB` DL) while active throttling dropped external download rate to `~20.6 kbps` (`2.57 KB/s`).
+
 ---
 
 ## 5. Steady-State Idle Resource Benchmark (`~/Applications/NCHU-NetGuard.app`)
@@ -85,7 +98,7 @@ Measured via `ps -o %cpu=,rss=,time= -p <pid>` and macOS `footprint -p <pid>` (w
 
 The following items require physical campus network access, official university confirmation, or manual interactive verification and are intentionally left open rather than fabricated:
 
-1. **Official NCHU Policy Confirmation**: Confirm whether campus quota accounting uses SI decimal GB (`10^9`) or binary GiB (`2^30`) and whether `top100.nchu.edu.tw` includes campus Wi-Fi (`10.10.x`).
+1. **Official NCHU Policy Confirmation**: Confirm whether `top100.nchu.edu.tw` includes campus Wi-Fi (`10.10.x`) and whether the `05:00` Dorm 2 throttle-lift time also resets the daily traffic counter (binary `1024`-based Top 1000 unit accounting was empirically verified on `2026-12-18` in §4.1).
 2. **Real Campus HTML Fixtures**: Capture sanitized real HTML responses from `top100.nchu.edu.tw` and `cblocklist_public.php` on campus (once TLS chain is trusted or resolved by NCHU IT) to freeze real-world parser fixtures.
 3. **Authorized Live Dual-NIC Failover Test**: On a dual-interface campus setup (wired dorm + Wi-Fi), enable live authorization and verify `networksetup -ordernetworkservices` non-root exit behavior, rollback, and Safe Mode recovery end-to-end.
 4. **Interactive Accessibility & Clamshell Walkthrough**: Manually verify VoiceOver navigation, keyboard focus order, Dynamic Type, and physical lid-close with an external display attached.

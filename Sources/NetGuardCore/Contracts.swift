@@ -182,37 +182,41 @@ public struct QuotaProfile: Codable, Sendable, Equatable {
         self.throttleLiftHintLocal = try c.decodeIfPresent(String.self, forKey: .throttleLiftHintLocal)
     }
 
-    /// Conservative SI decimal GB (10^9 bytes/GB) matching campus quota policy (NG-012).
+    /// Binary IEC GiB (`1024^3 = 1_073_741_824`), empirically verified against live NCHU Top 1000
+    /// rows (e.g. `12.01 GB + 826.78 MB = 12.82 GB` on 2026-12-18; NG-012).
+    public static let bytesPerBinaryGiB: UInt64 = 1_073_741_824
+    /// Legacy decimal SI GB constant kept for source compatibility; NCHU baselines use `bytesPerBinaryGiB`.
     public static let bytesPerDecimalGB: UInt64 = 1_000_000_000
 
-    /// Conservative reminder baseline (7 GB DL / 4 GB UL per 2023 NCHU CC announcement).
+    /// Conservative reminder baseline (7 GiB DL / 4 GiB UL per 2023 NCHU CC announcement, binary 1024-based
+    /// matching live NCHU Top 1000 table arithmetic).
     /// Note: NCHU Dorm 2 Rules Art. 26 (rev. 115/06/25) specify 8 GB IN / 5 GB OUT with throttle lifted at 05:00;
     /// local ledger rolls over at 00:00 local midnight, and 05:00 throttle lift is NOT confirmed as counter reset.
     public static let nchuDormWiredBaseline = QuotaProfile(
         id: "nchu-dorm-wired",
-        name: "NCHU Dorm Wired (Conservative 7 GB DL / 4 GB UL reminder)",
+        name: "NCHU Dorm Wired (Conservative 7 GiB DL / 4 GiB UL reminder)",
         scope: .dormWired,
-        downloadLimitBytes: 7 * bytesPerDecimalGB,
-        uploadLimitBytes: 4 * bytesPerDecimalGB,
-        totalLimitBytes: 11 * bytesPerDecimalGB,
+        downloadLimitBytes: 7 * bytesPerBinaryGiB,
+        uploadLimitBytes: 4 * bytesPerBinaryGiB,
+        totalLimitBytes: 11 * bytesPerBinaryGiB,
         resetHourLocal: 0,
         policySourceURL: "https://cc.nchu.edu.tw/p/406-1000-788,r36.php?Lang=zh-tw",
         policyVerifiedAt: nil,
-        policyNote: "Conservative 7/4 GB reminder (2023 NCHU CC all-dorm notice). NCHU Dorm 2 Art. 26 (115/06/25) lists 8/5 GB; confirm your dorm's current rule.",
+        policyNote: "Conservative 7/4 GiB reminder (2023 NCHU CC notice; 1024-based unit empirically verified on Top 1000). NCHU Dorm 2 Art. 26 (115/06/25) lists 8/5 GB; confirm your dorm's current rule.",
         throttleLiftHintLocal: "05:00 throttle lift per Dorm 2 Art. 26 (local ledger rolls over at 00:00; campus counter reset hour unconfirmed)"
     )
 
     public static let nchuCampusWifiBaseline = QuotaProfile(
         id: "nchu-campus-wifi",
-        name: "NCHU Campus Wi-Fi (15 GB total / 10 GB DL / 5 GB UL)",
+        name: "NCHU Campus Wi-Fi (15 GiB total / 10 GiB DL / 5 GiB UL)",
         scope: .campusWifi,
-        downloadLimitBytes: 10 * bytesPerDecimalGB,
-        uploadLimitBytes: 5 * bytesPerDecimalGB,
-        totalLimitBytes: 15 * bytesPerDecimalGB,
+        downloadLimitBytes: 10 * bytesPerBinaryGiB,
+        uploadLimitBytes: 5 * bytesPerBinaryGiB,
+        totalLimitBytes: 15 * bytesPerBinaryGiB,
         resetHourLocal: 0,
         policySourceURL: "https://cc.nchu.edu.tw/network-c/wireless_roaming.html",
         policyVerifiedAt: nil,
-        policyNote: "Local reminder baseline; eduroam/TANetRoaming are cross-campus SSIDs and require NCHU network corroboration.",
+        policyNote: "Local reminder baseline (1024-based GiB); eduroam/TANetRoaming are cross-campus SSIDs and require NCHU network corroboration.",
         throttleLiftHintLocal: nil
     )
 }

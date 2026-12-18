@@ -120,8 +120,8 @@ final class TrafficEngineTests: XCTestCase {
     }
 
     func testQuotaReconcilerHandlesSeparateBudgetsAndUnknownProvider() {
-        let profile = QuotaProfile.nchuDormWiredBaseline // 7 GB DL / 4 GB UL / 11 GB total (decimal)
-        let gb: UInt64 = 1_000_000_000
+        let profile = QuotaProfile.nchuDormWiredBaseline // 7 GiB DL / 4 GiB UL / 11 GiB total (binary 1024-based)
+        let gb: UInt64 = QuotaProfile.bytesPerBinaryGiB
 
         // Local DL = 6.0 GB (~85.7% -> strongWarning85), UL = 3.9 GB (97.5% -> critical95)
         // Provider is unknown (e.g., TLS failure) -> must not overwrite local or claim safe
@@ -240,7 +240,7 @@ final class TrafficEngineTests: XCTestCase {
 
     func testProviderNotListedNeverTurnsUnknownOrStaleLocalIntoNormal() {
         let now = Date(timeIntervalSince1970: 1_796_716_800)
-        let gb = QuotaProfile.bytesPerDecimalGB
+        let gb = QuotaProfile.bytesPerBinaryGiB
         let notListed = ProviderUsageObservation(
             rxBytes: 0,
             txBytes: 0,

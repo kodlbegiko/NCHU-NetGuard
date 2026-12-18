@@ -635,7 +635,7 @@ public final class NetGuardViewModel {
         let nextMenuBarTitle: String = {
             if let dlRem = reconciled.download.conservativeRemainingBytes {
                 let prefix = reconciled.download.isLowerBoundEstimate ? "~" : ""
-                return String(format: "%@%.2fG", prefix, Double(dlRem) / 1_000_000_000.0)
+                return String(format: "%@%.2fG", prefix, Double(dlRem) / Double(QuotaProfile.bytesPerBinaryGiB))
             }
             return Self.formatBytes(activeTotals.rx &+ activeTotals.tx)
         }()

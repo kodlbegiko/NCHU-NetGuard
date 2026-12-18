@@ -64,11 +64,17 @@ final class ObservabilityTests: XCTestCase {
         </table>
         """
 
-        // Must match exact IP 140.120.1.1 (rank 13) with decimal 10^9 GB (P0-4)
+        // Must match exact IP 140.120.1.1 (rank 13) with binary 2^30 GiB (empirically verified on live NCHU Top 1000; NG-012)
         let parsed = NCHUHTMLParser.parseTop1000WithStatus(html: sampleTop100HTML, targetIP: "140.120.1.1")
         XCTAssertEqual(parsed.parsedRowCount, 2)
         XCTAssertEqual(parsed.matchedEntry?.rank, 13)
-        XCTAssertEqual(parsed.matchedEntry?.rxBytes, 1_000_000_000)
+        XCTAssertEqual(parsed.matchedEntry?.rxBytes, 1_073_741_824)
+
+        // Empirical binary unit consistency check (live NCHU row: 12.01 GB + 826.78 MB = 12.82 GB under 1024-based units)
+        let dlLive = NCHUHTMLParser.parseByteUnit("12.01 GB") ?? 0
+        let ulLive = NCHUHTMLParser.parseByteUnit("826.78 MB") ?? 0
+        let sumGiB = Double(dlLive &+ ulLive) / Double(QuotaProfile.bytesPerBinaryGiB)
+        XCTAssertEqual(sumGiB, 12.82, accuracy: 0.01)
 
         // P0-5: Malformed / layout-changed HTML reports 0 parsed rows (never treated as safe)
         let broken = NCHUHTMLParser.parseTop1000WithStatus(html: "<html><body>maintenance</body></html>", targetIP: "140.120.1.1")
