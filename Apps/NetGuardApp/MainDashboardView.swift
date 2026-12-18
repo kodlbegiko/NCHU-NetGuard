@@ -457,7 +457,8 @@ struct MainDashboardView: View {
                                     "Conservative 7/4 GB reminder (2023 CC notice; Dorm 2 Art. 26 lists 8/5 GB, throttle lifted 05:00). Local ledger resets at 00:00; 05:00 lift ≠ confirmed counter reset."
                                 ),
                                 pillText: "POLICY",
-                                pillTint: downloadBlue
+                                pillTint: downloadBlue,
+                                wrapsValue: true
                             )
                         }
 
@@ -564,10 +565,11 @@ struct MainDashboardView: View {
         return metricRow(
             label: viewModel.t("下載門檻預估", "Download Threshold Estimate"),
             value: beyondToday
-                ? viewModel.t("按目前速率，達門檻的時間在本地午夜之後", "At this rate, the threshold falls after local midnight")
+                ? viewModel.t("本地午夜之後（依目前速率）", "Past local midnight at this rate")
                 : (countdown ?? viewModel.t("未知", "Unknown")),
             pillText: beyondToday ? viewModel.t("帳本時窗", "LOCAL DAY") : forecast.confidence.rawValue.uppercased(),
-            pillTint: beyondToday || forecast.confidence == .unknown ? warnAmber : downloadBlue
+            pillTint: beyondToday || forecast.confidence == .unknown ? warnAmber : downloadBlue,
+            wrapsValue: true
         )
     }
 
@@ -577,7 +579,7 @@ struct MainDashboardView: View {
         let tint: Color
         switch report.assessment {
         case .insufficientData:
-            value = viewModel.t("目前速率未量測，或基準樣本不足", "Current rate not measured or insufficient baseline")
+            value = viewModel.t("未量測或基準樣本不足", "Not enough measured samples")
             pill = viewModel.t("待觀測", "WAITING")
             tint = warnAmber
         case .noSpike:
@@ -590,18 +592,23 @@ struct MainDashboardView: View {
             tint = dangerRed
         }
         return metricRow(label: viewModel.t("下載突波偵測", "Download Spike Detection"), value: value,
-                         pillText: pill, pillTint: tint)
+                         pillText: pill, pillTint: tint, wrapsValue: true)
     }
 
-    private func metricRow(label: String, value: String, pillText: String, pillTint: Color) -> some View {
+    private func metricRow(label: String, value: String, pillText: String, pillTint: Color, wrapsValue: Bool = false) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label).font(.caption).foregroundStyle(.secondary)
-                Text(value).font(.caption.weight(.medium)).lineLimit(1)
+                Text(value)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(wrapsValue ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: wrapsValue)
             }
             Spacer()
             StatusPill(text: pillText, tint: pillTint)
         }
+        .accessibilityElement(children: .combine)
+        .help(value)
     }
 
     private func tintForAlert(_ level: QuotaAlertLevel, fallback: Color) -> Color {

@@ -16,6 +16,16 @@ class NativeAcceptanceContractTests(unittest.TestCase):
         self.assertIn("--fixture-smoke", installer)
         self.assertIn("CFFIXED_USER_HOME", installer)
 
+    def test_forecast_explanations_are_not_forced_to_one_line(self):
+        dashboard = (APP / "MainDashboardView.swift").read_text()
+        forecast = dashboard.split("private func forecastMetric", 1)[1].split("private func anomalyMetric", 1)[0]
+        anomaly = dashboard.split("private func anomalyMetric", 1)[1].split("private func metricRow", 1)[0]
+        row = dashboard.split("private func metricRow", 1)[1].split("private func tintForAlert", 1)[0]
+        self.assertIn("wrapsValue: true", forecast)
+        self.assertIn("wrapsValue: true", anomaly)
+        self.assertIn(".lineLimit(wrapsValue ? nil : 1)", row)
+        self.assertIn(".help(value)", row)
+
     def test_preview_is_explicit_and_does_not_reuse_threshold_ids(self):
         dashboard = (APP / "MainDashboardView.swift").read_text()
         model = (APP / "NetGuardViewModel.swift").read_text()
