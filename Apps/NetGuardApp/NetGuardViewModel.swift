@@ -32,12 +32,6 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct LiveTrendPoint: Identifiable, Sendable {
-    public let id: Int
-    public let rxBytesPerSec: Double
-    public let txBytesPerSec: Double
-}
-
 public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
     case unclassified = "網路歸屬未確認"
     case nchuDormWired = "興大有線宿網 (11 GB)"
@@ -96,6 +90,12 @@ public enum NetworkProfileChoice: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum TrafficHistoryState: Equatable, Sendable {
+    case loading
+    case unavailable
+    case loaded(DailyTrafficHistory)
+}
+
 @Observable
 @MainActor
 public final class NetGuardViewModel {
@@ -107,17 +107,17 @@ public final class NetGuardViewModel {
     private let recoveryCoordinator: TransactionalRecoveryCoordinator
     @ObservationIgnored private var store: SQLiteTrafficStore?
     @ObservationIgnored nonisolated(unsafe) private var timerTask: Task<Void, Never>?
-    @ObservationIgnored private var throughputHistory: [ThroughputSample] = []
+    @ObservationIgnored private var throughputHistory = MeasuredThroughputHistory()
     @ObservationIgnored private var lastAutoFailoverAttemptAt: Date?
     @ObservationIgnored private var isSystemAsleep: Bool = false
     @ObservationIgnored private var isDisplayAsleep: Bool = false
     @ObservationIgnored private var lastPowerAdvisoryAt: Date?
     @ObservationIgnored private var activeVisibleSurfaces: Int = 0
-    @ObservationIgnored private var lastPersistedLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
     @ObservationIgnored nonisolated(unsafe) private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String = ""
     @ObservationIgnored private var lastPingAt: Date?
-    @ObservationIgnored private var lastPersistAt: Date = Date()
+    @ObservationIgnored private var checkpointSchedule = LedgerCheckpointSchedule()
+    public private(set) var ledgerPersistenceIssue: String?
     @ObservationIgnored private var lastProviderRefreshAt: Date = Date()
     @ObservationIgnored private var lastProbeAt: Date = Date()
     @ObservationIgnored private var lastPowerCheckAt: Date = Date()
@@ -126,16 +126,11 @@ public final class NetGuardViewModel {
     @ObservationIgnored private var isPowerEvalInFlight: Bool = false
     @ObservationIgnored private var isProbeInFlight: Bool = false
     @ObservationIgnored nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var sparklineBuffer: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
+    @ObservationIgnored private var liveTrend = LiveRateTrend()
     @ObservationIgnored private var lastSparklineSignature: MenuBarSparklineRenderer.RenderSignature?
     @ObservationIgnored private let samplerQueue = DispatchQueue(label: "tw.edu.nchu.netguard.sampler", qos: .utility)
     @ObservationIgnored private let snapshotFilePath: String = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".nchu_network_snapshot.json").path
-    private static let dayKeyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
 
     private func getSpeedTestSession() -> URLSession {
         if let s = _speedTestSession { return s }
@@ -147,18 +142,20 @@ public final class NetGuardViewModel {
     }
 
     /// Stored menu bar title & sparkline image pushed directly to AppKit NSStatusItem (zero SwiftUI MenuBarExtra churn).
-    @ObservationIgnored public private(set) var menuBarTitle: String = "0 B"
+    @ObservationIgnored public private(set) var menuBarTitle: String = "—"
     @ObservationIgnored public private(set) var menuBarImage: NSImage?
     @ObservationIgnored public var onMenuBarVisualUpdate: ((MenuBarDisplayStyle, String, NSImage?) -> Void)?
 
     public func emitCurrentMenuBarVisual() {
-        let latest = sparklineBuffer.last
-        updateMenuBarImage(
-            rxRate: latest?.rxBytesPerSec ?? physicalRxRate,
-            txRate: latest?.txBytesPerSec ?? physicalTxRate,
-            quotaTitle: menuBarTitle,
-            forceNotify: true
-        )
+        updateMenuBarImage(quotaTitle: menuBarTitle, forceNotify: true)
+    }
+
+    private func resetLiveTrafficTrend() {
+        tracker.invalidateLiveRateContinuity()
+        liveTrend = LiveRateTrend()
+        liveRateSnapshot = LiveRateSnapshot()
+        liveTrendPoints = []
+        emitCurrentMenuBarVisual()
     }
 
     public var menuBarStyle: MenuBarDisplayStyle = MenuBarDisplayStyle(
@@ -190,6 +187,11 @@ public final class NetGuardViewModel {
 
     public func endUISurface() {
         activeVisibleSurfaces = max(0, activeVisibleSurfaces - 1)
+        if activeVisibleSurfaces == 0 {
+            throughputHistory.removeAll()
+            forecast = nil
+            anomaly = nil
+        }
     }
 
     public var language: AppLanguage = AppLanguage(rawValue: UserDefaults.standard.string(forKey: "netguard_language") ?? "") ?? .zhHant {
@@ -226,38 +228,62 @@ public final class NetGuardViewModel {
         language == .en ? en : zh
     }
 
-    @ObservationIgnored private var hasManualProfileOverride: Bool = false
-    @ObservationIgnored private var hasLoadedTodayFromSQLite: Bool = false
-    @ObservationIgnored private var isLoadingTodayFromSQLite: Bool = false
-    @ObservationIgnored private var isDeletingAllData: Bool = false
+    @ObservationIgnored private var hasManualLedgerSelection: Bool = false
+    @ObservationIgnored private var canRestoreLedger: Bool = false
+    @ObservationIgnored private var isSamplingInFlight: Bool = false
+    @ObservationIgnored private let historyMaintenance = LocalHistoryMaintenance()
+    private var isDeletingAllData: Bool { historyMaintenance.activeOperation == .eraseHistory }
+    public var isLocalHistoryMaintenanceBusy: Bool { historyMaintenance.activeOperation != nil }
     @ObservationIgnored private var storageGeneration: UInt64 = 0
     @ObservationIgnored private var lastObservedTrackerTotals: [String: (rx: UInt64, tx: UInt64)] = [:]
-    @ObservationIgnored private var scopeLedgers: [String: (rx: UInt64, tx: UInt64)] = [:]
+    @ObservationIgnored private var scopedLedger = ScopedDailyLedger()
+    @ObservationIgnored private var counterDayBoundary = CounterDayBoundary()
+    @ObservationIgnored private var isPreparingForTermination = false
+    @ObservationIgnored private var eligibleQuotaNotices: [QuotaNotificationCandidate] = []
+    @ObservationIgnored private var acceptedQuotaTiersThisSession: [String: Int] = [:]
+    @ObservationIgnored private var deliveringQuotaNotices = false
+    @ObservationIgnored private var lastQuotaNoticeCheckUptime: TimeInterval = 0
+    public private(set) var quotaNoticesEnabled = UserDefaults.standard.bool(forKey: "netguard_enable_local_quota_notices")
+    public private(set) var quotaNoticeStatus: String?
+    public private(set) var quotaNoticePermissionPending = false
+    public private(set) var quotaNoticePreviewPending = false
+    @ObservationIgnored private var lastQuotaNoticePreviewUptime: TimeInterval?
     @ObservationIgnored private let maxEventLogSize: Int = 200
 
-    /// Active network profile: starts `.unclassified` until network probe identifies the link (or user overrides).
+    /// Selected ledger is a view only. The detected link determines where bytes are written.
     public var selectedProfileChoice: NetworkProfileChoice = .unclassified {
         didSet {
+            if !isApplyingAutoClassification { hasManualLedgerSelection = true }
+            guard oldValue != selectedProfileChoice else { return }
             quotaProfile = selectedProfileChoice.quotaProfile
-            // Clear provider observation on scope switch so previous scope's campus usage never pollutes new scope (R1)
-            if oldValue != selectedProfileChoice {
-                providerObservation = nil
-                providerObservationScope = nil
-                providerObservationIP = nil
-                providerObservationDateKey = nil
-            }
-            if !isApplyingAutoClassification {
-                hasManualProfileOverride = true
-            }
+            reconciledQuota = nil
+            throughputHistory.removeAll()
+            forecast = nil
+            anomaly = nil
             refreshNow()
         }
     }
     @ObservationIgnored private var isApplyingAutoClassification: Bool = false
-    public var quotaProfile: QuotaProfile = NetworkProfileChoice.unclassified.quotaProfile
+    public private(set) var detectedProfileChoice: NetworkProfileChoice = .unclassified
+    public private(set) var quotaProfile: QuotaProfile = NetworkProfileChoice.unclassified.quotaProfile
+
+    public func followDetectedLedger() {
+        hasManualLedgerSelection = false
+        applyDetectedLedger(detectedProfileChoice)
+    }
+
+    private func applyDetectedLedger(_ choice: NetworkProfileChoice) {
+        detectedProfileChoice = choice
+        guard !hasManualLedgerSelection, selectedProfileChoice != choice else { return }
+        isApplyingAutoClassification = true
+        selectedProfileChoice = choice
+        isApplyingAutoClassification = false
+    }
     public var requestedDashboardTab: String = "Overview"
 
     public var interfaceSummaries: [InterfaceDailySummary] = []
-    public var dailyHistoryRows: [DailyTrafficRow] = []
+    public private(set) var trafficHistory: TrafficHistoryState = .loading
+    @ObservationIgnored private var historyRequest: UInt64 = 0
     /// Deduplicated totals across all physical NICs today (all scopes combined).
     public var physicalRxBytes: UInt64 = 0
     public var physicalTxBytes: UInt64 = 0
@@ -266,14 +292,14 @@ public final class NetGuardViewModel {
     public var activeScopeTxBytes: UInt64 = 0
     /// Unclassified traffic bucket exposed transparently to UI (N5).
     public var unclassifiedTotalBytes: UInt64 = 0
-    public var physicalRxRate: Double = 0
-    public var physicalTxRate: Double = 0
-    /// True when the latest `sysctl` counter sample returned empty (live throughput unavailable, distinct from 0 bps).
-    public var isLiveRateUnavailable: Bool = false
-
-    // 60-second rolling dual-line chart buffer (30 points @ 2s interval)
-    public var liveTrendPoints: [LiveTrendPoint] = (0..<30).map { LiveTrendPoint(id: $0, rxBytesPerSec: 0, txBytesPerSec: 0) }
-    public var peakRateBytesPerSec: Double = 0
+    public var crossDayUnassignedBytes: UInt64 = 0
+    public private(set) var liveRateSnapshot = LiveRateSnapshot()
+    public private(set) var liveTrendPoints: [LiveRateTrend.Point] = []
+    public var peakRateBytesPerSec: Double? {
+        liveTrendPoints.reduce(nil as Double?) { peak, point in
+            max(peak ?? 0, point.rate.rxBytesPerSecond, point.rate.txBytesPerSecond)
+        }
+    }
 
     public var reconciledQuota: ReconciledQuotaStatus?
     public var forecast: ForecastResult?
@@ -299,7 +325,17 @@ public final class NetGuardViewModel {
     public var dnsServers: [String] = []
     public var classificationConfidence: ClassificationConfidence = .unknown
     @ObservationIgnored private var discoveredWifiDevice: String?
-    @ObservationIgnored private var interfaceScopeMap: [String: QuotaScope] = [:]
+    @ObservationIgnored private var scopeAttribution = InterfaceScopeAttribution()
+    @ObservationIgnored private var wifiLinkEvidence = WiFiLinkEvidence()
+    @ObservationIgnored private var wifiLinkMonitor: WiFiLinkMonitor?
+    @ObservationIgnored private var wifiIdentityPermission: WiFiIdentityPermission?
+    @ObservationIgnored private var wifiPermissionAllowsEvidence = false
+    public private(set) var wifiIdentityPermissionMessage: String?
+    @ObservationIgnored private var lastWiFiVerificationUptime: TimeInterval = 0
+    @ObservationIgnored private var checkingWiFiIdentity = false
+    @ObservationIgnored private var pendingWiFiRefresh: Task<Void, Never>?
+    private static let wifiEvidenceLifetimeSeconds: TimeInterval = 25
+    @ObservationIgnored private var policyScopeFreshness: DataFreshness = .unknown
     public var pingLatencyMs: Double?
     public var pingJitterMs: Double?
     public var packetLossPercent: Double?
@@ -353,8 +389,12 @@ public final class NetGuardViewModel {
             },
             wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isSystemAsleep = false
-                    self?.isDisplayAsleep = false
+                    guard let self else { return }
+                    self.isSystemAsleep = false
+                    self.isDisplayAsleep = false
+                    self.resetLiveTrafficTrend()
+                    self.invalidateDetectedScopes()
+                    await self.probeNetworkQualityAndIdentity(includePing: false)
                 }
             },
             wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -380,20 +420,17 @@ public final class NetGuardViewModel {
             }
         }
 
-        let dbURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/NCHUNetGuard/netguard.sqlite")
-        do {
-            self.store = try SQLiteTrafficStore(path: dbURL.path)
-        } catch {
-            self.store = nil
-            self.statusBannerIsError = true
-            self.statusBannerMessage = t(
-                "無法開啟 SQLite 歷史資料庫：\(error.localizedDescription)",
-                "Failed to open SQLite traffic database: \(error.localizedDescription)"
-            )
+        if UserDefaults.standard.bool(forKey: "netguard_previous_exit_unconfirmed") {
+            statusBannerMessage = t("上次退出前最後一次存檔未能確認，日帳可能不完整。", "The final save before the previous quit was not confirmed; recorded totals may be incomplete.")
+            statusBannerIsError = true
         }
         refreshNow()
         startNetworkPathMonitor()
+        let wifiMonitor = WiFiLinkMonitor { [weak self] interface in
+            Task { @MainActor [weak self] in self?.wifiAssociationChanged(interface) }
+        }
+        wifiLinkMonitor = wifiMonitor
+        wifiMonitor.start()
         Task { await loadHistoryAndRefreshProviders() }
         startPolling()
     }
@@ -414,10 +451,12 @@ public final class NetGuardViewModel {
             let sig = "\(path.status)|\(path.availableInterfaces.map(\.name).sorted().joined(separator: ","))"
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !self.lastPathSignature.isEmpty && self.lastPathSignature != sig {
+                let changed = !self.lastPathSignature.isEmpty && self.lastPathSignature != sig
+                self.lastPathSignature = sig
+                if changed {
+                    self.invalidateDetectedScopes()
                     await self.probeNetworkQualityAndIdentity(includePing: self.activeVisibleSurfaces > 0)
                 }
-                self.lastPathSignature = sig
             }
         }
         monitor.start(queue: queue)
@@ -442,17 +481,22 @@ public final class NetGuardViewModel {
                 // and per-job in-flight guards prevent overlapping runs of the same job kind.
                 let now = Date()
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isPreparingForTermination else { return }
                     let uiOpen = self.activeVisibleSurfaces > 0
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    if !self.checkingWiFiIdentity && uptime - self.lastWiFiVerificationUptime >= 12 {
+                        self.lastWiFiVerificationUptime = uptime
+                        Task { [weak self] in await self?.checkWiFiIdentityOnly() }
+                    }
 
-                    if !self.isPersistingInFlight && now.timeIntervalSince(self.lastPersistAt) >= 60.0 {
-                        self.lastPersistAt = now
-                        self.isPersistingInFlight = true
-                        Task { [weak self] in
-                            guard let self else { return }
-                            defer { self.isPersistingInFlight = false }
-                            await self.persistTodayToSQLite()
-                        }
+                    if self.quotaNoticesEnabled && !self.deliveringQuotaNotices &&
+                        !self.eligibleQuotaNotices.isEmpty && uptime - self.lastQuotaNoticeCheckUptime >= 20 {
+                        self.lastQuotaNoticeCheckUptime = uptime
+                        Task { [weak self] in await self?.deliverQuotaNotices() }
+                    }
+
+                    if self.checkpointSchedule.isDue(at: uptime) {
+                        Task { [weak self] in await self?.checkpointLedger() }
                     }
 
                     let providerInterval: TimeInterval = uiOpen ? 60.0 : 180.0
@@ -494,6 +538,7 @@ public final class NetGuardViewModel {
     }
 
     public func refreshNow() {
+        guard !isPreparingForTermination else { return }
         Task { [weak self] in
             await self?.refreshAsync()
         }
@@ -502,27 +547,34 @@ public final class NetGuardViewModel {
     /// Reads 64-bit `sysctl` counters and checks snapshot file on a single reusable utility queue (zero Task.detached churn),
     /// using POSIX `lstat` so `EACCES`/`EPERM` is never misclassified as absent.
     public func refreshAsync() async {
-        let now = Date()
+        guard !isSamplingInFlight, !isDeletingAllData else { return }
+        isSamplingInFlight = true
+        defer { isSamplingInFlight = false }
+        let generation = storageGeneration
         let snapPath = snapshotFilePath
         let queue = samplerQueue
-        let bg: (samples: [RawInterfaceSample], hasSnap: Bool) = await withCheckedContinuation { cont in
+        let bg: (samples: [RawInterfaceSample], hasSnap: Bool, date: Date) = await withCheckedContinuation { cont in
             queue.async {
+                let now = Date()
                 let samples = SystemInterfaceReader.readAll(now: now)
                 var st = stat()
                 let hasSnap = (lstat(snapPath, &st) == 0) || (errno != ENOENT)
-                cont.resume(returning: (samples, hasSnap))
+                cont.resume(returning: (samples, hasSnap, now))
             }
         }
-        processSamples(bg.samples, hasPendingSnapshot: bg.hasSnap, at: now)
+        guard generation == storageGeneration, !isDeletingAllData else { return }
+        processSamples(bg.samples, hasPendingSnapshot: bg.hasSnap, at: bg.date)
     }
 
     private func processSamples(_ samples: [RawInterfaceSample], hasPendingSnapshot: Bool, at now: Date) {
-        if let archived = tracker.ingest(samples) {
-            // Day rolled over: reset per-scope ledgers, provider observation, and baselines for the new day (R1)
-            let finishedLedgers = scopeLedgers
-            scopeLedgers.removeAll()
+        let todayKey = tracker.dateKey(for: now)
+        let dayChanged = scopedLedger.startDay(todayKey)
+        tracker.ingest(samples, at: now)
+        if dayChanged {
+            // A missing counter read does not defer the calendar day transition.
             lastObservedTrackerTotals.removeAll()
-            lastPersistedLedgers.removeAll()
+            throughputHistory.removeAll()
+            acceptedQuotaTiersThisSession.removeAll()
             providerObservation = nil
             providerObservationScope = nil
             providerObservationIP = nil
@@ -530,8 +582,12 @@ public final class NetGuardViewModel {
             blockStatus = nil
             blockStatusIP = nil
             blockStatusDateKey = nil
-            Task {
-                await persistRolledOverLedgers(dateKey: archived.dateKey, ledgers: finishedLedgers)
+            if canRestoreLedger && !isPreparingForTermination {
+                Task { [weak self] in
+                    guard let self else { return }
+                    if self.activeVisibleSurfaces > 0 { await self.reloadSQLiteHistory() }
+                    await self.checkpointLedger(immediate: true)
+                }
             }
         }
 
@@ -542,6 +598,14 @@ public final class NetGuardViewModel {
             return lhs.interfaceName < rhs.interfaceName
         }
 
+        if let wifi = discoveredWifiDevice, scopeAttribution.scope(for: wifi) != .unclassified,
+           !wifiLinkEvidence.isCurrent(at: ProcessInfo.processInfo.systemUptime, maxAge: Self.wifiEvidenceLifetimeSeconds) {
+            invalidateWiFiAssociation(wifi, refresh: false)
+        }
+        let sampledInterfaces = Set(samples.map(\.interfaceName))
+        let crossingDay = counterDayBoundary.interfacesCrossingDay(endingOn: todayKey, sampledInterfaces: sampledInterfaces)
+        let stableInterfaces = scopeAttribution.stableInterfaces(in: sampledInterfaces).subtracting(crossingDay)
+
         // Attribute each physical interface's delta to its OWN scope ledger (prevents wired & Wi-Fi mixing)
         for item in summaries where item.kind.isCountedInPhysicalTotal {
             let prev = lastObservedTrackerTotals[item.interfaceName] ?? (0, 0)
@@ -550,54 +614,68 @@ public final class NetGuardViewModel {
             lastObservedTrackerTotals[item.interfaceName] = (item.rxBytes, item.txBytes)
 
             if dRx > 0 || dTx > 0 {
-                let targetKey = ledgerKey(forInterface: item.interfaceName)
-                var cur = scopeLedgers[targetKey] ?? (0, 0)
-                cur.rx &+= dRx
-                cur.tx &+= dTx
-                scopeLedgers[targetKey] = cur
+                let key: String
+                if crossingDay.contains(item.interfaceName) {
+                    key = CounterDayBoundary.unassignedScope
+                } else {
+                    key = (stableInterfaces.contains(item.interfaceName) ? scopeAttribution.scope(for: item.interfaceName) : .unclassified).rawValue
+                }
+                scopedLedger.record(scope: key, bytes: .init(rx: dRx, tx: dTx))
             }
         }
 
-        let activeKey = selectedProfileChoice.ledgerKey
-        let activeTotals = scopeLedgers[activeKey] ?? (0, 0)
-        let unclassTotals = scopeLedgers[QuotaScope.unclassified.rawValue] ?? (0, 0)
+        let activeScope = quotaProfile.scope
+        let activeKey = activeScope.rawValue
+        let scopeLedgers = scopedLedger.totals
+        let activeTotals = scopeLedgers[activeKey] ?? ScopedTrafficBytes()
+        let unclassTotals = scopeLedgers[QuotaScope.unclassified.rawValue] ?? ScopedTrafficBytes()
         let newUnclass = unclassTotals.rx &+ unclassTotals.tx
 
         // Combined all-scope physical totals (includes restored SQLite totals from earlier sessions today)
-        let combinedAllScopes = scopeLedgers.values.reduce((rx: UInt64(0), tx: UInt64(0))) { acc, v in
-            (acc.rx &+ v.rx, acc.tx &+ v.tx)
+        let crossDay = scopeLedgers[CounterDayBoundary.unassignedScope] ?? ScopedTrafficBytes()
+        let combinedAllScopes = scopeLedgers.filter { $0.key != CounterDayBoundary.unassignedScope }.values
+            .reduce(into: ScopedTrafficBytes()) { totals, bytes in totals = totals.adding(bytes) }
+        let liveRates = tracker.liveRates(includeInterfaces: activeVisibleSurfaces > 0)
+        let hasRestoredHistory = store != nil && !scopedLedger.needsRestore
+        let activeCounter = scopeAttribution.observe(
+            activeScope, summaries: summaries, sampledInterfaces: stableInterfaces, hasRestoredHistory: hasRestoredHistory
+        )
+        let measuredScopeRxRate: Double? = activeVisibleSurfaces > 0 && activeCounter.freshness == .fresh
+            ? scopeAttribution.measuredDownloadRate(for: activeScope, sampledInterfaces: sampledInterfaces,
+                                                    stableInterfaces: stableInterfaces, byInterface: liveRates.byInterface)
+            : nil
+        if quotaNoticesEnabled, !isPreparingForTermination {
+            // Evaluate both ledgers independently; the dashboard's selection is irrelevant.
+            let profiles: [QuotaProfile] = [.nchuDormWiredBaseline, .nchuCampusWifiBaseline]
+            eligibleQuotaNotices = profiles.flatMap { profile in
+                let observation = scopeAttribution.observe(
+                    profile.scope, summaries: summaries, sampledInterfaces: stableInterfaces,
+                    hasRestoredHistory: hasRestoredHistory
+                )
+                return QuotaNotificationPlanner.candidates(
+                    dayKey: todayKey, profile: profile, used: scopeLedgers[profile.scope.rawValue] ?? ScopedTrafficBytes(),
+                    freshness: observation.freshness
+                )
+            }
+        } else {
+            eligibleQuotaNotices = []
         }
-        let newRxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.rxBytesPerSec }
-        let newTxRate = summaries.filter { $0.kind.isCountedInPhysicalTotal }.reduce(0) { $0 + $1.txBytesPerSec }
-        // Feed ONLY the active scope's download rate into quota depletion forecasting (prevents secondary NIC traffic from skewing active scope forecast)
-        let activeScopeRxRate = summaries
-            .filter { $0.kind.isCountedInPhysicalTotal && ledgerKey(forInterface: $0.interfaceName) == activeKey }
-            .reduce(0) { $0 + $1.rxBytesPerSec }
 
-        throughputHistory.append(ThroughputSample(timestamp: now, bytesPerSecond: activeScopeRxRate))
-        if throughputHistory.count > 30 {
-            throughputHistory.removeFirst(throughputHistory.count - 30)
-        }
-
-        let sampleFailed = tracker.lastSampleReadFailed
-        if isLiveRateUnavailable != sampleFailed {
-            isLiveRateUnavailable = sampleFailed
-        }
-
-        let localFreshness: DataFreshness = summaries.contains(where: { $0.kind.isCountedInPhysicalTotal && $0.freshness == .stale })
-            ? .stale
-            : (summaries.isEmpty ? .unknown : .fresh)
+        throughputHistory.record(measuredScopeRxRate, at: now)
 
         // Re-evaluate provider observation freshness against TTL + active scope/IP/date (R1 + race guard)
-        let todayKey = Self.dayKeyFormatter.string(from: now)
         if let bsIP = blockStatusIP, (bsIP != localIPv4 || blockStatusDateKey != todayKey) {
             blockStatus = nil
             blockStatusIP = nil
             blockStatusDateKey = nil
+        } else if let status = blockStatus {
+            let aged = status.assessed(at: now, maxAgeSeconds: providerCacheTTLSeconds)
+            if aged != status { blockStatus = aged }
         }
+        let policyProfile = detectedProfileChoice.quotaProfile
         let effectiveProvider: ProviderUsageObservation? = {
             guard let obs = providerObservation,
-                  providerObservationScope == activeKey,
+                  providerObservationScope == policyProfile.scope.rawValue,
                   providerObservationIP == localIPv4,
                   providerObservationDateKey == todayKey else {
                 return nil
@@ -606,7 +684,12 @@ public final class NetGuardViewModel {
                 return ProviderUsageObservation(rxBytes: 0, txBytes: 0, observedAt: nil, freshness: .unknown, listingState: .unavailable)
             }
             let age = now.timeIntervalSince(observedAt)
-            let effFreshness: DataFreshness = (obs.freshness == .fresh && age > providerCacheTTLSeconds) ? .stale : obs.freshness
+            let effFreshness: DataFreshness
+            if age < 0 {
+                effFreshness = .unknown
+            } else {
+                effFreshness = (obs.freshness == .fresh && age > providerCacheTTLSeconds) ? .stale : obs.freshness
+            }
             return ProviderUsageObservation(
                 rxBytes: obs.rxBytes,
                 txBytes: obs.txBytes,
@@ -621,15 +704,13 @@ public final class NetGuardViewModel {
             profile: quotaProfile,
             localRxBytes: activeTotals.rx,
             localTxBytes: activeTotals.tx,
-            localFreshness: localFreshness,
-            provider: effectiveProvider
+            localFreshness: activeCounter.freshness,
+            provider: activeScope == policyProfile.scope ? effectiveProvider : nil,
+            providerComparisonVerified: false
         )
 
-        // Keep lightweight background ring buffer updated for the Menu Bar sparkline without triggering UI chart churn
-        if sparklineBuffer.count >= 30 {
-            sparklineBuffer.removeFirst()
-        }
-        sparklineBuffer.append(LiveTrendPoint(id: 0, rxBytesPerSec: newRxRate, txBytesPerSec: newTxRate))
+        // A missing sample still advances the chart clock without becoming 0 bps.
+        liveTrend.record(liveRates.physical, uptime: samples.first?.monotonicSeconds ?? ProcessInfo.processInfo.systemUptime)
 
         // Compute compact menu bar title and only notify SwiftUI when the string actually changes
         let nextMenuBarTitle: String = {
@@ -637,6 +718,7 @@ public final class NetGuardViewModel {
                 let prefix = reconciled.download.isLowerBoundEstimate ? "~" : ""
                 return String(format: "%@%.2fG", prefix, Double(dlRem) / Double(QuotaProfile.bytesPerBinaryGiB))
             }
+            if activeCounter.freshness == .unknown { return "—" }
             return Self.formatBytes(activeTotals.rx &+ activeTotals.tx)
         }()
         let titleChanged = (menuBarTitle != nextMenuBarTitle)
@@ -648,7 +730,7 @@ public final class NetGuardViewModel {
                 onMenuBarVisualUpdate?(.compactQuota, nextMenuBarTitle, nil)
             }
         } else {
-            updateMenuBarImage(rxRate: newRxRate, txRate: newTxRate, quotaTitle: nextMenuBarTitle)
+            updateMenuBarImage(quotaTitle: nextMenuBarTitle)
         }
 
         // Always keep PolicyEvaluator & SafeMode snapshot flag fresh even while UI is hidden
@@ -659,9 +741,24 @@ public final class NetGuardViewModel {
         let activeOptInWorkflows = protectedWorkflows.filter { wf in
             wf.isActive(at: now) && activeProtectedWorkflowNames.contains(wf.name)
         }
+        // Automatic decisions follow the detected link, never the ledger opened by the user.
+        let policyQuota: ReconciledQuotaStatus
+        if policyProfile.scope == activeScope {
+            policyQuota = reconciled
+        } else {
+            let counts = scopeLedgers[policyProfile.scope.rawValue] ?? ScopedTrafficBytes()
+            let counter = scopeAttribution.observe(
+                policyProfile.scope, summaries: summaries, sampledInterfaces: stableInterfaces, hasRestoredHistory: hasRestoredHistory
+            )
+            policyQuota = QuotaReconciler.reconcile(
+                profile: policyProfile, localRxBytes: counts.rx, localTxBytes: counts.tx,
+                localFreshness: counter.freshness, provider: effectiveProvider, providerComparisonVerified: false
+            )
+        }
+        policyScopeFreshness = policyQuota.localFreshness
         let newPolicyDecision = PolicyEvaluator.evaluate(
             rules: policyRules,
-            quotaStatus: reconciled,
+            quotaStatus: policyQuota,
             activeWorkflows: activeOptInWorkflows,
             at: now,
             dryRunOnly: dryRunOnly
@@ -680,40 +777,44 @@ public final class NetGuardViewModel {
         if activeScopeRxBytes != activeTotals.rx { activeScopeRxBytes = activeTotals.rx }
         if activeScopeTxBytes != activeTotals.tx { activeScopeTxBytes = activeTotals.tx }
         if unclassifiedTotalBytes != newUnclass { unclassifiedTotalBytes = newUnclass }
+        let crossDayBytes = crossDay.rx.addingReportingOverflow(crossDay.tx)
+        let crossDayTotal = crossDayBytes.overflow ? UInt64.max : crossDayBytes.partialValue
+        if crossDayUnassignedBytes != crossDayTotal { crossDayUnassignedBytes = crossDayTotal }
         if physicalRxBytes != combinedAllScopes.rx { physicalRxBytes = combinedAllScopes.rx }
         if physicalTxBytes != combinedAllScopes.tx { physicalTxBytes = combinedAllScopes.tx }
-        physicalRxRate = newRxRate
-        physicalTxRate = newTxRate
+        if liveRateSnapshot != liveRates { liveRateSnapshot = liveRates }
 
-        // Sync 60s dual-line trend buffer to Observable UI only when UI is open
-        liveTrendPoints = sparklineBuffer.enumerated().map { idx, pt in
-            LiveTrendPoint(id: idx, rxBytesPerSec: pt.rxBytesPerSec, txBytesPerSec: pt.txBytesPerSec)
-        }
-        peakRateBytesPerSec = liveTrendPoints.reduce(0.0) { max($0, max($1.rxBytesPerSec, $1.txBytesPerSec)) }
+        // Publish timestamped points only while a native surface is visible.
+        let points = liveTrend.recordedPoints
+        if liveTrendPoints != points { liveTrendPoints = points }
 
         if reconciledQuota != reconciled {
             reconciledQuota = reconciled
         }
 
-        if let remDl = reconciled.download.conservativeRemainingBytes {
-            let rawForecast = TrafficPredictor.forecastTimeToQuota(remainingBytes: remDl, samples: throughputHistory)
+        if let remDl = reconciled.download.conservativeRemainingBytes,
+           let localHorizon = tracker.secondsUntilLocalDayEnds(after: now) {
+            let rawForecast = TrafficPredictor.forecastTimeToQuota(
+                remainingBytes: remDl, samples: throughputHistory.samples, secondsUntilLocalDayEnds: localHorizon
+            )
             // M2: Downgrade forecast confidence when local counters are stale lower-bound estimates
             if reconciled.download.isLowerBoundEstimate && (rawForecast.confidence == .high || rawForecast.confidence == .medium) {
                 forecast = ForecastResult(
                     estimatedSecondsToQuota: rawForecast.estimatedSecondsToQuota,
                     meanBytesPerSecond: rawForecast.meanBytesPerSecond,
                     confidence: .low,
-                    reason: "\(rawForecast.reason) (lower-bound stale local counter)"
+                    reason: "\(rawForecast.reason) (lower-bound stale local counter)",
+                    limit: rawForecast.limit
                 )
             } else {
                 forecast = rawForecast
             }
         } else {
-            forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "配額未設定或未知")
+            forecast = ForecastResult(estimatedSecondsToQuota: nil, meanBytesPerSecond: nil, confidence: .unknown, reason: "配額或本機帳本時窗未知")
         }
         anomaly = TrafficPredictor.detectSpikeAnomaly(
-            currentBytesPerSecond: newRxRate,
-            baselineSamples: Array(throughputHistory.dropLast())
+            currentBytesPerSecond: measuredScopeRxRate,
+            baselineSamples: Array(throughputHistory.samples.dropLast())
         )
 
         let hasVPN = summaries.contains(where: { $0.kind == .vpnTunnel && ($0.rxBytes > 0 || $0.txBytes > 0) })
@@ -746,13 +847,8 @@ public final class NetGuardViewModel {
     }
 
     public func loadHistoryAndRefreshProviders() async {
-        // R4.1: Migrate legacy v3.x ~/.nchu_traffic_state.json monotonically if present
-        await migrateLegacyStateIfPresent(force: false)
-        // CRITICAL: Load today's persisted SQLite totals BEFORE any write so restart never overwrites with (0, 0).
-        if !hasLoadedTodayFromSQLite {
-            await loadTodayLedgersFromSQLite()
-            hasLoadedTodayFromSQLite = true
-        }
+        guard !isPreparingForTermination else { return }
+        await checkpointLedger(immediate: true)
         await checkCrashRecoveryOnStartup()
         await probeNetworkQualityAndIdentity(includePing: activeVisibleSurfaces > 0)
         await reloadSQLiteHistory()
@@ -762,12 +858,31 @@ public final class NetGuardViewModel {
 
     /// Migrates legacy `~/.nchu_traffic_state.json` into SQLite monotonically via `LegacyTrafficState` (R4.1).
     public func migrateLegacyStateIfPresent(force: Bool = false) async {
+        guard !isPreparingForTermination else { return }
+        try? await historyMaintenance.perform(.importLegacy, work: {
+            await performLegacyMigration(force: force)
+        })
+    }
+
+    private func performLegacyMigration(force: Bool) async {
         guard let store else {
             if force {
                 statusBannerIsError = true
                 statusBannerMessage = t("SQLite 資料庫未就緒，無法匯入舊版資料。", "SQLite store unavailable; cannot migrate legacy data.")
             }
             return
+        }
+        if !force {
+            do {
+                let previouslySuppressed = UserDefaults.standard.bool(forKey: "netguard_legacy_migration_suppressed")
+                guard try await store.canAutomaticallyImportLegacyState(previouslySuppressed: previouslySuppressed) else { return }
+            } catch {
+                legacyMigrationStatus = t(
+                    "無法確認匯入設定，已略過自動匯入舊版紀錄。",
+                    "Could not verify the import setting. Automatic legacy import was skipped."
+                )
+                return
+            }
         }
         let legacyData: Data? = await Task.detached(priority: .utility) {
             let legacyURL = FileManager.default.homeDirectoryForCurrentUser
@@ -787,9 +902,8 @@ public final class NetGuardViewModel {
 
         do {
             let legacy = try JSONDecoder().decode(LegacyTrafficState.self, from: legacyData)
-            let suppressed = UserDefaults.standard.bool(forKey: "netguard_legacy_migration_suppressed")
             let alreadyMigratedDate = UserDefaults.standard.string(forKey: "netguard_legacy_migrated_date")
-            if !force && (suppressed || alreadyMigratedDate == legacy.date) {
+            if !force && alreadyMigratedDate == legacy.date {
                 return
             }
 
@@ -800,19 +914,14 @@ public final class NetGuardViewModel {
                 (QuotaScope.externalUnmetered.rawValue, snapshots[2])
             ]
 
-            var importedScopes = 0
-            for item in scopeMapping where (item.snap.rxBytes > 0 || item.snap.txBytes > 0) {
-                let row = DailyTrafficRow(
-                    dateKey: legacy.date,
-                    scope: item.scope,
-                    rxBytes: item.snap.rxBytes,
-                    txBytes: item.snap.txBytes
-                )
-                try await store.upsertDailyMonotonic(row)
-                importedScopes += 1
+            let rows = scopeMapping.filter { $0.snap.rxBytes > 0 || $0.snap.txBytes > 0 }.map { item in
+                DailyTrafficRow(dateKey: legacy.date, scope: item.scope,
+                                rxBytes: item.snap.rxBytes, txBytes: item.snap.txBytes)
             }
+            try await store.upsertDailyMonotonicBatch(rows)
+            let importedScopes = rows.count
 
-            UserDefaults.standard.set(false, forKey: "netguard_legacy_migration_suppressed")
+            // An explicit import does not restore the permission for future automatic imports.
             UserDefaults.standard.set(legacy.date, forKey: "netguard_legacy_migrated_date")
             let summary = t(
                 "已從舊版狀態檔遷移 \(legacy.date)（\(importedScopes) 個分類）",
@@ -846,6 +955,13 @@ public final class NetGuardViewModel {
 
     /// Prunes SQLite rows older than `retentionDays` and trims audit log to bounded retention (R4.5).
     public func applyRetentionPolicyNow() async {
+        guard !isPreparingForTermination else { return }
+        try? await historyMaintenance.perform(.pruneHistory, work: {
+            await performRetentionCleanup()
+        })
+    }
+
+    private func performRetentionCleanup() async {
         guard let store else {
             statusBannerIsError = true
             statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
@@ -856,8 +972,7 @@ public final class NetGuardViewModel {
         formatter.dateFormat = "yyyy-MM-dd"
         let cutoffKey = formatter.string(from: cutoffDate)
         do {
-            try await store.pruneOlderThan(cutoffDateKey: cutoffKey)
-            try await store.pruneAuditEvents(keepLatest: SQLiteTrafficStore.defaultMaxAuditEvents)
+            try await store.applyRetentionPolicy(cutoffDateKey: cutoffKey)
             appendEvent(
                 EventRecord(
                     id: UUID().uuidString,
@@ -882,38 +997,23 @@ public final class NetGuardViewModel {
         }
     }
 
-    /// Deletes all local traffic history and audit logs from SQLite and resets in-memory ledgers (R4.5).
+    /// Clears the SQLite ledger first. No live or unsaved state is reset if that transaction fails.
     public func deleteAllLocalDataNow() async {
-        guard let store, !isDeletingAllData else {
-            if store == nil {
-                statusBannerIsError = true
-                statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
-            }
+        guard !isPreparingForTermination else { return }
+        guard let store else {
+            statusBannerIsError = true
+            statusBannerMessage = t("SQLite 資料庫尚未初始化。", "SQLite store unavailable.")
             return
         }
-        isDeletingAllData = true
-        storageGeneration &+= 1
-        defer { isDeletingAllData = false }
         do {
-            // Reset in-memory tracker & ledgers BEFORE deleting SQLite so any interleaved persist sees generation bump & empty state
-            tracker.resetAll()
-            dailyHistoryRows.removeAll()
-            eventLog.removeAll()
-            scopeLedgers.removeAll()
-            lastObservedTrackerTotals.removeAll()
-            lastPersistedLedgers.removeAll()
-            activeScopeRxBytes = 0
-            activeScopeTxBytes = 0
-            physicalRxBytes = 0
-            physicalTxBytes = 0
-            unclassifiedTotalBytes = 0
-            try await store.deleteAllData()
-            // Suppress automatic legacy re-import on subsequent restarts (manual import still works)
-            UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
-            legacyMigrationStatus = nil
-            statusBannerIsError = false
-            statusBannerMessage = t("已清除所有本機 SQLite 流量與稽核紀錄。", "Deleted all local SQLite traffic history and audit logs.")
-            refreshNow()
+            try await historyMaintenance.perform(.eraseHistory, work: {
+                try await store.deleteAllData()
+            }, committed: {
+                finishLocalHistoryErase()
+            })
+        } catch LocalHistoryMaintenanceError.pendingWrites {
+            statusBannerIsError = true
+            statusBannerMessage = t("仍有本機資料正在儲存，未執行清除。請稍後重試。", "Local writes are still in progress. Nothing was erased; try again shortly.")
         } catch {
             statusBannerIsError = true
             statusBannerMessage = t(
@@ -923,19 +1023,55 @@ public final class NetGuardViewModel {
         }
     }
 
+    private func finishLocalHistoryErase() {
+        storageGeneration &+= 1
+        tracker.resetAll()
+        counterDayBoundary.reset()
+        eligibleQuotaNotices.removeAll()
+        acceptedQuotaTiersThisSession.removeAll()
+        crossDayUnassignedBytes = 0
+        eventLog.removeAll()
+        scopedLedger = ScopedDailyLedger()
+        lastObservedTrackerTotals.removeAll()
+        activeScopeRxBytes = 0
+        activeScopeTxBytes = 0
+        physicalRxBytes = 0
+        physicalTxBytes = 0
+        unclassifiedTotalBytes = 0
+        interfaceSummaries = []
+        throughputHistory.removeAll()
+        reconciledQuota = nil
+        forecast = nil
+        anomaly = nil
+        menuBarTitle = "—"
+        resetLiveTrafficTrend()
+        trafficHistory = .loaded(DailyTrafficHistory(
+            dateKeys: tracker.recentDateKeys(endingAt: Date(), limitDays: 14), rows: []
+        ))
+        // Keep the preference for older builds; the current SQLite erase already committed its durable marker.
+        UserDefaults.standard.set(true, forKey: "netguard_legacy_migration_suppressed")
+        legacyMigrationStatus = nil
+        ledgerPersistenceIssue = nil
+        statusBannerIsError = false
+        statusBannerMessage = t("已清除所有本機 SQLite 流量與稽核紀錄。", "Deleted all local SQLite traffic history and audit logs.")
+    }
+
     /// Queries NCHU Top 1000 & IP Blocklist when on campus IP (140.120.*) or explicitly requested (saves idle TLS overhead off-campus).
     /// Binds request-time `(ip, scope, dateKey)` BEFORE awaiting and discards stale responses if the network/day changed in-flight.
     public func refreshCampusProviders(manual: Bool = true) async {
         let reqIP = localIPv4
-        let reqScope = selectedProfileChoice.ledgerKey
-        let reqDateKey = Self.dayKeyFormatter.string(from: Date())
+        let detectedScope = detectedProfileChoice.quotaProfile.scope
+        let reqScope = detectedScope.rawValue
+        let reqGeneration = scopeAttribution.generation
+        let reqDateKey = tracker.dateKey(for: Date())
 
-        if reqIP.hasPrefix("140.120.") {
+        if reqIP.hasPrefix("140.120."), detectedScope == .dormWired || detectedScope == .campusWifi {
             let result = await campusProvider.fetchTop1000(targetIP: reqIP)
-            let nowDateKey = Self.dayKeyFormatter.string(from: Date())
+            let nowDateKey = tracker.dateKey(for: Date())
             // Discard stale response if network IP, scope, or local day changed while request was in-flight
             guard localIPv4 == reqIP,
-                  selectedProfileChoice.ledgerKey == reqScope,
+                  detectedProfileChoice.quotaProfile.scope.rawValue == reqScope,
+                  scopeAttribution.generation == reqGeneration,
                   nowDateKey == reqDateKey else {
                 return
             }
@@ -957,50 +1093,115 @@ public final class NetGuardViewModel {
         }
     }
 
-    private func ledgerKey(forInterface iface: String) -> String {
-        // Before first network probe completes, attribute to "unclassified" instead of externalUnmetered (R6)
-        guard primaryInterfaceName != "—" else {
-            return NetworkProfileChoice.unclassified.ledgerKey
-        }
-        if iface == primaryInterfaceName {
-            return selectedProfileChoice.ledgerKey
-        }
-        // R5/Multi-NIC: If a secondary physical interface was independently classified (e.g., simultaneous campus Wi-Fi
-        // alongside wired dorm), credit its own isolated scope ledger; otherwise isolate in unclassified.
-        if let mapped = interfaceScopeMap[iface] {
-            return mapped.rawValue
-        }
-        return NetworkProfileChoice.unclassified.ledgerKey
+    private func invalidateDetectedScopes() {
+        eligibleQuotaNotices.removeAll()
+        wifiLinkEvidence.clear()
+        scopeAttribution.invalidate()
+        classificationConfidence = .unknown
+        policyScopeFreshness = .unknown
+        latestPolicyDecision = nil
+        throughputHistory.removeAll()
+        reconciledQuota = nil
+        forecast = nil
+        anomaly = nil
+        clearCampusObservations()
+        applyDetectedLedger(.unclassified)
+        refreshNow()
     }
 
-    private func loadTodayLedgersFromSQLite() async {
-        guard !hasLoadedTodayFromSQLite && !isLoadingTodayFromSQLite, let store else { return }
-        isLoadingTodayFromSQLite = true
-        defer { isLoadingTodayFromSQLite = false }
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let todayKey = formatter.string(from: Date())
-        do {
-            let rows = try await store.fetchRowsForDate(todayKey)
-            for row in rows {
-                var cur = scopeLedgers[row.scope] ?? (0, 0)
-                // Restore monotonic floor without double-adding if already ahead (C6)
-                if cur.rx < row.rxBytes { cur.rx = row.rxBytes }
-                if cur.tx < row.txBytes { cur.tx = row.txBytes }
-                scopeLedgers[row.scope] = cur
-            }
-        } catch {
-            statusBannerIsError = true
-            statusBannerMessage = t(
-                "讀取今日 SQLite 紀錄失敗：\(error.localizedDescription)",
-                "Failed to load today's SQLite records: \(error.localizedDescription)"
-            )
+    private func invalidateWiFiAssociation(_ interface: String, refresh: Bool = true) {
+        let revokedScope = scopeAttribution.scope(for: interface)
+        eligibleQuotaNotices.removeAll { $0.scope == revokedScope }
+        wifiLinkEvidence.clear()
+        scopeAttribution.invalidate(interface: interface)
+        if primaryInterfaceName == interface {
+            classificationConfidence = .unknown
+            policyScopeFreshness = .unknown
+            latestPolicyDecision = nil
+            applyDetectedLedger(.unclassified)
+            clearCampusObservations()
         }
+        if primaryInterfaceName == interface || selectedProfileChoice == .nchuCampusWifi {
+            throughputHistory.removeAll()
+            reconciledQuota = nil
+            forecast = nil
+            anomaly = nil
+        }
+        if refresh { refreshNow() }
+    }
+
+    /// Only the user's explicit UI action creates the location authorization adapter.
+    public func requestWiFiIdentityAccess() {
+        if wifiIdentityPermission == nil {
+            wifiIdentityPermission = WiFiIdentityPermission { [weak self] status in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch status {
+                    case .pending:
+                        self.wifiIdentityPermissionMessage = self.t("請在 macOS 對話框選擇是否允許。", "Choose whether to allow access in the macOS dialog.")
+                    case .allowed:
+                        self.wifiPermissionAllowsEvidence = true
+                        self.wifiIdentityPermissionMessage = self.t("已允許辨識，正在重新確認連線。", "Wi-Fi identification allowed; checking the association again.")
+                        self.wifiAssociationChanged(self.discoveredWifiDevice)
+                    case .denied:
+                        self.wifiPermissionAllowsEvidence = false
+                        self.wifiIdentityPermissionMessage = self.t("未開啟辨識權限。可在系統設定的定位服務調整；資料不足時仍記為未分類。", "Wi-Fi identification is off. You can change Location Services in System Settings; traffic remains unclassified when evidence is unavailable.")
+                        self.wifiAssociationChanged(self.discoveredWifiDevice)
+                    }
+                }
+            }
+        }
+        wifiIdentityPermission?.request()
+    }
+
+    private func wifiAssociationChanged(_ changedInterface: String?) {
+        if let interface = changedInterface ?? discoveredWifiDevice {
+            invalidateWiFiAssociation(interface)
+        } else {
+            invalidateDetectedScopes()
+        }
+        // One association may emit separate link, SSID and BSSID events.
+        pendingWiFiRefresh?.cancel()
+        pendingWiFiRefresh = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            guard let self else { return }
+            await self.probeNetworkQualityAndIdentity(includePing: false)
+        }
+    }
+
+    private func checkWiFiIdentityOnly() async {
+        guard !checkingWiFiIdentity, let wifi = discoveredWifiDevice else { return }
+        checkingWiFiIdentity = true
+        defer { checkingWiFiIdentity = false }
+        let generation = scopeAttribution.generation
+        let identifier = await WiFiLinkMonitor.identifier(for: wifi)
+        guard generation == scopeAttribution.generation, discoveredWifiDevice == wifi else { return }
+        let wasClassified = scopeAttribution.scope(for: wifi) != .unclassified
+        if wasClassified && wifiLinkEvidence.renew(
+            matching: identifier, at: ProcessInfo.processInfo.systemUptime, maxAge: Self.wifiEvidenceLifetimeSeconds
+        ) { return }
+        if wasClassified { invalidateWiFiAssociation(wifi) }
+        if identifier != nil { await probeNetworkQualityAndIdentity(includePing: false) }
+    }
+
+    private func clearCampusObservations() {
+        providerObservation = nil
+        providerObservationScope = nil
+        providerObservationIP = nil
+        providerObservationDateKey = nil
+        blockStatus = nil
+        blockStatusIP = nil
+        blockStatusDateKey = nil
+    }
+
+    private func loadAuditHistoryFromSQLite() async {
+        guard let store else { return }
+        let generation = storageGeneration
 
         // A6: Isolate audit log loading so a single corrupt audit row never blocks today's traffic ledger restoration
         do {
             let recentEvents = try await store.fetchRecentAuditEvents(limit: 50)
+            guard generation == storageGeneration, !isDeletingAllData else { return }
             if !recentEvents.isEmpty {
                 let existingIDs = Set(eventLog.map(\.id))
                 let merged = recentEvents.filter { !existingIDs.contains($0.id) }
@@ -1017,29 +1218,27 @@ public final class NetGuardViewModel {
                 "Failed to load audit events: \(error.localizedDescription)"
             )
         }
-        await refreshAsync()
     }
 
     private func appendEvent(_ event: EventRecord) {
+        guard !isDeletingAllData else { return }
         eventLog.insert(event, at: 0)
         if eventLog.count > maxEventLogSize {
             eventLog.removeLast(eventLog.count - maxEventLogSize)
         }
-        if let store {
-            let gen = storageGeneration
+        if let store, historyMaintenance.beginWrite() {
+            let generation = storageGeneration
             Task {
-                guard await MainActor.run(body: { !self.isDeletingAllData && self.storageGeneration == gen }) else { return }
+                defer { historyMaintenance.endWrite() }
                 do {
                     try await store.appendAuditEvent(event)
                 } catch {
-                    await MainActor.run {
-                        guard self.storageGeneration == gen else { return }
-                        self.statusBannerIsError = true
-                        self.statusBannerMessage = self.t(
-                            "寫入稽核事件失敗：\(error.localizedDescription)",
-                            "Failed to persist audit event: \(error.localizedDescription)"
-                        )
-                    }
+                    guard storageGeneration == generation, !isDeletingAllData else { return }
+                    statusBannerIsError = true
+                    statusBannerMessage = t(
+                        "寫入稽核事件失敗：\(error.localizedDescription)",
+                        "Failed to persist audit event: \(error.localizedDescription)"
+                    )
                 }
             }
         }
@@ -1047,9 +1246,20 @@ public final class NetGuardViewModel {
 
     /// Probes default interface, IPv4, gateway, DNS, and (when UI is visible) Ping/Jitter/Loss using timeout-bounded subprocesses (C2).
     public func probeNetworkQualityAndIdentity(includePing: Bool = true) async {
+        let observation = scopeAttribution.beginProbe()
         func runBounded(_ path: String, _ args: [String], timeout: TimeInterval = 5.0) async -> String {
-            (try? await BoundedSubprocess.run(path, arguments: args, timeoutSeconds: timeout).stdout) ?? ""
+            guard let result = try? await BoundedSubprocess.run(path, arguments: args, timeoutSeconds: timeout),
+                  result.exitCode == 0 else { return "" }
+            return result.stdout
         }
+
+        if discoveredWifiDevice == nil {
+            discoveredWifiDevice = try? await networkAdapter.discoverWiFiDeviceName()
+        }
+        let wifiDev = discoveredWifiDevice
+        let wifiBefore: String?
+        if let wifiDev { wifiBefore = await WiFiLinkMonitor.identifier(for: wifiDev) }
+        else { wifiBefore = nil }
 
         // 1. Default route -> interface & gateway
         let routeOut = await runBounded("/sbin/route", ["-n", "get", "default"], timeout: 4.0)
@@ -1064,11 +1274,7 @@ public final class NetGuardViewModel {
             }
         }
 
-        // 2. Discover Wi-Fi BSD device & local IPv4
-        if discoveredWifiDevice == nil {
-            discoveredWifiDevice = try? await networkAdapter.discoverWiFiDeviceName()
-        }
-        let wifiDev = discoveredWifiDevice ?? "en0"
+        // 2. Read the default interface's IPv4.
         var ip = "—"
         if iface != "—" {
             let ipOut = await runBounded("/usr/sbin/ipconfig", ["getifaddr", iface], timeout: 3.0)
@@ -1103,6 +1309,7 @@ public final class NetGuardViewModel {
 
         // Optional Wi-Fi SSID (gracefully nil if macOS redacts or Wi-Fi is off)
         let wifiSSID: String? = await {
+            guard let wifiDev else { return nil }
             let out = await runBounded("/usr/sbin/networksetup", ["-getairportnetwork", wifiDev], timeout: 2.5)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if out.hasPrefix("Current Wi-Fi Network:") {
@@ -1124,55 +1331,14 @@ public final class NetGuardViewModel {
             if pingRes.averageLatencyMs == nil && gw != "—" {
                 pingRes = await probePing(target: gw)
             }
-            lastPingAt = Date()
         }
 
         let info = (iface: iface, ip: ip, gw: gw, dns: dnsList, ping: pingRes.averageLatencyMs, jitter: pingRes.jitterMs, loss: pingRes.packetLossPercent)
 
-        let ipChanged = (localIPv4 != info.ip && localIPv4 != "—")
-        let gwChanged = (defaultGateway != info.gw && defaultGateway != "—")
-        primaryInterfaceName = info.iface
-        localIPv4 = info.ip
-        defaultGateway = info.gw
-        dnsServers = info.dns
-
-        if ipChanged || gwChanged {
-            providerObservation = nil
-            providerObservationScope = nil
-            providerObservationIP = nil
-            providerObservationDateKey = nil
-            blockStatus = nil
-            blockStatusIP = nil
-            blockStatusDateKey = nil
-            // Reset sticky manual override & stale ping metrics on network change
-            hasManualProfileOverride = false
-            if !includePing {
-                pingLatencyMs = nil
-                pingJitterMs = nil
-                packetLossPercent = nil
-                linkQualityScore = nil
-                lastPingAt = nil
-            }
-        }
-
-        if includePing {
-            pingLatencyMs = info.ping
-            pingJitterMs = info.jitter
-            packetLossPercent = info.loss
-            let probeSample = LinkProbeSample(
-                interfaceName: info.iface,
-                reachable: info.ping != nil,
-                latencyMs: info.ping,
-                packetLossRatio: (info.loss ?? 100.0) / 100.0,
-                probeBytesUsed: 192,
-                sampledAt: Date()
-            )
-            linkQualityScore = qualityEvaluator.score(probeSample)
-        }
-
         // R5: Evidence-based primary interface classification (confirmed vs inferred)
-        let primaryClassification = NetworkClassifier.classify(
-            InterfaceIdentityInput(
+        let primaryClassification = wifiDev == nil
+            ? NetworkClassificationResult(scope: .unclassified, confidence: .unknown, reason: "Wi-Fi device not identified")
+            : NetworkClassifier.classify(InterfaceIdentityInput(
                 interfaceName: info.iface,
                 isWifiInterface: info.iface == wifiDev,
                 ipv4: info.ip == "—" ? nil : info.ip,
@@ -1180,30 +1346,16 @@ public final class NetGuardViewModel {
                 dnsServers: dnsList,
                 dnsSearchDomains: dnsDomains,
                 wifiSSID: info.iface == wifiDev ? wifiSSID : nil
-            )
-        )
-        classificationConfidence = primaryClassification.confidence
-
-        if !hasManualProfileOverride {
-            let inferred: NetworkProfileChoice
-            switch primaryClassification.scope {
-            case .dormWired: inferred = .nchuDormWired
-            case .campusWifi: inferred = .nchuCampusWifi
-            case .externalUnmetered: inferred = .externalUnmetered
-            case .unclassified: inferred = .unclassified
-            }
-            if selectedProfileChoice != inferred {
-                isApplyingAutoClassification = true
-                selectedProfileChoice = inferred
-                isApplyingAutoClassification = false
-            }
-        }
-
+            ))
         // Independently classify active secondary physical NICs using tracker.summaries() (always populated even when UI is hidden!)
         // and pass empty DNS lists so primary interface's /etc/resolv.conf never leaks onto a secondary interface.
+        guard observation == scopeAttribution.generation else { return }
         var nextScopeMap: [String: QuotaScope] = [:]
+        if InterfaceClassifier.classify(info.iface).isCountedInPhysicalTotal {
+            nextScopeMap[info.iface] = primaryClassification.scope
+        }
         let secondaryPhysicals = tracker.summaries().values
-            .filter { $0.kind.isCountedInPhysicalTotal && $0.interfaceName != info.iface }
+            .filter { wifiDev != nil && $0.kind.isCountedInPhysicalTotal && $0.interfaceName != info.iface }
             .map(\.interfaceName)
         for secName in secondaryPhysicals {
             let secIP = await runBounded("/usr/sbin/ipconfig", ["getifaddr", secName], timeout: 2.0)
@@ -1225,7 +1377,59 @@ public final class NetGuardViewModel {
                 nextScopeMap[secName] = secResult.scope
             }
         }
-        interfaceScopeMap = nextScopeMap
+        if let wifiDev {
+            let wifiAfter = await WiFiLinkMonitor.identifier(for: wifiDev)
+            guard observation == scopeAttribution.generation else { return }
+            if wifiLinkEvidence.bind(before: wifiBefore, after: wifiAfter, at: ProcessInfo.processInfo.systemUptime) {
+                if wifiPermissionAllowsEvidence {
+                    wifiIdentityPermissionMessage = t("已取得目前 Wi-Fi 的本機辨識資料。", "Local Wi-Fi identity is available for this association.")
+                }
+            } else {
+                nextScopeMap.removeValue(forKey: wifiDev)
+                if wifiPermissionAllowsEvidence {
+                    wifiIdentityPermissionMessage = t("系統尚未提供基地台身分；目前 Wi-Fi 流量暫記未分類。", "Access-point identity is unavailable; Wi-Fi traffic is temporarily unclassified.")
+                }
+            }
+        }
+        guard scopeAttribution.publish(nextScopeMap, for: observation) else { return }
+        let identityChanged = primaryInterfaceName != info.iface || localIPv4 != info.ip || defaultGateway != info.gw
+        if identityChanged {
+            scopeAttribution.clearIntervalBaseline()
+            clearCampusObservations()
+            policyScopeFreshness = .unknown
+            latestPolicyDecision = nil
+            throughputHistory.removeAll()
+            if !includePing {
+                pingLatencyMs = nil
+                pingJitterMs = nil
+                packetLossPercent = nil
+                linkQualityScore = nil
+                lastPingAt = nil
+            }
+        }
+        primaryInterfaceName = info.iface
+        localIPv4 = info.ip
+        defaultGateway = info.gw
+        dnsServers = info.dns
+        classificationConfidence = nextScopeMap[info.iface] == nil ? .unknown : primaryClassification.confidence
+        switch scopeAttribution.scope(for: info.iface) {
+        case .dormWired: applyDetectedLedger(.nchuDormWired)
+        case .campusWifi: applyDetectedLedger(.nchuCampusWifi)
+        case .externalUnmetered: applyDetectedLedger(.externalUnmetered)
+        case .unclassified: applyDetectedLedger(.unclassified)
+        }
+
+        if includePing {
+            lastPingAt = Date()
+            pingLatencyMs = info.ping
+            pingJitterMs = info.jitter
+            packetLossPercent = info.loss
+            let probeSample = LinkProbeSample(
+                interfaceName: info.iface, reachable: info.ping != nil, latencyMs: info.ping,
+                packetLossRatio: (info.loss ?? 100.0) / 100.0, probeBytesUsed: 192, sampledAt: Date()
+            )
+            linkQualityScore = qualityEvaluator.score(probeSample)
+        }
         refreshNow()
     }
 
@@ -1279,23 +1483,25 @@ public final class NetGuardViewModel {
 
     public func refreshCampusBlocklist() async {
         let reqIP = localIPv4
+        let generation = scopeAttribution.generation
         let ipArg = reqIP == "—" ? nil : reqIP
-        let reqDateKey = Self.dayKeyFormatter.string(from: Date())
+        let reqDateKey = tracker.dateKey(for: Date())
         let status = await campusProvider.fetchBlocklist(targetIP: ipArg)
-        let nowDateKey = Self.dayKeyFormatter.string(from: Date())
+        let nowDateKey = tracker.dateKey(for: Date())
         // Discard stale blocklist result if IP or day changed while request was in-flight
-        guard localIPv4 == reqIP, nowDateKey == reqDateKey else {
+        guard localIPv4 == reqIP, scopeAttribution.generation == generation, nowDateKey == reqDateKey else {
             return
         }
         blockStatus = status
         blockStatusIP = reqIP
         blockStatusDateKey = reqDateKey
+        let currentlyBlocked = status.freshness == .fresh && status.isBlocked
         appendEvent(
             EventRecord(
                 id: UUID().uuidString,
                 timestamp: Date(),
                 category: .security,
-                reason: "Campus blocklist check: \(status.freshness.rawValue)\(status.isBlocked ? " (BLOCKED)" : "")",
+                reason: "Campus blocklist check: \(status.freshness.rawValue)\(currentlyBlocked ? " (BLOCKED)" : "")",
                 outcome: status.freshness == .fresh ? .succeeded : .unknown
             )
         )
@@ -1319,12 +1525,23 @@ public final class NetGuardViewModel {
             statusBannerMessage = t("SQLite 資料庫尚未初始化，無法匯出 CSV。", "SQLite database unavailable; cannot export CSV.")
             return
         }
+        let generation = storageGeneration
+        let keys = tracker.recentDateKeys(endingAt: Date(), limitDays: 365)
+        guard !isDeletingAllData, let start = keys.first, let end = keys.last else { return }
         do {
-            let csv = try await store.exportDailyCSV(limitDays: 365)
+            let csv = try await store.exportDailyCSV(in: start...end)
+            guard generation == storageGeneration, !isDeletingAllData else { return }
+            guard let csv else {
+                statusBannerIsError = false
+                statusBannerMessage = t("近 365 日沒有可匯出的流量紀錄，未更動剪貼簿。", "No traffic rows in the last 365 days. The clipboard was not changed.")
+                return
+            }
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(csv, forType: .string)
-            statusBannerIsError = false
-            statusBannerMessage = t("已複製近 365 日流量 CSV 至剪貼簿。", "Copied 365-day traffic CSV to clipboard.")
+            let copied = NSPasteboard.general.setString(csv, forType: .string)
+            statusBannerIsError = !copied
+            statusBannerMessage = copied
+                ? t("已複製近 365 個日曆日內的流量紀錄。", "Copied saved traffic rows from the last 365 calendar days.")
+                : t("無法將流量 CSV 寫入剪貼簿。", "Could not write the traffic CSV to the clipboard.")
         } catch {
             statusBannerIsError = true
             statusBannerMessage = t(
@@ -1693,12 +1910,14 @@ public final class NetGuardViewModel {
     /// Respects `dryRunOnly`, `automationAuthorized`, Safe Mode, and a 5-minute cooldown.
     public func evaluateAutomatedFailoverIfNeeded() async {
         guard autoFailoverEnabled,
+              policyScopeFreshness == .fresh,
               !isInSafeMode,
               !isRunningAutomationStep,
               let decision = latestPolicyDecision,
               decision.actionKind == .reorderServices else {
             return
         }
+        let generation = scopeAttribution.generation
         let now = Date()
         if let lastAttempt = lastAutoFailoverAttemptAt, now.timeIntervalSince(lastAttempt) < 300.0 {
             return
@@ -1795,6 +2014,7 @@ public final class NetGuardViewModel {
                 return
             }
 
+            guard generation == scopeAttribution.generation, policyScopeFreshness == .fresh, autoFailoverEnabled else { return }
             let effectiveDryRun = dryRunOnly || !automationAuthorized
             let action = NetworkAction(
                 id: decision.id,
@@ -1825,81 +2045,250 @@ public final class NetGuardViewModel {
         }
     }
 
-    private func persistTodayToSQLite() async {
-        guard hasLoadedTodayFromSQLite, !isDeletingAllData, let store else { return }
-        let gen = storageGeneration
-        let snapshotLedgers = scopeLedgers
-        let todayKey = Self.dayKeyFormatter.string(from: Date())
-        var wroteAny = false
-        do {
-            for (scopeKey, totals) in snapshotLedgers where (totals.rx > 0 || totals.tx > 0) {
-                guard !isDeletingAllData && gen == storageGeneration else { return }
-                if let prev = lastPersistedLedgers[scopeKey], prev.rx == totals.rx && prev.tx == totals.tx {
-                    continue
+    public func setQuotaNoticesEnabled(_ enabled: Bool) async {
+        guard !quotaNoticePermissionPending else { return }
+        if enabled {
+            quotaNoticePermissionPending = true
+            defer { quotaNoticePermissionPending = false }
+            do {
+                guard try await QuotaAlertCenter.requestPermission() else {
+                    quotaNoticeStatus = t("未獲 macOS 通知允許，可在系統設定調整。", "macOS notification permission is off. You can change it in System Settings.")
+                    return
                 }
-                let row = DailyTrafficRow(
-                    dateKey: todayKey,
-                    scope: scopeKey,
-                    rxBytes: totals.rx,
-                    txBytes: totals.tx
+                quotaNoticesEnabled = true
+                UserDefaults.standard.set(true, forKey: "netguard_enable_local_quota_notices")
+                quotaNoticeStatus = nil
+                lastQuotaNoticeCheckUptime = 0
+                refreshNow()
+            } catch {
+                quotaNoticeStatus = t("無法確認通知權限。", "Could not confirm notification permission.")
+            }
+        } else {
+            quotaNoticesEnabled = false
+            UserDefaults.standard.set(false, forKey: "netguard_enable_local_quota_notices")
+            eligibleQuotaNotices.removeAll()
+            quotaNoticeStatus = nil
+        }
+    }
+
+    /// Called only by the test-notification button. Does not inspect or alter the usage watermark.
+    public func previewQuotaNotice() async {
+        guard quotaNoticesEnabled, !quotaNoticePreviewPending, !isPreparingForTermination else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if let previous = lastQuotaNoticePreviewUptime, uptime - previous < 5 { return }
+        lastQuotaNoticePreviewUptime = uptime
+        quotaNoticePreviewPending = true
+        defer { quotaNoticePreviewPending = false }
+        guard await QuotaAlertCenter.allowsScheduling() else {
+            quotaNoticeStatus = t("macOS 沒有允許通知，未排入測試通知。", "macOS notification permission is off; preview not scheduled.")
+            return
+        }
+        guard quotaNoticesEnabled, !isPreparingForTermination else { return }
+        do {
+            try await QuotaAlertCenter.enqueue(
+                id: "quota.v1.preview",
+                title: t("NetGuard 測試通知", "NetGuard test notification"),
+                body: t("這是你要求的預覽，不代表已達用量門檻。", "Requested preview only; it does not indicate that a quota threshold was reached.")
+            )
+            quotaNoticeStatus = t(
+                "macOS 已接受測試通知。如果沒看到橫幅，請檢查通知樣式或專注模式。",
+                "macOS accepted the preview. If no banner appears, check notification style and Focus."
+            )
+        } catch {
+            quotaNoticeStatus = t("無法排入測試通知。", "Could not schedule the test notification.")
+        }
+    }
+
+    private func quotaCandidateStillApplies(_ candidate: QuotaNotificationCandidate, generation: UInt64) -> Bool {
+        quotaNoticesEnabled && !isDeletingAllData && !isPreparingForTermination &&
+            generation == storageGeneration &&
+            candidate.dayKey == tracker.dateKey(for: Date()) &&
+            eligibleQuotaNotices.contains(where: { $0.laneID == candidate.laneID && $0.percent >= candidate.percent })
+    }
+
+    private func deliverQuotaNotices() async {
+        guard !deliveringQuotaNotices, quotaNoticesEnabled, !isPreparingForTermination, !isDeletingAllData, let store else { return }
+        let candidates = eligibleQuotaNotices.filter { $0.isNew(after: acceptedQuotaTiersThisSession[$0.laneID] ?? 0) }
+        guard !candidates.isEmpty else { return }
+        deliveringQuotaNotices = true
+        defer { deliveringQuotaNotices = false }
+        let generation = storageGeneration
+        guard await QuotaAlertCenter.allowsScheduling() else {
+            quotaNoticeStatus = t("macOS 未允許用量提醒，目前未送出。", "macOS is not allowing quota alerts; no alert was scheduled.")
+            return
+        }
+        let existing = await QuotaAlertCenter.existingRequestIDs()
+        for candidate in candidates where quotaCandidateStillApplies(candidate, generation: generation) {
+            do {
+                let persisted = try await store.acceptedQuotaNotificationLevel(for: candidate)
+                guard quotaCandidateStillApplies(candidate, generation: generation) else { continue }
+                let recovered = QuotaNotificationPlanner.tiers.first {
+                    existing.contains("\(candidate.laneID).\($0)")
+                } ?? 0
+                let accepted = max(persisted, recovered)
+                if accepted > 0 { acceptedQuotaTiersThisSession[candidate.laneID] = accepted }
+                if recovered > persisted {
+                    try await saveQuotaNotice(store, candidate: candidate, level: recovered)
+                }
+                guard candidate.isNew(after: accepted), quotaCandidateStillApplies(candidate, generation: generation) else { continue }
+                let scope = candidate.scope == .dormWired ? t("有線宿網", "Wired dorm") : t("校園 Wi-Fi", "Campus Wi-Fi")
+                let direction = candidate.direction == .download ? t("下載", "download") : t("上傳", "upload")
+                try await QuotaAlertCenter.enqueue(
+                    id: candidate.requestID,
+                    title: t("本機用量提醒", "Local usage alert"),
+                    body: t(
+                        "\(scope)\(direction)已記錄用量達參考門檻的 \(candidate.percent)%。並非校方帳單。",
+                        "\(scope) \(direction) reached \(candidate.percent)% of the local reminder threshold. Not a campus billing measurement."
+                    )
                 )
-                try await store.upsertDailyMonotonic(row)
-                lastPersistedLedgers[scopeKey] = totals
+                guard storageGeneration == generation, !isDeletingAllData else { continue }
+                acceptedQuotaTiersThisSession[candidate.laneID] = candidate.percent
+                // Record OS acceptance, not a banner/display claim.
+                try await saveQuotaNotice(store, candidate: candidate)
+                if generation == storageGeneration, !isDeletingAllData { quotaNoticeStatus = nil }
+            } catch {
+                if generation == storageGeneration, !isDeletingAllData {
+                    quotaNoticeStatus = t("無法確認提醒或保存提醒紀錄。", "Could not confirm the alert or save its history.")
+                }
+            }
+        }
+    }
+
+    private func saveQuotaNotice(_ store: SQLiteTrafficStore, candidate: QuotaNotificationCandidate, level: Int? = nil) async throws {
+        guard historyMaintenance.beginWrite() else { return }
+        defer { historyMaintenance.endWrite() }
+        try await store.recordQuotaNotificationAccepted(candidate, level: level)
+    }
+
+    /// Quiesce sampling, drain an in-flight writer, and checkpoint one final sample.
+    /// The app delegate independently bounds the time spent waiting for this work.
+    public func finishLedgerBeforeTermination() async -> Bool {
+        isPreparingForTermination = true
+        timerTask?.cancel()
+        while isSamplingInFlight || checkpointSchedule.isInFlight || isLocalHistoryMaintenanceBusy {
+            do { try await Task.sleep(for: .milliseconds(30)) } catch { return false }
+        }
+        guard !Task.isCancelled else { return false }
+        await refreshAsync()
+        guard !Task.isCancelled else { return false }
+        return await checkpointLedger(immediate: true, duringTermination: true)
+    }
+
+    @discardableResult
+    private func checkpointLedger(immediate: Bool = false, duringTermination: Bool = false) async -> Bool {
+        guard !isPreparingForTermination || duringTermination else { return false }
+        guard !isDeletingAllData, checkpointSchedule.begin(at: ProcessInfo.processInfo.systemUptime, immediate: immediate) else {
+            return false
+        }
+        var outcome: LedgerCheckpointSchedule.Outcome = .deferred
+        defer { checkpointSchedule.finish(at: ProcessInfo.processInfo.systemUptime, outcome: outcome) }
+
+        if !canRestoreLedger {
+            do {
+                let dbURL = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Application Support/NCHUNetGuard/netguard.sqlite")
+                let opened = try await SQLiteTrafficStore.openForCheckpoint(path: dbURL.path)
+                guard (!isPreparingForTermination || duringTermination), !Task.isCancelled else { return false }
+                store = opened
+                // Migration can add stored history; finish before merging any session deltas.
+                // A final save should not start an unrelated legacy import.
+                if !duringTermination { await migrateLegacyStateIfPresent(force: false) }
+                canRestoreLedger = true
+                if !duringTermination {
+                    await refreshAsync()
+                    await loadAuditHistoryFromSQLite()
+                }
+            } catch {
+                outcome = .failed
+                ledgerPersistenceIssue = t(
+                    "無法開啟 SQLite 歷史資料庫：\(error.localizedDescription)",
+                    "Could not open the SQLite traffic database: \(error.localizedDescription)"
+                )
+                return false
+            }
+        }
+        guard (!isPreparingForTermination || duringTermination), !Task.isCancelled else { return false }
+        outcome = await persistLedgersToSQLite()
+        if outcome == .saved || outcome == .morePending { ledgerPersistenceIssue = nil }
+        return outcome == .saved
+    }
+
+    private func persistLedgersToSQLite() async -> LedgerCheckpointSchedule.Outcome {
+        guard canRestoreLedger, !isPersistingInFlight, let store, historyMaintenance.beginWrite() else { return .deferred }
+        isPersistingInFlight = true
+        defer {
+            isPersistingInFlight = false
+            historyMaintenance.endWrite()
+        }
+        let generation = storageGeneration
+        var hadError = false
+
+        for dateKey in scopedLedger.datesToRestore {
+            do {
+                let rows = try await store.fetchRowsForDate(dateKey)
+                guard generation == storageGeneration, !isDeletingAllData else { return .deferred }
+                let base = Dictionary(uniqueKeysWithValues: rows.map {
+                    ($0.scope, ScopedTrafficBytes(rx: $0.rxBytes, tx: $0.txBytes))
+                })
+                scopedLedger.restore(dateKey: dateKey, base: base)
+            } catch {
+                hadError = true
+                guard generation == storageGeneration else { return .deferred }
+                ledgerPersistenceIssue = t(
+                    "讀取 SQLite 流量紀錄失敗（\(dateKey)）：\(error.localizedDescription)",
+                    "Failed to restore SQLite traffic for \(dateKey): \(error.localizedDescription)"
+                )
+            }
+        }
+
+        var wroteAny = false
+        for write in scopedLedger.pendingWrites {
+            do {
+                guard generation == storageGeneration, !isDeletingAllData else { return .deferred }
+                let rows = write.totals.map { scope, totals in
+                    DailyTrafficRow(dateKey: write.dateKey, scope: scope, rxBytes: totals.rx, txBytes: totals.tx)
+                }
+                try await store.upsertDailyMonotonicBatch(rows)
+                guard generation == storageGeneration, !isDeletingAllData else { return .deferred }
+                scopedLedger.acknowledge(write)
                 wroteAny = true
-            }
-        } catch {
-            guard gen == storageGeneration else { return }
-            statusBannerIsError = true
-            statusBannerMessage = t(
-                "寫入 SQLite 今日流量失敗：\(error.localizedDescription)",
-                "Failed to persist today's SQLite traffic: \(error.localizedDescription)"
-            )
-        }
-        guard wroteAny && !isDeletingAllData && gen == storageGeneration && activeVisibleSurfaces > 0 else { return }
-        await reloadSQLiteHistory()
-    }
-
-    private func persistRolledOverLedgers(dateKey: String, ledgers: [String: (rx: UInt64, tx: UInt64)]) async {
-        guard !isDeletingAllData, let store else { return }
-        let gen = storageGeneration
-        do {
-            for (scopeKey, totals) in ledgers where (totals.rx > 0 || totals.tx > 0) {
-                guard !isDeletingAllData && gen == storageGeneration else { return }
-                let row = DailyTrafficRow(
-                    dateKey: dateKey,
-                    scope: scopeKey,
-                    rxBytes: totals.rx,
-                    txBytes: totals.tx
+            } catch {
+                hadError = true
+                guard generation == storageGeneration else { return .deferred }
+                ledgerPersistenceIssue = t(
+                    "寫入 SQLite 流量失敗（\(write.dateKey)）：\(error.localizedDescription)",
+                    "Failed to persist SQLite traffic for \(write.dateKey): \(error.localizedDescription)"
                 )
-                try await store.upsertDailyMonotonic(row)
             }
-        } catch {
-            guard gen == storageGeneration else { return }
-            statusBannerIsError = true
-            statusBannerMessage = t(
-                "寫入跨日流量結算失敗：\(error.localizedDescription)",
-                "Failed to persist rolled-over daily traffic: \(error.localizedDescription)"
-            )
         }
-        guard !isDeletingAllData && gen == storageGeneration else { return }
-        await reloadSQLiteHistory()
+        if (wroteAny || ledgerPersistenceIssue != nil) && activeVisibleSurfaces > 0 && !isPreparingForTermination {
+            await reloadSQLiteHistory()
+        }
+        if hadError { return .failed }
+        return scopedLedger.pendingWrites.isEmpty && scopedLedger.datesToRestore.isEmpty ? .saved : .morePending
     }
 
-    private func reloadSQLiteHistory() async {
-        guard let store else { return }
+    public func reloadSQLiteHistory() async {
+        guard !isDeletingAllData, !isPreparingForTermination else { return }
+        let keys = tracker.recentDateKeys(endingAt: Date(), limitDays: 14)
+        guard let store, let start = keys.first, let end = keys.last else {
+            trafficHistory = .unavailable
+            return
+        }
+        historyRequest &+= 1
+        let request = historyRequest
+        let generation = storageGeneration
         do {
-            let rows = try await store.fetchRecentDays(limitDays: 14)
-            dailyHistoryRows = rows.reversed()
+            let rows = try await store.fetchDailyRows(in: start...end)
+            guard generation == storageGeneration, request == historyRequest, !isDeletingAllData else { return }
+            trafficHistory = .loaded(DailyTrafficHistory(dateKeys: keys, rows: rows))
         } catch {
-            statusBannerIsError = true
-            statusBannerMessage = t(
-                "讀取 SQLite 歷史趨勢失敗：\(error.localizedDescription)",
-                "Failed to load SQLite history: \(error.localizedDescription)"
-            )
+            guard generation == storageGeneration, request == historyRequest, !isDeletingAllData else { return }
+            trafficHistory = .unavailable
         }
     }
 
-    private func updateMenuBarImage(rxRate: Double, txRate: Double, quotaTitle: String, forceNotify: Bool = false) {
+    private func updateMenuBarImage(quotaTitle: String, forceNotify: Bool = false) {
         switch menuBarStyle {
         case .compactQuota:
             if menuBarImage != nil { menuBarImage = nil }
@@ -1907,9 +2296,7 @@ public final class NetGuardViewModel {
             onMenuBarVisualUpdate?(.compactQuota, quotaTitle, nil)
         case .sparklineSpeed:
             if let rendered = MenuBarSparklineRenderer.renderIfChanged(
-                points: sparklineBuffer,
-                txBytesPerSec: txRate,
-                rxBytesPerSec: rxRate,
+                trend: liveTrend,
                 quotaLabel: nil,
                 previousSignature: forceNotify ? nil : lastSparklineSignature
             ) {
@@ -1919,9 +2306,7 @@ public final class NetGuardViewModel {
             }
         case .sparklineSpeedAndQuota:
             if let rendered = MenuBarSparklineRenderer.renderIfChanged(
-                points: sparklineBuffer,
-                txBytesPerSec: txRate,
-                rxBytesPerSec: rxRate,
+                trend: liveTrend,
                 quotaLabel: quotaTitle,
                 previousSignature: forceNotify ? nil : lastSparklineSignature
             ) {
@@ -1943,6 +2328,15 @@ public final class NetGuardViewModel {
         } else {
             return "\(bytes) B"
         }
+    }
+
+    func liveRateText(_ bytesPerSecond: Double?) -> String {
+        bytesPerSecond.map { Self.formatBitsPerSec($0) } ?? t("未量測", "Not measured")
+    }
+
+    func interfaceRateText(_ name: String) -> String {
+        guard let rate = liveRateSnapshot.byInterface[name] else { return liveRateText(nil) }
+        return "\(liveRateText(rate.rxBytesPerSecond)) / \(liveRateText(rate.txBytesPerSecond))"
     }
 
     /// Formats throughput in kbps / Mbps matching the reference design.

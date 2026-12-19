@@ -149,14 +149,15 @@ public enum QuotaReconciler {
         localRxBytes: UInt64,
         localTxBytes: UInt64,
         localFreshness: DataFreshness,
-        provider: ProviderUsageObservation?
+        provider: ProviderUsageObservation?,
+        providerComparisonVerified: Bool = false
     ) -> ReconciledQuotaStatus {
         let providerFreshness = provider?.freshness ?? .unknown
         let providerListingState = provider?.listingState ?? .unavailable
-        // ONLY `.fresh` + `.exact` provider rows provide measured byte usage.
-        // `.notListed` means "below Top 1000 threshold", NEVER "0 bytes used / safe".
+        // A recognized row can be displayed as an observation without verifying that
+        // its identity, measurement window and byte boundary match the local ledger.
         let trustedProvider: ProviderUsageObservation? =
-            (provider?.freshness == .fresh && provider?.listingState == .exact) ? provider : nil
+            (providerComparisonVerified && provider?.freshness == .fresh && provider?.listingState == .exact) ? provider : nil
 
         let dl = evaluateDimension(
             limit: profile.downloadLimitBytes,

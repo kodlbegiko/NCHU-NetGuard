@@ -18,6 +18,10 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSLocationUsageDescription</key>
+    <string>只用來辨識目前 Wi-Fi 連線是否切換。NetGuard 不收集座標，也不儲存或上傳基地台識別碼。</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>只用來辨識目前 Wi-Fi 連線是否切換。NetGuard 不收集座標，也不儲存或上傳基地台識別碼。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

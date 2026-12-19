@@ -66,6 +66,8 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         var dailyTx: UInt64 = 0
         var rxRate: Double = 0
         var txRate: Double = 0
+        var presentInLatestBatch = true
+        var hasLiveRate = false
         var freshness: DataFreshness = .fresh
         var gapCount: Int = 0
         var resetCount: Int = 0
@@ -116,20 +118,22 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
     /// If `samples` is empty (e.g. underlying `sysctl` read failed), preserves daily accumulators,
     /// zeroes instantaneous rates, and marks tracked interfaces `.stale` so phantom speed never sticks.
     @discardableResult
-    public func ingest(_ samples: [RawInterfaceSample]) -> DailyTrafficArchive? {
+    public func ingest(_ samples: [RawInterfaceSample], at capturedAt: Date? = nil) -> DailyTrafficArchive? {
         lock.lock()
         defer { lock.unlock() }
-        guard let firstDate = samples.first?.capturedAt else {
+        let archive = (capturedAt ?? samples.first?.capturedAt).flatMap { rolloverIfNeededLocked(at: $0) }
+        guard !samples.isEmpty else {
             _lastSampleReadFailed = true
             for name in states.keys {
                 states[name]?.rxRate = 0
                 states[name]?.txRate = 0
                 states[name]?.freshness = .stale
+                states[name]?.presentInLatestBatch = false
+                states[name]?.hasLiveRate = false
             }
-            return nil
+            return archive
         }
         _lastSampleReadFailed = false
-        let archive = rolloverIfNeededLocked(at: firstDate)
 
         var seenNames = Set<String>()
         seenNames.reserveCapacity(samples.count)
@@ -142,8 +146,49 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         for name in states.keys where !seenNames.contains(name) {
             states[name]?.rxRate = 0
             states[name]?.txRate = 0
+            states[name]?.presentInLatestBatch = false
+            states[name]?.hasLiveRate = false
         }
         return archive
+    }
+
+    /// Live interval evidence is independent of the daily ledger's freshness.
+    /// An empty/incomplete physical measurement is nil; a measured idle interval is 0/0.
+    public func liveRates(includeInterfaces: Bool = true) -> LiveRateSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        var rates: [String: LiveTransferRate] = [:]
+        var rx = 0.0
+        var tx = 0.0
+        var hasPhysical = false
+        var complete = true
+        for (name, state) in states where state.presentInLatestBatch {
+            let physical = InterfaceClassifier.classify(name).isCountedInPhysicalTotal
+            hasPhysical = hasPhysical || physical
+            guard state.hasLiveRate else {
+                if physical { complete = false }
+                continue
+            }
+            if includeInterfaces {
+                rates[name] = LiveTransferRate(rxBytesPerSecond: state.rxRate, txBytesPerSecond: state.txRate)
+            }
+            if physical {
+                rx += state.rxRate
+                tx += state.txRate
+            }
+        }
+        let combined = hasPhysical && complete ? LiveTransferRate(rxBytesPerSecond: rx, txBytesPerSecond: tx) : nil
+        return LiveRateSnapshot(physical: combined, byInterface: rates)
+    }
+
+    /// Resume requires two observed counters for a current rate, but keeps daily byte accounting intact.
+    public func invalidateLiveRateContinuity() {
+        lock.lock()
+        defer { lock.unlock() }
+        for name in states.keys {
+            states[name]?.presentInLatestBatch = false
+            states[name]?.hasLiveRate = false
+        }
     }
 
     /// Clears all in-memory interface baselines, daily counters, and archived days so
@@ -223,12 +268,29 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
 
     // MARK: - Private
 
-    private func dateKey(for date: Date) -> String {
+    /// Shared calendar day key for the scope ledger and its persisted snapshots.
+    public func dateKey(for date: Date) -> String {
         let comps = calendar.dateComponents([.year, .month, .day], from: date)
         let y = comps.year ?? 1970
         let m = comps.month ?? 1
         let d = comps.day ?? 1
         return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+
+    /// Uses the exact calendar that owns the ledger dates, including daylight-saving boundaries.
+    public func secondsUntilLocalDayEnds(after date: Date) -> Double? {
+        guard let day = calendar.dateInterval(of: .day, for: date) else { return nil }
+        let remaining = day.end.timeIntervalSince(date)
+        return remaining.isFinite && remaining > 0 ? remaining : nil
+    }
+
+    /// Calendar dates in the same local calendar as this ledger, oldest first and including today.
+    public func recentDateKeys(endingAt date: Date, limitDays: Int) -> [String] {
+        guard limitDays > 0 else { return [] }
+        let end = calendar.startOfDay(for: date)
+        return (0..<limitDays).reversed().compactMap { offset in
+            calendar.date(byAdding: .day, value: -offset, to: end).map { dateKey(for: $0) }
+        }
     }
 
     private func rolloverIfNeededLocked(at date: Date) -> DailyTrafficArchive? {
@@ -277,8 +339,11 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
             return
         }
 
+        let hadPreviousSample = prev.presentInLatestBatch
+        prev.presentInLatestBatch = true
+        prev.hasLiveRate = false
         let elapsed = sample.monotonicSeconds - prev.lastMonotonic
-        guard elapsed > 0 else {
+        guard elapsed.isFinite, elapsed > 0 else {
             // Non-monotonic or duplicate timestamp: update baseline conservatively without spike.
             prev.lastRawRx = sample.rawRxBytes
             prev.lastRawTx = sample.rawTxBytes
@@ -313,6 +378,8 @@ public final class InterfaceCounterTracker: @unchecked Sendable {
         prev.dailyTx &+= txOutcome.delta
         prev.rxRate = Double(rxOutcome.delta) / elapsed
         prev.txRate = Double(txOutcome.delta) / elapsed
+        prev.hasLiveRate = hadPreviousSample && !hasGap && !rxOutcome.wasReset && !txOutcome.wasReset
+            && prev.rxRate.isFinite && prev.txRate.isFinite
 
         if rxOutcome.wasReset || txOutcome.wasReset {
             prev.resetCount += 1

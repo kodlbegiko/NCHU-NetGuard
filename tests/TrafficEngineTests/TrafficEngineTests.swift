@@ -169,7 +169,8 @@ final class TrafficEngineTests: XCTestCase {
             localRxBytes: 2 * gb,
             localTxBytes: 1 * gb,
             localFreshness: .stale,
-            provider: ProviderUsageObservation(rxBytes: 3 * gb, txBytes: 2 * gb, observedAt: Date(), freshness: .fresh)
+            provider: ProviderUsageObservation(rxBytes: 3 * gb, txBytes: 2 * gb, observedAt: Date(), freshness: .fresh),
+            providerComparisonVerified: true
         )
         XCTAssertFalse(staleLocalFreshProvider.download.isLowerBoundEstimate)
         XCTAssertFalse(staleLocalFreshProvider.upload.isLowerBoundEstimate)
