@@ -9,16 +9,22 @@ INSTALL_DIR ?= $(HOME)/Applications
 
 # Default target builds the hardened modular SwiftUI app (NCHU-NetGuard.app)
 build:
-	@case "$(CURDIR)" in \
+	@set -e; \
+	before="$$(python3 scripts/stamp_native_build.py capture --repo .)"; \
+	stamp=$$(mktemp); \
+	trap 'rm -f "$$stamp"' EXIT; \
+	case "$(CURDIR)" in \
 		*:*) swift build -c release --build-system native ;; \
 		*) swift build -c release ;; \
-	esac
-	mkdir -p $(APP_BUNDLE)/Contents/MacOS
-	mkdir -p $(APP_BUNDLE)/Contents/Resources
-	cp .build/release/NetGuardApp $(APP_BUNDLE)/Contents/MacOS/NetGuardApp
-	cp .build/release/netguard-cli $(APP_BUNDLE)/Contents/Resources/netguard-cli
-	cp Apps/NetGuardApp/Info.plist $(APP_BUNDLE)/Contents/Info.plist
-	@echo "Built native SwiftUI app at $(APP_BUNDLE)"
+	esac; \
+	python3 scripts/stamp_native_build.py write --repo . --before "$$before" \
+		--template Apps/NetGuardApp/Info.plist --output "$$stamp"; \
+	chmod 644 "$$stamp"; \
+	mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"; \
+	cp .build/release/NetGuardApp "$(APP_BUNDLE)/Contents/MacOS/NetGuardApp"; \
+	cp .build/release/netguard-cli "$(APP_BUNDLE)/Contents/Resources/netguard-cli"; \
+	cp "$$stamp" "$(APP_BUNDLE)/Contents/Info.plist"; \
+	echo "Built native SwiftUI app at $(APP_BUNDLE)"
 
 # Alias kept for backward compatibility
 build-app: build
@@ -34,10 +40,7 @@ build-legacy:
 	@echo "Built deprecated legacy app at $(LEGACY_APP_BUNDLE)"
 
 install: build
-	mkdir -p "$(INSTALL_DIR)"
-	rm -rf "$(INSTALL_DIR)/$(APP_NAME)"
-	cp -R $(APP_BUNDLE) "$(INSTALL_DIR)/$(APP_NAME)"
-	@echo "Installed native SwiftUI app to $(INSTALL_DIR)/$(APP_NAME)"
+	python3 scripts/install_native_app.py --app "$(APP_BUNDLE)" --install-dir "$(INSTALL_DIR)"
 
 install-app: install
 

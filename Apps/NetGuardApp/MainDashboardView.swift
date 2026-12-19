@@ -167,6 +167,7 @@ struct MainDashboardView: View {
                         overviewSection
                     case .analytics:
                         analyticsSection
+                            .task { await viewModel.reloadSQLiteHistory() }
                     case .connections:
                         connectionsSection
                     case .applications:
@@ -254,7 +255,7 @@ struct MainDashboardView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                         Spacer(minLength: 12)
-                        Picker(viewModel.t("網路分類", "Network"), selection: $viewModel.selectedProfileChoice) {
+                        Picker(viewModel.t("查看帳本", "View ledger"), selection: $viewModel.selectedProfileChoice) {
                             ForEach(NetworkProfileChoice.allCases) { choice in
                                 Text(choice.title(for: viewModel.language)).tag(choice)
                             }
@@ -285,10 +286,14 @@ struct MainDashboardView: View {
                             StatusPill(text: viewModel.t("待復原快照", "Pending Snapshot"), tint: dangerRed)
                         }
                         Spacer(minLength: 8)
-                        Text(viewModel.t("64-bit 實體網卡去重統計（自動排除 VPN / 虛擬介面）", "64-bit physical NIC accounting (VPN & virtual tunnels deduplicated)"))
+                        Text(viewModel.t("目前偵測：", "Detected: ") + viewModel.detectedProfileChoice.title(for: viewModel.language))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        Button(viewModel.t("跟隨目前網路", "Follow current network")) {
+                            viewModel.followDetectedLedger()
+                        }
+                        .buttonStyle(.borderless)
                     }
                 }
             }
@@ -388,90 +393,51 @@ struct MainDashboardView: View {
                             Text(viewModel.t("即時流量趨勢（近 60 秒）", "Live Traffic Trend (Last 60s)"))
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Text("\(viewModel.t("峰值", "Peak")) \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
+                            Text("\(viewModel.t("峰值", "Peak")) \(viewModel.liveRateText(viewModel.peakRateBytesPerSec))")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
 
                         HStack(spacing: 20) {
-                            Label(NetGuardViewModel.formatBitsPerSec(viewModel.physicalRxRate), systemImage: "arrow.down")
+                            Label(viewModel.liveRateText(viewModel.liveRateSnapshot.physical?.rxBytesPerSecond), systemImage: "arrow.down")
                                 .font(.headline.monospacedDigit())
                                 .foregroundStyle(downloadBlue)
-                            Label(NetGuardViewModel.formatBitsPerSec(viewModel.physicalTxRate), systemImage: "arrow.up")
+                            Label(viewModel.liveRateText(viewModel.liveRateSnapshot.physical?.txBytesPerSecond), systemImage: "arrow.up")
                                 .font(.headline.monospacedDigit())
                                 .foregroundStyle(uploadMagenta)
                         }
 
-                        Chart {
-                            ForEach(viewModel.liveTrendPoints) { pt in
-                                AreaMark(
-                                    x: .value("T", pt.id),
-                                    y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0)
-                                )
-                                .foregroundStyle(LinearGradient(colors: [downloadBlue.opacity(0.28), .clear], startPoint: .top, endPoint: .bottom))
-                                .interpolationMethod(.catmullRom)
-
-                                LineMark(
-                                    x: .value("T", pt.id),
-                                    y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0),
-                                    series: .value("S", "DL")
-                                )
-                                .foregroundStyle(downloadBlue)
-                                .lineStyle(StrokeStyle(lineWidth: 2))
-                                .interpolationMethod(.catmullRom)
-
-                                LineMark(
-                                    x: .value("T", pt.id),
-                                    y: .value("UL", pt.txBytesPerSec * 8.0 / 1000.0),
-                                    series: .value("S", "UL")
-                                )
-                                .foregroundStyle(uploadMagenta)
-                                .lineStyle(StrokeStyle(lineWidth: 2, dash: [4, 3]))
-                                .interpolationMethod(.catmullRom)
-                            }
-                        }
-                        .chartXAxis(.hidden)
-                        .chartYAxis(.hidden)
-                        .chartLegend(.hidden)
-                        .frame(height: 110)
+                        LiveTrafficTrendChart(points: viewModel.liveTrendPoints, download: downloadBlue, upload: uploadMagenta)
+                            .accessibilityLabel(viewModel.t("近 60 秒即時下載與上傳趨勢圖", "Download and upload in the last 60 seconds"))
+                            .frame(height: 110)
                     }
                 }
 
                 GlassCard {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text(viewModel.t("智慧預測與校方同步狀態", "Forecast & Campus Sync"))
+                        Text(viewModel.t("預測與校方查詢", "Forecast & Campus Lookups"))
                             .font(.subheadline.weight(.semibold))
 
                         if let fc = viewModel.forecast {
-                            metricRow(
-                                label: viewModel.t("耗盡預估", "Estimated Depletion"),
-                                value: fc.estimatedSecondsToQuota.map { NetGuardViewModel.formatDuration($0, language: viewModel.language) } ?? viewModel.t("未知", "Unknown"),
-                                pillText: fc.confidence.rawValue.uppercased(),
-                                pillTint: fc.confidence == .unknown ? warnAmber : downloadBlue
-                            )
+                            forecastMetric(fc)
                         }
 
                         if let an = viewModel.anomaly {
-                            metricRow(
-                                label: viewModel.t("突波異常偵測", "Spike Anomaly"),
-                                value: an.isAnomaly ? viewModel.t("偵測到高耗流突波", "Traffic spike detected") : viewModel.t("正常平穩", "Normal"),
-                                pillText: an.isAnomaly ? "ALERT" : "NORMAL",
-                                pillTint: an.isAnomaly ? dangerRed : safeEmerald
-                            )
+                            anomalyMetric(an)
                         }
 
                         if let quota = viewModel.reconciledQuota {
                             let localStale = (quota.localFreshness == .stale)
-                            let isExactSynced = (quota.providerFreshness == .fresh && quota.providerListingState == .exact)
+                            let isListed = (quota.providerFreshness == .fresh && quota.providerListingState == .exact)
                             let isNotListed = (quota.providerFreshness == .fresh && quota.providerListingState == .notListed)
                             let pillText: String = localStale
                                 ? "LOCAL STALE"
-                                : (isExactSynced ? "SYNCED" : (isNotListed ? "NOT LISTED" : quota.providerFreshness.rawValue.uppercased()))
+                                : (isListed ? "LISTED" : (isNotListed ? "NOT LISTED" : quota.providerFreshness.rawValue.uppercased()))
                             let pillTint: Color = localStale
                                 ? warnAmber
-                                : (isExactSynced ? safeEmerald : warnAmber)
+                                : (isListed ? downloadBlue : warnAmber)
                             let campusDesc: String = {
-                                if isExactSynced { return viewModel.t("校方有實測值", "Campus exact") }
+                                if isListed { return viewModel.t("校方榜單有此 IP（計量時窗未驗證）", "IP listed by campus (measurement window unverified)") }
                                 if isNotListed { return viewModel.t("校方未上榜（非 0 GB）", "Not listed (not 0 GB)") }
                                 return "\(viewModel.t("校方", "Campus")) \(quota.providerFreshness.rawValue)"
                             }()
@@ -491,24 +457,41 @@ struct MainDashboardView: View {
                                     "Conservative 7/4 GB reminder (2023 CC notice; Dorm 2 Art. 26 lists 8/5 GB, throttle lifted 05:00). Local ledger resets at 00:00; 05:00 lift ≠ confirmed counter reset."
                                 ),
                                 pillText: "POLICY",
-                                pillTint: downloadBlue
+                                pillTint: downloadBlue,
+                                wrapsValue: true
                             )
                         }
 
-                        let blockLabel: String = {
-                            guard let b = viewModel.blockStatus else { return viewModel.t("尚未檢測", "Not checked") }
-                            if b.freshness != .fresh { return viewModel.t("狀態未知（TLS/連線失敗）", "Unknown (TLS / Network error)") }
-                            return b.isBlocked ? "\(viewModel.t("遭校方封鎖：", "Blocked: "))\(b.reason ?? "")" : viewModel.t("未見鎖卡紀錄", "Not listed")
-                        }()
+                        let block = blocklistPresentation
                         metricRow(
                             label: viewModel.t("計中鎖卡名單", "Campus Blocklist"),
-                            value: blockLabel,
-                            pillText: (viewModel.blockStatus?.isBlocked == true) ? "BLOCKED" : (viewModel.blockStatus?.freshness == .fresh ? "OK" : "UNKNOWN"),
-                            pillTint: (viewModel.blockStatus?.isBlocked == true) ? dangerRed : (viewModel.blockStatus?.freshness == .fresh ? safeEmerald : warnAmber)
+                            value: block.value,
+                            pillText: block.pill,
+                            pillTint: block.tint
                         )
                     }
                 }
             }
+        }
+    }
+
+    private var blocklistPresentation: (value: String, pill: String, tint: Color) {
+        guard let status = viewModel.blockStatus else {
+            return (viewModel.t("尚未檢測", "Not checked"), "UNKNOWN", warnAmber)
+        }
+        switch status.freshness {
+        case .unknown:
+            return (viewModel.t("無法確認鎖卡狀態", "Blocklist status unavailable"), "UNKNOWN", warnAmber)
+        case .stale:
+            let time = status.observedAt.formatted(date: .omitted, time: .shortened)
+            return (viewModel.t("上次查詢已過期（\(time)）", "Previous lookup expired (\(time))"), "STALE", warnAmber)
+        case .fresh:
+            if status.isBlocked {
+                let label = viewModel.t("榜單顯示已鎖卡", "Listed as blocked")
+                let reason = status.reason.map { ": \($0)" } ?? ""
+                return (label + reason, "BLOCKED", dangerRed)
+            }
+            return (viewModel.t("此次查詢未見鎖卡紀錄", "Not listed in this lookup"), "NOT LISTED", downloadBlue)
         }
     }
 
@@ -529,14 +512,20 @@ struct MainDashboardView: View {
                     }
                 }
 
-                Text(NetGuardViewModel.formatBytes(dimension.localUsedBytes))
+                let unavailable = viewModel.reconciledQuota?.localFreshness == .unknown
+                let amount = NetGuardViewModel.formatBytes(dimension.localUsedBytes)
+                Text(unavailable
+                     ? (dimension.localUsedBytes == 0 ? viewModel.t("未量測", "Not measured") : viewModel.t("已記錄 ", "Recorded ") + amount)
+                     : amount)
                     .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
                     .foregroundStyle(accent)
 
-                ProgressView(value: min(max(dimension.usageRatio ?? 0, 0), 1))
-                    .tint(tintForAlert(dimension.alertLevel, fallback: accent))
+                if let ratio = dimension.usageRatio {
+                    ProgressView(value: min(max(ratio, 0), 1))
+                        .tint(tintForAlert(dimension.alertLevel, fallback: accent))
+                }
 
                 if let rem = dimension.conservativeRemainingBytes {
                     let prefix = dimension.isLowerBoundEstimate ? "≤ " : ""
@@ -570,15 +559,56 @@ struct MainDashboardView: View {
         .background(Color.white.opacity(colorScheme == .dark ? 0.04 : 0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func metricRow(label: String, value: String, pillText: String, pillTint: Color) -> some View {
+    private func forecastMetric(_ forecast: ForecastResult) -> some View {
+        let beyondToday = forecast.limit == .localDayEndsFirst
+        let countdown = forecast.estimatedSecondsToQuota.map { NetGuardViewModel.formatDuration($0, language: viewModel.language) }
+        return metricRow(
+            label: viewModel.t("下載門檻預估", "Download Threshold Estimate"),
+            value: beyondToday
+                ? viewModel.t("本地午夜之後（依目前速率）", "Past local midnight at this rate")
+                : (countdown ?? viewModel.t("未知", "Unknown")),
+            pillText: beyondToday ? viewModel.t("帳本時窗", "LOCAL DAY") : forecast.confidence.rawValue.uppercased(),
+            pillTint: beyondToday || forecast.confidence == .unknown ? warnAmber : downloadBlue,
+            wrapsValue: true
+        )
+    }
+
+    private func anomalyMetric(_ report: AnomalyReport) -> some View {
+        let value: String
+        let pill: String
+        let tint: Color
+        switch report.assessment {
+        case .insufficientData:
+            value = viewModel.t("未量測或基準樣本不足", "Not enough measured samples")
+            pill = viewModel.t("待觀測", "WAITING")
+            tint = warnAmber
+        case .noSpike:
+            value = viewModel.t("這筆量測未見高流量突波", "No spike in the measured interval")
+            pill = viewModel.t("未見突波", "NO SPIKE")
+            tint = safeEmerald
+        case .spike:
+            value = viewModel.t("偵測到高流量突波", "Traffic spike detected")
+            pill = viewModel.t("突波", "SPIKE")
+            tint = dangerRed
+        }
+        return metricRow(label: viewModel.t("下載突波偵測", "Download Spike Detection"), value: value,
+                         pillText: pill, pillTint: tint, wrapsValue: true)
+    }
+
+    private func metricRow(label: String, value: String, pillText: String, pillTint: Color, wrapsValue: Bool = false) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label).font(.caption).foregroundStyle(.secondary)
-                Text(value).font(.caption.weight(.medium)).lineLimit(1)
+                Text(value)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(wrapsValue ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: wrapsValue)
             }
             Spacer()
             StatusPill(text: pillText, tint: pillTint)
         }
+        .accessibilityElement(children: .combine)
+        .help(value)
     }
 
     private func tintForAlert(_ level: QuotaAlertLevel, fallback: Color) -> Color {
@@ -592,6 +622,69 @@ struct MainDashboardView: View {
     }
 
     // MARK: - 2. 歷史統計 (Analytics)
+    private var recordedDaysLabel: String {
+        guard case .loaded(let history) = viewModel.trafficHistory else { return "—" }
+        return "\(history.recordedDays.count) / \(history.dateKeys.count)"
+    }
+
+    @ViewBuilder
+    private var trafficHistoryBody: some View {
+        switch viewModel.trafficHistory {
+        case .loading:
+            ProgressView(viewModel.t("讀取本機流量紀錄…", "Loading local traffic history…"))
+        case .unavailable:
+            Text(viewModel.t("無法讀取本機流量紀錄。", "Local traffic history is unavailable."))
+                .foregroundStyle(warnAmber)
+        case .loaded(let history):
+            if history.recordedDays.isEmpty {
+                Text(viewModel.t("近 14 日沒有可分日的已存流量紀錄。", "No saved, date-attributed traffic in the last 14 days."))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 24)
+            } else {
+                trafficHistoryChart(history)
+                if history.missingDayCount > 0 {
+                    Text(viewModel.t("空白的 \(history.missingDayCount) 天沒有可分日的已存紀錄，不代表用量為 0。",
+                                     "\(history.missingDayCount) blank days have no date-attributed record, not zero usage."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func trafficHistoryChart(_ history: DailyTrafficHistory) -> some View {
+        let dateName = viewModel.t("日期", "Date")
+        let labelDays = history.dateKeys.enumerated().compactMap { index, key in
+            (index == 0 || (history.dateKeys.count - 1 - index).isMultiple(of: 4)) ? key : nil
+        }
+        return Chart(history.recordedDays, id: \.dateKey) { row in
+            if row.totalBytes == 0 {
+                PointMark(x: .value(dateName, row.dateKey), y: .value("MiB", 0.0))
+                    .foregroundStyle(downloadBlue)
+            } else {
+                BarMark(
+                    x: .value(dateName, row.dateKey),
+                    y: .value("MiB", Double(row.totalBytes) / 1_048_576.0)
+                )
+                .foregroundStyle(
+                    LinearGradient(colors: [downloadBlue, totalIndigo], startPoint: .top, endPoint: .bottom)
+                )
+                .cornerRadius(6)
+            }
+        }
+        .chartXScale(domain: history.dateKeys)
+        .chartXAxis {
+            AxisMarks(values: labelDays) { value in
+                AxisTick()
+                if let key = value.as(String.self) {
+                    AxisValueLabel { Text(String(key.suffix(5))) }
+                }
+            }
+        }
+        .frame(height: 220)
+        .accessibilityLabel(viewModel.t("近 14 日實體流量趨勢", "Physical traffic chart for the last 14 days"))
+    }
+
     private var analyticsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
@@ -613,9 +706,8 @@ struct MainDashboardView: View {
                 }
                 GlassCard {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(viewModel.t("已保存天數 (SQLite)", "Days Recorded (SQLite)")).font(.caption).foregroundStyle(.secondary)
-                        let distinctDays = Set(viewModel.dailyHistoryRows.map(\.dateKey)).count
-                        Text("\(distinctDays) \(viewModel.t("天", "days"))")
+                        Text(viewModel.t("近 14 日有紀錄", "Recorded in Last 14 Days")).font(.caption).foregroundStyle(.secondary)
+                        Text(recordedDaysLabel)
                             .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(totalIndigo)
                     }
@@ -627,9 +719,9 @@ struct MainDashboardView: View {
                     HStack(spacing: 10) {
                         IconBubble(systemName: "questionmark.circle", tint: warnAmber)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(viewModel.t("未分類 / 次網卡流量（未計入目前配額分類）", "Unclassified / Secondary NIC Traffic (Excluded from Active Quota)"))
+                            Text(viewModel.t("未分類流量（不列入配額帳本）", "Unclassified traffic (excluded from quota ledgers)"))
                                 .font(.caption.weight(.semibold))
-                            Text(viewModel.t("包含首次網路探測完成前或非主要實體網卡產生的流量，已獨立記錄於 unclassified 分類。", "Includes traffic before initial probe completes or from secondary physical NICs, isolated in the unclassified bucket."))
+                            Text(viewModel.t("網路歸屬未確認或切換期間的流量另計，不代表所有次要網卡都未分類。", "Unconfirmed or in-transition traffic is tracked separately; secondary adapters can have their own ledger."))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -640,9 +732,62 @@ struct MainDashboardView: View {
             }
 
             GlassCard {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(viewModel.t("本機用量提醒", "Local usage alerts")).font(.subheadline.weight(.semibold))
+                        Text(viewModel.t("有線宿網與校園 Wi-Fi 的上傳、下載達 70%、85%、95% 時由 macOS 提醒。預設關閉，不改動網路。", "Optional macOS alerts at 70%, 85%, and 95% for recorded campus download or upload. Network settings are never changed."))
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let status = viewModel.quotaNoticeStatus {
+                            Text(status).font(.caption).foregroundStyle(warnAmber)
+                        }
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button(viewModel.quotaNoticesEnabled ? viewModel.t("關閉", "Disable") : viewModel.t("啟用", "Enable")) {
+                            Task { await viewModel.setQuotaNoticesEnabled(!viewModel.quotaNoticesEnabled) }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.quotaNoticePermissionPending)
+                        if viewModel.quotaNoticesEnabled {
+                            Button(viewModel.t("送出測試通知", "Send test notification")) {
+                                Task { await viewModel.previewQuotaNotice() }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(viewModel.quotaNoticePreviewPending)
+                        }
+                    }
+                }
+            }
+
+            if viewModel.crossDayUnassignedBytes > 0 {
+                Text(viewModel.t("跨午夜未能分日：", "Traffic spanning midnight, date unresolved: ")
+                     + NetGuardViewModel.formatBytes(viewModel.crossDayUnassignedBytes))
+                    .font(.caption)
+                    .foregroundStyle(warnAmber)
+            }
+            if let issue = viewModel.ledgerPersistenceIssue {
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(viewModel.t("本機存檔暫停，會自動重試", "Local saving paused; will retry"),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(warnAmber)
+                        Text(viewModel.t("尚未入庫的流量暫留在這次執行中。", "Traffic not yet written is kept for this run."))
+                            .font(.caption)
+                        Text(issue)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Text(viewModel.t("用量僅涵蓋 App 已取樣的區間。App 關閉、讀取失敗或跨午夜時，日帳可能不完整。", "Totals cover sampled intervals only. Quitting, read failures, and midnight boundaries can leave incomplete daily totals."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text(viewModel.t("每日實體流量趨勢（MiB）", "Daily Physical Traffic Trend (MiB)"))
+                        Text(viewModel.t("近 14 日實體流量（MiB）", "Physical Traffic, Last 14 Days (MiB)"))
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Button {
@@ -654,28 +799,7 @@ struct MainDashboardView: View {
                         .buttonStyle(.bordered)
                     }
 
-                    let aggregatedByDay: [(dateKey: String, totalBytes: UInt64)] = Dictionary(grouping: viewModel.dailyHistoryRows, by: \.dateKey)
-                        .map { (dateKey: $0.key, totalBytes: $0.value.reduce(UInt64(0)) { $0 &+ $1.totalBytes }) }
-                        .sorted { $0.dateKey < $1.dateKey }
-
-                    if aggregatedByDay.isEmpty {
-                        Text(viewModel.t("目前 SQLite 尚無歷史紀錄，持續運行後將自動累計。", "No SQLite history rows yet."))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 24)
-                    } else {
-                        Chart(aggregatedByDay, id: \.dateKey) { row in
-                            BarMark(
-                                x: .value("日期", String(row.dateKey.suffix(5))),
-                                y: .value("MiB", Double(row.totalBytes) / 1_048_576.0)
-                            )
-                            .foregroundStyle(
-                                LinearGradient(colors: [downloadBlue, totalIndigo], startPoint: .top, endPoint: .bottom)
-                            )
-                            .cornerRadius(6)
-                        }
-                        .frame(height: 220)
-                        .accessibilityLabel("每日流量趨勢柱狀圖")
-                    }
+                    trafficHistoryBody
                 }
             }
 
@@ -715,6 +839,7 @@ struct MainDashboardView: View {
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(viewModel.isLocalHistoryMaintenanceBusy)
                         Spacer()
                     }
 
@@ -726,6 +851,7 @@ struct MainDashboardView: View {
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(viewModel.isLocalHistoryMaintenanceBusy)
 
                         if let status = viewModel.legacyMigrationStatus {
                             Text(status)
@@ -742,6 +868,7 @@ struct MainDashboardView: View {
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(viewModel.isLocalHistoryMaintenanceBusy)
                         .tint(dangerRed)
                         .confirmationDialog(
                             viewModel.t("確定要刪除所有本機流量與稽核紀錄嗎？", "Delete all local traffic history and audit logs?"),
@@ -753,8 +880,16 @@ struct MainDashboardView: View {
                             }
                             Button(viewModel.t("取消", "Cancel"), role: .cancel) {}
                         } message: {
-                            Text(viewModel.t("此操作會清空 SQLite 內的歷史流量與稽核事件，且無法復原。", "This permanently clears local SQLite traffic rows and audit events."))
+                            Text(viewModel.t(
+                                "永久清除本機流量、通知紀錄與稽核。舊版檔案不會刪除，但之後不再自動匯入。",
+                                "Permanently clears local traffic, notification records, and audit history. The legacy file is not deleted, but it will no longer be imported automatically."
+                            ))
                         }
+                    }
+
+                    if viewModel.isLocalHistoryMaintenanceBusy {
+                        ProgressView(viewModel.t("正在處理本機紀錄…", "Working on local history…"))
+                            .controlSize(.small)
                     }
                 }
             }
@@ -791,7 +926,7 @@ struct MainDashboardView: View {
                         VStack(alignment: .trailing, spacing: 2) {
                             Text("↓ \(NetGuardViewModel.formatBytes(item.rxBytes))   ↑ \(NetGuardViewModel.formatBytes(item.txBytes))")
                                 .font(.caption.monospacedDigit().weight(.medium))
-                            Text("\(NetGuardViewModel.formatBitsPerSec(item.rxBytesPerSec)) / \(NetGuardViewModel.formatBitsPerSec(item.txBytesPerSec))")
+                            Text(viewModel.interfaceRateText(item.interfaceName))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -1057,8 +1192,39 @@ struct MainDashboardView: View {
     }
 
     // MARK: - 6. 診斷與復原 (Diagnostics)
+    private var runningBuildCard: some View {
+        let build = NativeBuildIdentity.current
+        let version = build.version ?? viewModel.t("未標示", "Unmarked")
+        let buildNumber = build.bundleBuild ?? "—"
+        let source: String
+        switch build.sourceState {
+        case .clean:
+            source = viewModel.t("建置時沒有未提交的變更。", "No uncommitted changes were detected at build time.")
+        case .modified:
+            source = viewModel.t("建置含未提交變更，下方提交僅是基準。", "This build contains local changes; the commit below is only its base.")
+        case .unknown:
+            source = viewModel.t("無法確認來源提交。", "Source revision could not be verified.")
+        }
+        return GlassCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(viewModel.t("目前執行的版本", "Running App Build"))
+                    .font(.subheadline.weight(.semibold))
+                Text(viewModel.t("版本 \(version)（組建 \(buildNumber)）", "Version \(version) (build \(buildNumber))"))
+                    .font(.caption)
+                Text(build.gitCommit ?? viewModel.t("Git 提交未標示", "Git commit not recorded"))
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Text(source)
+                    .font(.caption2)
+                    .foregroundStyle(build.sourceState == .clean ? Color.secondary : warnAmber)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private var diagnosticsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
+            runningBuildCard
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {

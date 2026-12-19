@@ -1,5 +1,10 @@
 import AppKit
+import DataStore
+import Darwin
+import NetGuardCore
 import SwiftUI
+import TrafficEngine
+@preconcurrency import UserNotifications
 
 /// Native AppKit entry point that drives `NSStatusItem` directly without SwiftUI `MenuBarExtra`
 /// hosting/AutoLayout overhead, and instantiates Popover & Dashboard SwiftUI hierarchies lazily
@@ -8,23 +13,83 @@ import SwiftUI
 @MainActor
 enum NetGuardAppMain {
     static func main() {
+        if CommandLine.arguments.dropFirst().contains("--build-info") {
+            guard CommandLine.arguments.count == 2 else { exit(EXIT_FAILURE) }
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(NativeBuildIdentity.current)
+                print(String(decoding: data, as: UTF8.self))
+                return
+            } catch {
+                exit(EXIT_FAILURE)
+            }
+        }
+        if CommandLine.arguments.dropFirst().contains("--fixture-smoke") {
+            guard CommandLine.arguments.count == 2, NativeFixtureSmoke.run() else {
+                print("NETGUARD_PACKAGED_FIXTURES_FAILED")
+                exit(EXIT_FAILURE)
+            }
+            print(NativeFixtureSmoke.successLine)
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains("--fixture-instance-lease") {
+            guard CommandLine.arguments.count == 2 else { exit(EXIT_FAILURE) }
+            exit(NativeInstanceFixture.run())
+        }
+
+        let lease: LocalInstanceLease
+        do {
+            let path = LocalInstanceLease.fileURL(in: FileManager.default.homeDirectoryForCurrentUser)
+            lease = try LocalInstanceLease(fileURL: path)
+        } catch LocalInstanceLeaseError.alreadyRunning {
+            reportLaunchProblem(alreadyRunning: true)
+            return
+        } catch {
+            reportLaunchProblem(alreadyRunning: false)
+            return
+        }
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = NetGuardAppDelegate()
         app.delegate = delegate
-        withExtendedLifetime(delegate) {
+        withExtendedLifetime((delegate, lease)) {
             app.run()
         }
+    }
+
+    private static func reportLaunchProblem(alreadyRunning: Bool) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.activate()
+        let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if alreadyRunning {
+            alert.messageText = chinese ? "NetGuard 已在執行" : "NetGuard is already running"
+            alert.informativeText = chinese
+                ? "請使用現有的選單列圖示，或正常退出原本版本，再開啟這一份。"
+                : "Use the existing menu bar item, or quit that copy before opening this one."
+        } else {
+            alert.messageText = chinese ? "NetGuard 無法開始記錄" : "NetGuard could not start recording"
+            alert.informativeText = chinese
+                ? "無法取得本機帳本的使用權。帳本沒有被更動。"
+                : "Could not get exclusive access to local history. The ledger was not changed."
+        }
+        alert.addButton(withTitle: chinese ? "好" : "OK")
+        alert.runModal()
     }
 }
 
 @MainActor
-final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
+final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private var viewModel: NetGuardViewModel?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var dashboardWindow: NSWindow?
     private var lastAppliedLength: CGFloat = -1
+    private var terminationGate = LedgerTerminationGate()
 
     private lazy var compactSymbolImage: NSImage? = {
         let img = NSImage(systemSymbolName: "network.badge.shield.half.filled", accessibilityDescription: "NCHU-NetGuard")
@@ -33,6 +98,7 @@ final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
         let vm = NetGuardViewModel()
         self.viewModel = vm
 
@@ -52,6 +118,35 @@ final class NetGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             self?.applyMenuBarVisual(style: style, title: title, image: image)
         }
         vm.emitCurrentMenuBarVisual()
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        notification.request.identifier.hasPrefix("quota.v1.") ? [.banner, .list] : []
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let viewModel else { return .terminateNow }
+        guard let ticket = terminationGate.begin() else { return .terminateLater }
+        let save = Task { [weak self] in
+            let saved = await viewModel.finishLedgerBeforeTermination()
+            self?.finishTermination(ticket, saved: saved, application: sender)
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, self.finishTermination(ticket, saved: false, application: sender) else { return }
+            save.cancel()
+        }
+        return .terminateLater
+    }
+
+    @discardableResult
+    private func finishTermination(_ ticket: UUID, saved: Bool, application: NSApplication) -> Bool {
+        guard terminationGate.finish(ticket) else { return false }
+        UserDefaults.standard.set(!saved, forKey: "netguard_previous_exit_unconfirmed")
+        application.reply(toApplicationShouldTerminate: true)
+        return true
     }
 
     private func applyMenuBarVisual(style: MenuBarDisplayStyle, title: String, image: NSImage?) {

@@ -86,7 +86,7 @@ struct MenuBarContentView: View {
                 return viewModel.t("校方資料未知（僅本機估計）", "Campus unknown (local estimate)")
             }
             if q.providerFreshness == .fresh && q.providerListingState == .exact {
-                return viewModel.t("校方資料已同步", "Campus synced")
+                return viewModel.t("校方榜單有此 IP", "IP listed by campus")
             }
             if q.providerFreshness == .fresh && q.providerListingState == .notListed {
                 return viewModel.t("校方未上榜（非 0 GB，僅本機估計）", "Not on Top 1000 (local est.)")
@@ -122,7 +122,7 @@ struct MenuBarContentView: View {
 
             if isNetworkCardExpanded {
                 Divider().overlay(Color.white.opacity(0.08))
-                Picker(viewModel.t("網路分類", "Network Profile"), selection: $viewModel.selectedProfileChoice) {
+                Picker(viewModel.t("查看帳本", "View ledger"), selection: $viewModel.selectedProfileChoice) {
                     ForEach(NetworkProfileChoice.allCases) { choice in
                         Text(choice.title(for: viewModel.language)).tag(choice)
                     }
@@ -130,6 +130,22 @@ struct MenuBarContentView: View {
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(viewModel.t("目前偵測：", "Detected: ") + viewModel.detectedProfileChoice.title(for: viewModel.language))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Button(viewModel.t("跟隨目前網路", "Follow current network")) {
+                    viewModel.followDetectedLedger()
+                }
+                .buttonStyle(.borderless)
+
+                Button(viewModel.t("允許辨識目前 Wi-Fi", "Allow Wi-Fi identification")) {
+                    viewModel.requestWiFiIdentityAccess()
+                }
+                .buttonStyle(.borderless)
+                if let note = viewModel.wifiIdentityPermissionMessage {
+                    Text(note).font(.caption2).foregroundStyle(.secondary)
+                }
 
                 let activePhysical = viewModel.interfaceSummaries.filter { $0.kind.isCountedInPhysicalTotal && ($0.rxBytes > 0 || $0.txBytes > 0) }
                 if !activePhysical.isEmpty {
@@ -150,7 +166,7 @@ struct MenuBarContentView: View {
     // MARK: - Card 2: 今日全部網路用量（本機觀測）
     private var dailyUsageCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(viewModel.t("今日全部網路用量（本機觀測）", "Today's Total Usage (Local)"))
+            Text(viewModel.t("今日已記錄用量（全部網路）", "Today's Recorded Usage (All Networks)"))
                 .font(.subheadline.weight(.semibold))
 
             HStack(alignment: .firstTextBaseline, spacing: 18) {
@@ -191,7 +207,8 @@ struct MenuBarContentView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                 }
-            } else if viewModel.selectedProfileChoice == .unclassified || viewModel.reconciledQuota?.overallAlertLevel == .unknown {
+            } else if viewModel.selectedProfileChoice == .unclassified ||
+                        viewModel.reconciledQuota == nil || viewModel.reconciledQuota?.overallAlertLevel == .unknown {
                 Text(viewModel.t("網路歸屬或配額狀態尚未確認，暫不判定剩餘配額。", "Network or quota status unconfirmed; remaining budget not evaluated."))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -238,7 +255,7 @@ struct MenuBarContentView: View {
                     Label(viewModel.t("下載", "Download"), systemImage: "arrow.down")
                         .font(.caption)
                         .foregroundStyle(downloadBlue)
-                    Text(viewModel.isLiveRateUnavailable ? viewModel.t("暫無資料", "N/A") : NetGuardViewModel.formatBitsPerSec(viewModel.physicalRxRate))
+                    Text(viewModel.liveRateText(viewModel.liveRateSnapshot.physical?.rxBytesPerSecond))
                         .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -247,63 +264,27 @@ struct MenuBarContentView: View {
                     Label(viewModel.t("上傳", "Upload"), systemImage: "arrow.up")
                         .font(.caption)
                         .foregroundStyle(uploadMagenta)
-                    Text(viewModel.isLiveRateUnavailable ? viewModel.t("暫無資料", "N/A") : NetGuardViewModel.formatBitsPerSec(viewModel.physicalTxRate))
+                    Text(viewModel.liveRateText(viewModel.liveRateSnapshot.physical?.txBytesPerSecond))
                         .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             HStack {
-                Text(viewModel.t("目前網卡・即時趨勢", "Active NIC • Live Trend"))
+                Text(viewModel.t("實體網卡・即時趨勢", "Physical Interfaces • Live Trend"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(viewModel.t("峰值", "Peak")) \(NetGuardViewModel.formatBitsPerSec(viewModel.peakRateBytesPerSec))")
+                Text("\(viewModel.t("峰值", "Peak")) \(viewModel.liveRateText(viewModel.peakRateBytesPerSec))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
 
-            Chart {
-                ForEach(viewModel.liveTrendPoints) { pt in
-                    AreaMark(
-                        x: .value("T", pt.id),
-                        y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0)
-                    )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [downloadBlue.opacity(0.28), downloadBlue.opacity(0.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .interpolationMethod(.catmullRom)
-
-                    LineMark(
-                        x: .value("T", pt.id),
-                        y: .value("DL", pt.rxBytesPerSec * 8.0 / 1000.0),
-                        series: .value("Series", "Download")
-                    )
-                    .foregroundStyle(downloadBlue)
-                    .lineStyle(StrokeStyle(lineWidth: 2.0))
-                    .interpolationMethod(.catmullRom)
-
-                    LineMark(
-                        x: .value("T", pt.id),
-                        y: .value("UL", pt.txBytesPerSec * 8.0 / 1000.0),
-                        series: .value("Series", "Upload")
-                    )
-                    .foregroundStyle(uploadMagenta)
-                    .lineStyle(StrokeStyle(lineWidth: 2.0, dash: [4, 3]))
-                    .interpolationMethod(.catmullRom)
-                }
-            }
-            .chartXAxis(.hidden)
-            .chartYAxis(.hidden)
-            .chartLegend(.hidden)
+            LiveTrafficTrendChart(points: viewModel.liveTrendPoints, download: downloadBlue, upload: uploadMagenta)
             .frame(height: 82)
             .padding(.vertical, 4)
             .background(Color.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .accessibilityLabel("近 60 秒即時下載與上傳趨勢圖")
+            .accessibilityLabel(viewModel.t("近 60 秒即時下載與上傳趨勢圖", "Download and upload in the last 60 seconds"))
 
             HStack(spacing: 12) {
                 HStack(spacing: 4) {
