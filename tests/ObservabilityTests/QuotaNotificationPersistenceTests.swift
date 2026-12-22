@@ -13,7 +13,7 @@ final class QuotaNotificationPersistenceTests: XCTestCase {
         let profile = QuotaProfile.nchuDormWiredBaseline
         let day = "2026-12-17"
         let high = try XCTUnwrap(QuotaNotificationPlanner.candidates(dayKey: day, profile: profile, used: .init(rx: .max), freshness: .fresh).first)
-        let low = try XCTUnwrap(QuotaNotificationPlanner.candidates(dayKey: day, profile: profile, used: .init(rx: 4_900_000_000), freshness: .fresh).first)
+        let low = try XCTUnwrap(QuotaNotificationPlanner.candidates(dayKey: day, profile: profile, used: .init(rx: UInt64(4.95 * Double(QuotaProfile.bytesPerBinaryGiB))), freshness: .fresh).first)
         try await current.recordQuotaNotificationAccepted(high)
         try await current.recordQuotaNotificationAccepted(low)
         let next = try SQLiteTrafficStore(path: path)

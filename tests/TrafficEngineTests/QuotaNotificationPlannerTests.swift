@@ -6,8 +6,9 @@ final class QuotaNotificationPlannerTests: XCTestCase {
     private let day = "2026-12-17"
 
     func testJumpChoosesHighestPerDirectionOnly() {
+        let gib = Double(QuotaProfile.bytesPerBinaryGiB)
         let p = QuotaNotificationPlanner.candidates(
-            dayKey: day, profile: .nchuDormWiredBaseline, used: .init(rx: 6_720_000_000, tx: 2_800_000_000), freshness: .fresh
+            dayKey: day, profile: .nchuDormWiredBaseline, used: .init(rx: UInt64(6.72 * gib), tx: UInt64(2.85 * gib)), freshness: .fresh
         )
         XCTAssertEqual(p.map(\.direction), [.download, .upload])
         XCTAssertEqual(p.map(\.percent), [95, 70])
@@ -29,7 +30,8 @@ final class QuotaNotificationPlannerTests: XCTestCase {
 
     func testSameLaneDeduplicatesLevelsAfterRestartAndSeparatesDays() throws {
         let p = QuotaProfile.nchuDormWiredBaseline
-        let low = try XCTUnwrap(QuotaNotificationPlanner.candidates(dayKey: day, profile: p, used: .init(rx: 4_900_000_000), freshness: .fresh).first)
+        let gib = Double(QuotaProfile.bytesPerBinaryGiB)
+        let low = try XCTUnwrap(QuotaNotificationPlanner.candidates(dayKey: day, profile: p, used: .init(rx: UInt64(4.95 * gib)), freshness: .fresh).first)
         let high = try XCTUnwrap(QuotaNotificationPlanner.candidates(dayKey: day, profile: p, used: .init(rx: .max), freshness: .fresh).first)
         let next = try XCTUnwrap(QuotaNotificationPlanner.candidates(dayKey: "2026-12-18", profile: p, used: .init(rx: .max), freshness: .fresh).first)
         XCTAssertFalse(low.isNew(after: high.percent))

@@ -859,7 +859,7 @@ public final class NetGuardViewModel {
     /// Migrates legacy `~/.nchu_traffic_state.json` into SQLite monotonically via `LegacyTrafficState` (R4.1).
     public func migrateLegacyStateIfPresent(force: Bool = false) async {
         guard !isPreparingForTermination else { return }
-        try? await historyMaintenance.perform(.importLegacy, work: {
+        _ = try? await historyMaintenance.perform(.importLegacy, work: {
             await performLegacyMigration(force: force)
         })
     }
@@ -956,7 +956,7 @@ public final class NetGuardViewModel {
     /// Prunes SQLite rows older than `retentionDays` and trims audit log to bounded retention (R4.5).
     public func applyRetentionPolicyNow() async {
         guard !isPreparingForTermination else { return }
-        try? await historyMaintenance.perform(.pruneHistory, work: {
+        _ = try? await historyMaintenance.perform(.pruneHistory, work: {
             await performRetentionCleanup()
         })
     }

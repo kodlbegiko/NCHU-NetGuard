@@ -39,9 +39,10 @@ enum NativeFixtureSmoke {
               ledger.pendingWrites.first?.dateKey == previousDay,
               ledger.pendingWrites.first?.totals["dormWired"]?.rx == 109 else { return false }
 
+        let gib = Double(QuotaProfile.bytesPerBinaryGiB)
         let alert = QuotaNotificationPlanner.candidates(
             dayKey: day, profile: .nchuDormWiredBaseline,
-            used: .init(rx: 6_800_000_000), freshness: .fresh
+            used: .init(rx: UInt64(6.8 * gib)), freshness: .fresh
         )
         guard alert.count == 1, alert.first?.percent == 95,
               alert.first?.isNew(after: 95) == false else { return false }
